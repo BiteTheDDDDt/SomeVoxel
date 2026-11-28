@@ -363,7 +363,13 @@ void World::settle_unanchored_layout(int layout_end) {
 }
 
 bool World::load_boxes(const int32_t *layout, size_t length) {
+    return load_resident(layout, length, nullptr, nullptr, nullptr, nullptr, 0);
+}
+
+bool World::load_resident(const int32_t *layout, size_t length, const int32_t *positions,
+        const int32_t *materials, const float *velocities, const float *travel, size_t count) {
     if (length % 7 != 0 || (length != 0 && !layout)) return false;
+    if (count && (!positions || !materials || !velocities || !travel)) return false;
     int layout_height = 0, stone_height = 0;
     for (size_t i = 0; i < length; i += 7) {
         const I3 lo(layout[i], layout[i + 1], layout[i + 2]);
@@ -377,7 +383,86 @@ bool World::load_boxes(const int32_t *layout, size_t length) {
         if (kind != Empty) layout_height = std::max(layout_height, hi.y);
         if (kind == Stone) stone_height = std::max(stone_height, hi.y);
     }
-    voxels.reset();
+    // Validate incoming particle occupancy before replacing an existing world.
+    auto incoming = count ? std::make_unique<decltype(voxels)>() : nullptr;
+    auto &layout_grid = incoming ? *incoming : voxels;
+    if (!incoming) layout_grid.reset();
+    const auto fill_box = [&](I3 lo, I3 hi, Kind kind) {
+        const Voxel value(kind, 0, -1);
+        if (lo.x == 0 && hi.x == nx && lo.z == 0 && hi.z == nz) {
+            layout_grid.fill(lo.y * slice, hi.y * slice, value);
+            return;
+        }
+        for (int y = lo.y; y < hi.y; ++y) {
+            if (lo.x == 0 && hi.x == nx) {
+                layout_grid.fill(flat({0, y, lo.z}), flat({0, y, hi.z}), value);
+                continue;
+            }
+            for (int z = lo.z; z < hi.z; ++z) {
+                const int row = flat({0, y, z});
+                layout_grid.fill(row + lo.x, row + hi.x, value);
+            }
+        }
+    };
+    for (size_t i = 0; i < length; i += 7) {
+        I3 lo(layout[i], layout[i + 1], layout[i + 2]);
+        const I3 hi(layout[i + 3], layout[i + 4], layout[i + 5]);
+        const Kind kind = Kind(layout[i + 6]);
+        if (kind == Stone && lo.y == 0) {
+            fill_box(lo, {hi.x, 1, hi.z}, Bedrock);
+            ++lo.y;
+        }
+        if (lo.y < hi.y) fill_box(lo, hi, kind);
+    }
+    // The fixed geometry is already in the grid. Rebuild the original solver's
+    // indices from the live GPU cells so switching spells keeps the edited map.
+    int packed_origin = -1;
+    size_t packed_donors = 0, packed_id = 0;
+    std::vector<int> released_cells;
+    for (size_t id = 0; id < count; ++id) {
+        const int at = positions[id], material = materials[id];
+        if (at < 0 && material == 6) { ++packed_donors; continue; }
+        if (at < 0 && material == 0) continue;
+        if (at < 0 || size_t(at) >= size_t(slice) * ny || layout_grid[at].kind != Empty) return false;
+        for (int axis = 0; axis < 3; ++axis) {
+            if (!std::isfinite(velocities[3 * id + axis]) || !std::isfinite(travel[3 * id + axis])) return false;
+        }
+        Kind kind;
+        switch (material) {
+            case 1: kind = Sand; break;
+            case 2: kind = Water; break;
+            case 3: case 8: kind = Stone; break;
+            case 4: case 7: kind = Wood; break;
+            case 5: case 9: kind = Ice; break;
+            case 6:
+                if (packed_origin >= 0) return false;
+                kind = Sand; packed_origin = at; packed_id = id; break;
+            default: return false;
+        }
+        layout_grid.edit(at) = {kind, 0, -1};
+        const int height = at / slice + 1;
+        layout_height = std::max(layout_height, height);
+        if (kind == Stone) stone_height = std::max(stone_height, height);
+    }
+    if (packed_donors && packed_origin < 0) return false;
+    // A resident compact has one occupied cell and several retained grain IDs.
+    // Release those donors into the nearest free cells when entering native physics.
+    for (int shell = 1; packed_donors && shell < std::max(nx, std::max(ny, nz)); ++shell) {
+        const I3 origin = decode(packed_origin);
+        for (int y = std::max(0, origin.y - shell); packed_donors && y <= std::min(ny-1, origin.y + shell); ++y)
+            for (int z = std::max(0, origin.z - shell); packed_donors && z <= std::min(nz-1, origin.z + shell); ++z)
+                for (int x = std::max(0, origin.x - shell); packed_donors && x <= std::min(nx-1, origin.x + shell); ++x) {
+                    if (std::max(std::abs(x-origin.x), std::max(std::abs(y-origin.y), std::abs(z-origin.z))) != shell) continue;
+                    const int at = flat({x,y,z});
+                    if (layout_grid[at].kind != Empty) continue;
+                    layout_grid.edit(at) = {Sand, 0, -1};
+                    layout_height = std::max(layout_height, y+1);
+                    released_cells.push_back(at);
+                    --packed_donors;
+                }
+    }
+    if (packed_donors) return false;
+    if (incoming) voxels = std::move(*incoming);
     stone_patch_heights.clear();
     mobile_rows.clear();
     mobile_row_groups.clear();
@@ -425,33 +510,6 @@ bool World::load_boxes(const int32_t *layout, size_t length) {
 #endif
     awake.clear();
     next_awake.clear();
-    const auto fill_box = [&](I3 lo, I3 hi, Kind kind) {
-        const Voxel value(kind, 0, -1);
-        if (lo.x == 0 && hi.x == nx && lo.z == 0 && hi.z == nz) {
-            voxels.fill(lo.y * slice, hi.y * slice, value);
-            return;
-        }
-        for (int y = lo.y; y < hi.y; ++y) {
-            if (lo.x == 0 && hi.x == nx) {
-                voxels.fill(flat({0, y, lo.z}), flat({0, y, hi.z}), value);
-                continue;
-            }
-            for (int z = lo.z; z < hi.z; ++z) {
-                const int row = flat({0, y, z});
-                voxels.fill(row + lo.x, row + hi.x, value);
-            }
-        }
-    };
-    for (size_t i = 0; i < length; i += 7) {
-        I3 lo(layout[i], layout[i + 1], layout[i + 2]);
-        const I3 hi(layout[i + 3], layout[i + 4], layout[i + 5]);
-        const Kind kind = Kind(layout[i + 6]);
-        if (kind == Stone && lo.y == 0) {
-            fill_box(lo, {hi.x, 1, hi.z}, Bedrock);
-            ++lo.y;
-        }
-        if (lo.y < hi.y) fill_box(lo, hi, kind);
-    }
     voxels.compact_layout();
     // The grid was cleared before applying the boxes, so all cells above
     // the highest authored material remain empty even on a world reload.
@@ -544,6 +602,22 @@ bool World::load_boxes(const int32_t *layout, size_t length) {
     }
     grains.enable();
     settle_unanchored_layout(stone_height * slice);
+    for (size_t id = 0; id < count; ++id) {
+        const int at = positions[id];
+        if (at < 0) continue;
+        if (materials[id] == 8 && voxels[at].kind == Stone) set_rock(at);
+        Grain *grain = nullptr;
+        if (voxels[at].kind == Sand) grain = &grains[voxels[at].occupant];
+        if (voxels[at].kind == Rock) grain = &rock_fragments[voxels[at].occupant];
+        if (grain) {
+            grain->velocity = {velocities[3*id], velocities[3*id+1], velocities[3*id+2]};
+            grain->travel = {travel[3*id], travel[3*id+1], travel[3*id+2]};
+        }
+    }
+    for (int at : released_cells) {
+        grains[voxels[at].occupant].velocity = {velocities[3 * packed_id], velocities[3 * packed_id + 1],
+                velocities[3 * packed_id + 2]};
+    }
     for (int i : element_cells(Vine))
         vine_roots[voxels[i].occupant] = vine_touches_anchor(decode(i));
     reset_terrain_fractures();

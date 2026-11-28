@@ -13,6 +13,9 @@ layout(set=0,binding=8,std430) buffer State { int s[]; };
 layout(set=0,binding=9,std430) buffer Scratch { int scratch_words[]; };
 layout(push_constant,std430) uniform Params { ivec4 size_phase; ivec4 clock_span; vec4 scale_dt; } pc;
 
+#define GRID_SIZE pc.size_phase.xyz
+#define STORAGE_WRITE
+#include "storage_pages.glslinc"
 const int BODY = -7;
 const int PACK_LIMIT = 128;
 const int ACTOR_ON=1, FEET=2, ACCEPTED=5, GROUND=6, RAY_HIT=7, RAY_POS=8, RAY_KIND=11;
@@ -39,13 +42,15 @@ void move_id(int id,int to) {
     int origin=pos[id];
     previous[id]=origin;
     pos[id]=to;
-    cell[to]=id+1;
+    write_cell(to,id+1);
 }
-void swap_with_target(int id,int to) {
-    int old=pos[id], other=cell[to];
-    cell[old]=other;
+bool swap_with_target(int id,int to) {
+    if(!writable_cell(to))return false;
+    int old=pos[id], other=read_cell(to);
+    write_cell(old,other);
     if(other>0) {previous[other-1]=to;pos[other-1]=old;}
     move_id(id,to);
+    return true;
 }
 
 // Each invocation owns one complete x/z column of the foot cylinder.
@@ -65,7 +70,7 @@ bool supported_column(vec3 feet,ivec3 p) {
     int below=int(floor((feet.y+allowance)/h()))-1;
     if(below<0 || below>=dims().y)return false;
     return abs(feet.y-float(below+1)*h())<=allowance &&
-        barrier_for_body(cell[flat_cell(ivec3(p.x,below,p.z))]);
+        barrier_for_body(read_cell(flat_cell(ivec3(p.x,below,p.z))));
 }
 void reject_at(int reason,int at) {
     atomicOr(s[BAD],reason);
@@ -74,6 +79,7 @@ void reject_at(int reason,int at) {
 void begin_body() {
     s[0]=tick();s[ACCEPTED]=0;s[MAX_OBSTACLE]=-1;s[BAD]=0;s[SUPPORT]=0;s[OLD_GROUND]=0;s[REJECT_CELL]=2147483647;s[SKIP]=0;
     if(input_words[0]==0){s[SKIP]=1;return;}
+    if(input_words[0]<0)return;
     vec3 goal=input_vec(1);
     if(s[ACTOR_ON]!=0) {
         vec3 old=state_vec(FEET), diff=goal-old;
@@ -100,7 +106,7 @@ void survey(int index) {
     if(!column(state_vec(PROPOSAL),index,p,high))return;
     if(!inside(p) || !inside(ivec3(p.x,high,p.z))){reject_at(1,-1);return;}
     for(int y=high;y>=p.y;--y) {
-        if(barrier_for_body(cell[flat_cell(ivec3(p.x,y,p.z))])){atomicMax(s[MAX_OBSTACLE],y);break;}
+        if(barrier_for_body(read_cell(flat_cell(ivec3(p.x,y,p.z))))){atomicMax(s[MAX_OBSTACLE],y);break;}
     }
 }
 void choose_height() {
@@ -128,7 +134,8 @@ void plan_body(int index) {
     int dest_x=p.x+sign_x*(side/2+1);
     int search_y=p.y, lift_y=high+1;
     for(int y=p.y;y<=high;++y) {
-        int src=flat_cell(ivec3(p.x,y,p.z)), raw=cell[src];
+        int src=flat_cell(ivec3(p.x,y,p.z)), raw=read_cell(src);
+        if(!writable_cell(src)){reject_at(16,src);return;}
         int slot=2*PACK_LIMIT+index*height+y-p.y;
         scratch_words[slot]=-1;
         if(barrier_for_body(raw)){reject_at(4,src);return;}
@@ -136,15 +143,15 @@ void plan_body(int index) {
         bool lateral=dest_x>=0 && dest_x<dims().x;
         if(lateral) {
             for(int x=p.x+sign_x;x!=dest_x;x+=sign_x) {
-                if(barrier_for_body(cell[flat_cell(ivec3(x,y,p.z))])){lateral=false;break;}
+                if(barrier_for_body(read_cell(flat_cell(ivec3(x,y,p.z))))){lateral=false;break;}
             }
         }
         bool found=false;
         if(lateral) {
             search_y=max(search_y,y);
             for(;search_y<dims().y;++search_y) {
-                int dst=flat_cell(ivec3(dest_x,search_y,p.z)), other=cell[dst];
-                if(other==0 || other==BODY){scratch_words[slot]=dst;++search_y;found=true;break;}
+                int dst=flat_cell(ivec3(dest_x,search_y,p.z)), other=read_cell(dst);
+                if((other==0 || other==BODY) && writable_cell(dst)){scratch_words[slot]=dst;++search_y;found=true;break;}
                 if(!water(other))break;
             }
         }
@@ -153,8 +160,8 @@ void plan_body(int index) {
         // above the capsule. A solid ceiling closes that route transactionally.
         if(!found) {
             for(;lift_y<dims().y;++lift_y) {
-                int dst=flat_cell(ivec3(p.x,lift_y,p.z)), other=cell[dst];
-                if(other==0 || other==BODY){scratch_words[slot]=dst;++lift_y;found=true;break;}
+                int dst=flat_cell(ivec3(p.x,lift_y,p.z)), other=read_cell(dst);
+                if((other==0 || other==BODY) && writable_cell(dst)){scratch_words[slot]=dst;++lift_y;found=true;break;}
                 if(!water(other))break;
             }
         }
@@ -165,7 +172,7 @@ void old_body_column(int index) {
     if(s[SKIP]!=0 || s[BAD]!=0 || s[ACTOR_ON]==0)return;
     ivec3 p;int high;
     if(!column(state_vec(FEET),index,p,high))return;
-    for(int y=p.y;y<=high;++y){int at=flat_cell(ivec3(p.x,y,p.z));if(cell[at]==BODY)cell[at]=0;}
+    for(int y=p.y;y<=high;++y){int at=flat_cell(ivec3(p.x,y,p.z));if(read_cell(at)==BODY)write_cell(at,0);}
 }
 void new_body_column(int index) {
     if(s[SKIP]!=0 || s[BAD]!=0)return;
@@ -174,11 +181,12 @@ void new_body_column(int index) {
     for(int y=p.y;y<=high;++y) {
         int at=flat_cell(ivec3(p.x,y,p.z));
         int dst=scratch_words[2*PACK_LIMIT+index*pc.clock_span.w+y-p.y];
-        if(dst>=0) {int id=cell[at]-1;move_id(id,dst);set_motion(id,vec3(0));atomicAdd(s[DISPLACED],1);}
-        cell[at]=BODY;
+        if(dst>=0) {int id=read_cell(at)-1;move_id(id,dst);set_motion(id,vec3(0));atomicAdd(s[DISPLACED],1);}
+        write_cell(at,BODY);
     }
 }
 void finish_body() {
+    if(input_words[0]<0){s[ACTOR_ON]=0;s[GROUND]=0;return;}
     if(s[SKIP]==1)return;
     if(s[BAD]!=0){s[GROUND]=s[OLD_GROUND];s[BLOCKED_LAST]=(s[BLOCKED_LAST]+1)%3;return;}
     if(s[SKIP]==0)store_vec(FEET,state_vec(PROPOSAL));
@@ -196,7 +204,7 @@ void compact(vec3 point,float radius) {
         if(max(abs(dx),max(abs(dy),abs(dz)))!=shell)continue;
         ivec3 p=mid+ivec3(dx,dy,dz);
         if(!inside(p))continue;
-        int at=flat_cell(p),raw=cell[at];
+        int at=flat_cell(p),raw=read_cell(at);
         if(raw<=0 || kind[raw-1]!=1u || distance(center(at),point)>radius)continue;
         scratch_words[count++]=raw-1;
     }
@@ -204,7 +212,7 @@ void compact(vec3 point,float radius) {
     int root=scratch_words[0];
     for(int i=0;i<count;++i) {
         int id=scratch_words[i];kind[id]=6u;
-        if(i>0){cell[pos[id]]=0;pos[id]=-1;previous[id]=-1;}
+        if(i>0){write_cell(pos[id],0);pos[id]=-1;previous[id]=-1;}
         set_motion(id,vec3(0));
     }
     meta[1]-=uint(count);meta[6]+=uint(count);
@@ -220,14 +228,14 @@ bool unpack(vec3 impulse) {
     for(int dx=-shell;dx<=shell && found<count;++dx) {
         if(max(abs(dx),max(abs(dy),abs(dz)))!=shell)continue;
         ivec3 p=mid+ivec3(dx,dy,dz);
-        if(inside(p) && cell[flat_cell(p)]==0)scratch_words[PACK_LIMIT+found++]=flat_cell(p);
+        if(inside(p) && read_cell(flat_cell(p))==0 && writable_cell(flat_cell(p)))scratch_words[PACK_LIMIT+found++]=flat_cell(p);
     }
     if(found<count)return false;
     for(int i=0;i<count;++i) {
         int id=scratch_words[i],at=scratch_words[PACK_LIMIT+i];
         vec3 dir=vec3(xyz(at)-mid);
         dir=dot(dir,dir)>0.?normalize(dir):vec3(0,1,0);
-        pos[id]=at;previous[id]=at;cell[at]=id+1;kind[id]=1u;
+        pos[id]=at;previous[id]=at;write_cell(at,id+1);kind[id]=1u;
         set_motion(id,impulse+dir*.65);
     }
     meta[1]+=uint(count);meta[6]-=uint(count);
@@ -238,7 +246,7 @@ void fracture(vec3 point,float radius,vec3 push) {
     for(int z=-r;z<=r;++z)for(int y=-r;y<=r;++y)for(int x=-r;x<=r;++x) {
         ivec3 p=mid+ivec3(x,y,z);
         if(!inside(p))continue;
-        int at=flat_cell(p),raw=cell[at];if(raw<=0)continue;
+        int at=flat_cell(p),raw=read_cell(at);if(raw<=0)continue;
         int id=raw-1;uint k=kind[id];
         if((k!=3u && k!=4u && k!=5u) || distance(center(at),point)>radius)continue;
         kind[id]=k==4u?7u:(k==3u?8u:9u);
@@ -256,6 +264,7 @@ void action() {
     float power=clamp(intBitsToFloat(input_words[23]),0.,1.);
     if(act==1) compact(point,radius);
     if(act==2) unpack(vec3(0));
+    if(act==3 && s[PACK_MASS]==0 && length(dir)>.001) compact(point,radius);
     if(act==3 && s[PACK_MASS]>0 && length(dir)>.001) {
         store_vec(IMPULSE,normalize(dir)*(8.+7.*power));
         int root=s[PACK_ID]-1;set_motion(root,vec3(0));s[FLYING]=1;s[ACTION_RESULT]=3;
@@ -275,14 +284,19 @@ void advance_projectile() {
             if(abs(offset[axis])<.5*h())continue;
             int direction=offset[axis]>0.?1:-1;
             ivec3 next=xyz(pos[root]);next[axis]+=direction;
-            int raw=inside(next)?cell[flat_cell(next)]:-3;
+            int raw=inside(next)?read_cell(flat_cell(next)):-3;
             uint k=material(raw);
             if(raw<0 || k==3u || k==4u || k==5u || k==6u) {
                 s[CONTACTS]++;s[FLYING]=0;
                 if(inside(next) && raw>0)fracture(center(flat_cell(next)),.26,normalize(v)*2.4);
                 unpack(v*.12);return;
             }
-            swap_with_target(root,flat_cell(next));offset[axis]-=float(direction)*h();
+            if(!swap_with_target(root,flat_cell(next))){
+                previous[root]=start;
+                for(int a=0;a<3;++a)travel[3*root+a]=offset[a];
+                return;
+            }
+            offset[axis]-=float(direction)*h();
         }
     }
     previous[root]=start;
@@ -297,9 +311,9 @@ void flow(int id,int phase) {
         int parity=(phase-8+(tick()&1))&1;
         int dy=(p.y&1)==parity?1:-1;
         ivec3 next=p+ivec3(0,dy,0);if(!inside(next))return;
-        int dest=flat_cell(next),raw=cell[dest];
-        if(dy==-1 && raw==0){swap_with_target(id,dest);atomicAdd(s[WATER_MOVES],1);}
-        if(dy==1 && raw>0 && kind[raw-1]==1u){swap_with_target(id,dest);atomicAdd(s[SWAPS],1);}
+        int dest=flat_cell(next),raw=read_cell(dest);
+        if(dy==-1 && raw==0 && swap_with_target(id,dest))atomicAdd(s[WATER_MOVES],1);
+        if(dy==1 && raw>0 && kind[raw-1]==1u && swap_with_target(id,dest))atomicAdd(s[SWAPS],1);
         return;
     }
     if((p.y&1)!=(tick()&1))return;
@@ -307,45 +321,58 @@ void flow(int id,int phase) {
     int parity=(group>>1)&1, dir=(group&4)==0?1:-1;
     if((p[axis]&1)!=parity)return;
     ivec3 next=p;next[axis]+=dir;if(!inside(next))return;
-    int dst=flat_cell(next);if(cell[dst]!=0)return;
+    int dst=flat_cell(next);if(read_cell(dst)!=0)return;
     ivec3 below=p-ivec3(0,1,0), drop=next-ivec3(0,1,0),above=p+ivec3(0,1,0);
-    bool supported=!inside(below) || cell[flat_cell(below)]!=0;
-    bool drain=inside(drop) && cell[flat_cell(drop)]==0;
-    bool head=inside(above) && water(cell[flat_cell(above)]);
-    if(supported && (drain || head)){swap_with_target(id,dst);atomicAdd(s[WATER_MOVES],1);}
+    bool supported=!inside(below) || read_cell(flat_cell(below))!=0;
+    bool drain=inside(drop) && read_cell(flat_cell(drop))==0;
+    bool head=inside(above) && water(read_cell(flat_cell(above)));
+    if(supported && (drain || head) && swap_with_target(id,dst))atomicAdd(s[WATER_MOVES],1);
 }
-void raycast() {
-    s[RAY_HIT]=0;
-    if(input_words[5]==0)return;
-    vec3 o=input_vec(6),d=input_vec(9);float extent=intBitsToFloat(input_words[12]);
-    if(length(d)<.00001 || extent<=0.)return;
+int trace(vec3 o,vec3 d,float extent,bool liquids,out vec3 point,out vec3 normal) {
+    point=o;normal=vec3(0);
+    if(length(d)<.00001 || extent<=0.)return 0;
     d=normalize(d);
     vec3 safe=vec3(abs(d.x)<1e-8?1e-8:d.x,abs(d.y)<1e-8?1e-8:d.y,abs(d.z)<1e-8?1e-8:d.z);
     vec3 lo=(vec3(0)-o)/safe,hi=(vec3(dims())*h()-o)/safe;
     vec3 near_v=min(lo,hi), far_v=max(lo,hi);
     float start=max(0.,max(near_v.x,max(near_v.y,near_v.z)));
     float end=min(extent,min(far_v.x,min(far_v.y,far_v.z)));
-    if(end<start)return;
+    if(end<start)return 0;
     float time=start+.00001;
     ivec3 p=clamp(ivec3(floor((o+d*time)/h())),ivec3(0),dims()-1),dir=ivec3(sign(d));
     vec3 step_time=vec3(h())/abs(safe);
     vec3 next=(vec3(p)+max(vec3(dir),vec3(0)))*h();
     next=(next-o)/safe;
     for(int a=0;a<3;++a)if(dir[a]==0)next[a]=1e20;
-    vec3 normal=vec3(0);
     for(int it=0;it<dims().x+dims().y+dims().z+3 && inside(p) && time<=end;++it) {
-        int raw=cell[flat_cell(p)];
-        if(raw!=0 && raw!=BODY) {
-            s[RAY_HIT]=1;s[RAY_KIND]=int(material(raw));store_vec(RAY_POS,o+d*(time+.0001));store_vec(RAY_NORMAL,normal);return;
+        int raw=read_cell(flat_cell(p));
+        if(raw!=0 && raw!=BODY && (liquids || !water(raw))) {
+            point=o+d*(time+.0001);return int(material(raw));
         }
         int a=next.x<=next.y && next.x<=next.z?0:(next.y<=next.z?1:2);
         time=next[a];next[a]+=step_time[a];p[a]+=dir[a];normal=vec3(0);normal[a]=-float(dir[a]);
     }
-    store_vec(RAY_POS,o+d*extent);s[RAY_KIND]=0;
+    point=o+d*extent;return 0;
+}
+void raycast() {
+    vec3 point,normal;
+    int k=0;
+    if(input_words[5]!=0) {
+        k=trace(input_vec(6),input_vec(9),intBitsToFloat(input_words[12]),input_words[13]==0,point,normal);
+        store_vec(RAY_POS,point);store_vec(RAY_NORMAL,normal);
+    }
+    s[RAY_HIT]=k!=0?1:0;s[RAY_KIND]=k;
+    int count=clamp(input_words[24],0,6);
+    s[56]=count;
+    for(int i=0;i<count;i++) {
+        int a=25+i*7;
+        k=trace(input_vec(a),input_vec(a+3),intBitsToFloat(input_words[a+6]),false,point,normal);
+        s[57+i]=floatBitsToInt(k!=0?distance(point,input_vec(a)):-1.);
+    }
 }
 void main() {
     int id=int(gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*gl_WorkGroupSize.x),phase=pc.size_phase.w;
-    if(phase>=8 && phase<=10){flow(id,phase);return;}
+    if(phase>=8 && phase<=10){flow(id+floatBitsToInt(pc.scale_dt.z),phase);return;}
     if(phase==2 || phase==4 || phase==5 || phase==6) {
         if(id>=pc.clock_span.z*pc.clock_span.z)return;
         if(phase==2)survey(id);if(phase==4)plan_body(id);if(phase==5)old_body_column(id);if(phase==6)new_body_column(id);
@@ -356,6 +383,7 @@ void main() {
     if(phase==11){action();advance_projectile();}
     if(phase==12){
         raycast();for(int k=0;k<7;++k)s[COUNTS+k]=int(meta[k]);
+        s[54]=paged_storage()?cell[7]:0;
         if(s[PACK_MASS]>0)store_vec(PACK_POINT,center(pos[s[PACK_ID]-1]));
     }
 }

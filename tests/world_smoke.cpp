@@ -474,6 +474,25 @@ static bool moving_body_occupancy(somevoxel::World &world) {
     return world.spawn_packed_particle(point(17, 6, 13), 2) != 0;
 }
 
+static bool resident_handoff(somevoxel::World &world) {
+    using somevoxel::World;
+    const auto shape = World::dimensions();
+    const int layer = shape.x * shape.z;
+    const int32_t floor[] = {0, 0, 0, 12, 1, 12, World::Stone};
+    const int32_t cells[] = {layer + shape.x * 4 + 4, -1, -1, layer + shape.x * 5 + 8};
+    const int32_t kinds[] = {6, 6, 6, 2};
+    const float motion[12] = {};
+    if (!world.load_resident(floor, 7, cells, kinds, motion, motion, 4)) return false;
+    const auto first = world.status();
+    const float h = first.cell_size;
+    const auto pool = somevoxel::Vec3(8.5f, 1.5f, 5.5f) * h;
+    if (first.sand_mass != 3 || first.water != 1 || world.sample(pool) != World::Water) return false;
+    const int32_t duplicate[] = {cells[0], cells[0]};
+    const int32_t sand[] = {1, 1};
+    return !world.load_resident(floor, 7, duplicate, sand, motion, motion, 2) &&
+            world.status().sand_mass == first.sand_mass && world.sample(pool) == World::Water;
+}
+
 int main() {
     if (!sparse_row_masks()) {
         std::cerr << "Sparse row masks lost occupancy at a band boundary\n";
@@ -485,6 +504,10 @@ int main() {
     }
     using somevoxel::World;
     World world;
+    if (!resident_handoff(world)) {
+        std::cerr << "Resident handoff lost material or modified the world on failure\n";
+        return 1;
+    }
     if (!water_frontier_order<uint32_t>(0) || !water_frontier_order<uint64_t>(uint64_t(UINT32_MAX) - 2)) {
         std::cerr << "Water displacement candidates diverged from cost and cell order\n";
         return 1;

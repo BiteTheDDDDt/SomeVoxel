@@ -1,0 +1,58 @@
+#ifndef SOMEVOXEL_OCCUPANCY
+#define SOMEVOXEL_OCCUPANCY
+// The legacy dense layout keeps raw int cells. Large grids store a header,
+// a direct directory of 8^3 tiles, tags for newly touched tiles, and cell pages
+// in this same SSBO. All public positions remain full-world row-major indices.
+bool paged_storage() {
+    return GRID_SIZE.x * GRID_SIZE.y * GRID_SIZE.z >= 0x10000000;
+}
+ivec2 tile_and_offset(int index) {
+    int row = index / GRID_SIZE.x;
+    ivec3 p = ivec3(index % GRID_SIZE.x, row / GRID_SIZE.z, row % GRID_SIZE.z);
+    ivec3 tile = p >> 3;
+    int key = tile.x + cell[0] * (tile.z + cell[1] * tile.y);
+    int offset = (p.x & 7) + 8 * ((p.z & 7) + 8 * (p.y & 7));
+    return ivec2(key, offset);
+}
+int read_cell(int index) {
+    if (!paged_storage()) return cell[index];
+    if (index < cell[2]) return -3;
+    ivec2 tile = tile_and_offset(index);
+    int page = cell[8 + tile.x];
+    return page == 0 ? 0 : cell[cell[4] + (page-1)*512 + tile.y];
+}
+#ifdef STORAGE_WRITE
+int reserve_cell(int index) {
+    if (!paged_storage()) return index;
+    if (index < cell[2]) return -1;
+    ivec2 tile = tile_and_offset(index);
+    int page = atomicAdd(cell[8 + tile.x], 0);
+    if (page == 0) {
+        // Every tag owns pre-zeroed cell storage. Contenders for the same tile
+        // converge on the same tag without spinning on another shader lane.
+        uint key = uint(tile.x + 1);
+        uint hash = key * 0x9e3779b9u;
+        hash = (hash ^ (hash >> 16)) * 0x7feb352du;
+        uint mask = uint(cell[6] - 1);
+        for (uint probe = 0u; probe < min(512u, mask + 1u); ++probe) {
+            int slot = int((hash + probe) & mask);
+            int old = atomicCompSwap(cell[cell[3] + slot], 0, int(key));
+            if (old == 0 || uint(old) == key) {
+                page = cell[5] + slot + 1;
+                atomicExchange(cell[8 + tile.x], page);
+                break;
+            }
+        }
+        if (page == 0) { atomicOr(cell[7], 1); return -1; }
+    }
+    return cell[4] + (page-1)*512 + tile.y;
+}
+void write_cell(int index, int value) {
+    int slot = reserve_cell(index);
+    if (slot >= 0) cell[slot] = value;
+}
+bool writable_cell(int index) {
+    return !paged_storage() || reserve_cell(index) >= 0;
+}
+#endif
+#endif

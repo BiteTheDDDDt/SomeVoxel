@@ -203,6 +203,37 @@ public:
 
 #include "detail/sand_tiles.hpp"
 
+    // Full endpoint indices avoid a range-dependent format change when spells move
+    // a particle across a long distance. Each coarse record keeps its palette style.
+public:
+    godot::Array sand_draw_state() const {
+        const size_t fine = grains.size(), coarse = gravel.size(), count = fine + coarse;
+        godot::PackedByteArray current, previous, styles;
+        if (current.resize(count * sizeof(int32_t)) != godot::OK ||
+            previous.resize(count * sizeof(int32_t)) != godot::OK ||
+            styles.resize(coarse * sizeof(uint32_t)) != godot::OK) return {};
+        if (count) {
+            auto *p = reinterpret_cast<int32_t *>(current.ptrw());
+            auto *q = reinterpret_cast<int32_t *>(previous.ptrw());
+            grains.copy_presentation(p, q, tick);
+            auto *style = coarse ? reinterpret_cast<uint32_t *>(styles.ptrw()) : nullptr;
+            for (size_t i = 0; i < coarse; ++i) {
+                const Grain &g = gravel[i];
+                p[fine+i] = g.position;
+                q[fine+i] = grain_interpolates(g) ? g.previous : g.position;
+                style[i] = (g.extent == 8 ? 3u : g.extent == 4 ? 2u : 1u) | (g.sand_units ? 4u : 0u);
+            }
+        }
+        godot::Array result;
+        result.push_back(godot::Vector3i(nx, ny, nz));
+        result.push_back(int(fine));
+        result.push_back(int(coarse));
+        result.push_back(current);
+        result.push_back(previous);
+        result.push_back(styles);
+        return result;
+    }
+
     // Both encodings preserve grain order and interpolation endpoints. A short
     // packet stores the flat cell, palette entry and signed XYZ displacement.
     template <bool Compact = false>

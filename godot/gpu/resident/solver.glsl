@@ -15,6 +15,9 @@ layout(push_constant,std430) uniform Params {
     vec4 units;  // pitch, dt, pull radius, ID capacity
 } pc;
 
+#define GRID_SIZE pc.shape.xyz
+#define STORAGE_WRITE
+#include "storage_pages.glslinc"
 bool granular(uint k) { return k == 1u || (k >= 7u && k <= 9u); }
 ivec3 xyz(int p) {
     int row = p/pc.shape.x;
@@ -22,7 +25,7 @@ ivec3 xyz(int p) {
 }
 int occupant(ivec3 q) {
     if (any(lessThan(q,ivec3(0))) || any(greaterThanEqual(q,pc.shape.xyz))) return -3;
-    return cell[q.x+pc.shape.x*(q.z+pc.shape.z*q.y)];
+    return read_cell(q.x+pc.shape.x*(q.z+pc.shape.z*q.y));
 }
 uint hash_cell(uint k) {
     k ^= k>>16; k *= 0x7feb352du; k ^= k>>15; k *= 0x846ca68bu;
@@ -40,7 +43,7 @@ void integrate(int id, int p) {
     vec3 a=vec3(0,-13,0);
     if (pulled) {
         float response=clamp((1.0-distance2/radius2)*2.8,0.0,1.0);
-        a+=offset*(94.0*response)-v*(13.0*sqrt(response));
+        a+=offset*(94.0*response*pc.field.w)-v*(13.0*sqrt(response*pc.field.w));
     }
     if (v.y<=0 && a.y<=0) {
         ivec3 below=loc-ivec3(0,1,0);
@@ -77,7 +80,7 @@ void solve_face(int id, int p, int phase) {
     int loc=xyz(p)[k], dir=(loc&1)==parity ? 1 : -1;
     int stride=k==0 ? 1 : (k==1 ? pc.shape.x*pc.shape.z : pc.shape.x);
     int q=p+dir*stride;
-    int other=(loc+dir<0 || loc+dir>=pc.shape[k]) ? -3 : cell[q];
+    int other=(loc+dir<0 || loc+dir>=pc.shape[k]) ? -3 : read_cell(q);
     float h=pc.units.x;
     int a=3*id+k;
     if (other>0 && granular(kind[other-1])) {
@@ -97,21 +100,19 @@ void solve_face(int id, int p, int phase) {
             travel[a]=0;
             if (velocity[a]*dir>0) velocity[a]=0;
         } else {
-            cell[p]=0; cell[q]=id+1; pos[id]=q;
+            if (!writable_cell(q)) return;
+            write_cell(p,0); write_cell(q,id+1); pos[id]=q;
             travel[a]-=dir*h;
         }
     }
 }
 void main() {
-    int id=int(gl_GlobalInvocationID.x);
-    if (id>=int(pc.units.w)) return;
-    if (id>=int(meta[0])) {
-        if (pc.shape.w==8) { pos[id]=-1; previous[id]=-1; kind[id]=0u; }
-        return;
-    }
+    int id=int(gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*gl_WorkGroupSize.x);
+    if (id>=int(meta[0])) return;
     if (pc.shape.w==8) {
         int p=pos[id];
-        if (p<0 || p>=pc.shape.x*pc.shape.y*pc.shape.z || kind[id]<1u || kind[id]>5u || atomicCompSwap(cell[p],0,id+1)!=0) {
+        int slot=(p>=0 && p<pc.shape.x*pc.shape.y*pc.shape.z) ? reserve_cell(p) : -1;
+        if (slot<0 || kind[id]<1u || kind[id]>5u || atomicCompSwap(cell[slot],0,id+1)!=0) {
             pos[id]=-1; previous[id]=-1; kind[id]=0u;
             atomicAdd(meta[7],1u);
         } else {

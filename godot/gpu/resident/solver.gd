@@ -3,6 +3,8 @@ extends Node3D
 signal state_updated(data: Dictionary)
 
 const CONTACT = preload("solver.glsl")
+const SEED = preload("seed_layout.glsl")
+const PagedGrid = preload("resident_grid.gd")
 const PACK = preload("pack.glsl")
 const PARTICLES = preload("particles.gdshader")
 const INTERACTIONS = preload("interactions.gd")
@@ -31,6 +33,7 @@ class DeviceWork extends RefCounted:
 	var pitch: float
 	var maximum: int
 	var groups: int
+	var contact_groups: int
 	var tick_id := 0
 	var error := ""
 	var shared: Array[RID] = []
@@ -47,6 +50,9 @@ class DeviceWork extends RefCounted:
 	var closed := false
 	var snapshot: Dictionary
 	var particle_snapshot: Array[Dictionary]=[]
+	var export_data: Dictionary
+	var paged: RefCounted
+	var dispatch_x := 65535
 
 	func binding(index: int, rid: RID, image := false) -> RDUniform:
 		var u := RDUniform.new()
@@ -86,22 +92,37 @@ class DeviceWork extends RefCounted:
 			return
 		draw_command=RenderingServer.multimesh_get_command_buffer_rd_rid(multi)
 		groups=ceili(maximum/128.0)
-		if groups>rd.limit_get(RenderingDevice.LIMIT_MAX_COMPUTE_WORKGROUP_COUNT_X):
-			error="Particle capacity exceeds this GPU's dispatch size."
-			return
+		dispatch_x = mini(65535, rd.limit_get(RenderingDevice.LIMIT_MAX_COMPUTE_WORKGROUP_COUNT_X))
 		program(CONTACT)
 		if not error.is_empty(): return
 		program(PACK)
 		if not error.is_empty(): return
-		var pos: PackedInt32Array=seed.positions
-		var kinds: PackedInt32Array=seed.kinds
+		var pos: PackedInt32Array=seed.get("positions", PackedInt32Array())
+		var kinds: PackedInt32Array=seed.get("kinds", PackedInt32Array())
+		var boxes: PackedInt32Array=seed.get("boxes", PackedInt32Array())
+		var initialized := int(seed.get("id_count", pos.size()))
+		contact_groups = groups
 		var initial_velocity: PackedFloat32Array=seed.get("velocities",PackedFloat32Array())
 		var terrain: PackedInt32Array=seed.get("static_cells",PackedInt32Array())
 		shared.append(allocate(maximum*4,pos.to_byte_array()))
 		shared.append(allocate(maximum*12,initial_velocity.to_byte_array(),true))
 		shared.append(allocate(maximum*12,PackedByteArray(),true))
-		shared.append(allocate(shape.x*shape.y*shape.z*4,terrain.to_byte_array(),true))
-		shared.append(allocate(32,PackedInt32Array([pos.size(),0,0,0,0,0,0,0]).to_byte_array()))
+		if shape.x * shape.y * shape.z >= PagedGrid.PAGE_THRESHOLD:
+			paged = PagedGrid.new()
+			paged.configure(shape, seed)
+			shared.append(allocate(paged.storage_bytes, paged.directory_prefix.to_byte_array(), true))
+			paged.directory_prefix = PackedInt32Array()
+		else:
+			shared.append(allocate(shape.x*shape.y*shape.z*4, terrain.to_byte_array(), true))
+			var floor_count := int(seed.get("floor_layers", 0)) * shape.x * shape.z
+			if floor_count > 0 and shared[3].is_valid():
+				var slab := PackedInt32Array()
+				slab.resize(mini(262144, floor_count))
+				slab.fill(-3)
+				var bytes := slab.to_byte_array()
+				for offset in range(0, floor_count, slab.size()):
+					rd.buffer_update(shared[3], offset*4, mini(slab.size(), floor_count-offset)*4, bytes)
+		shared.append(allocate(32,PackedInt32Array([initialized,0,0,0,0,0,0,0]).to_byte_array()))
 		shared.append(allocate(maximum*4))
 		shared.append(allocate(maximum*4,kinds.to_byte_array()))
 		var inputs: Array[RDUniform]=[]
@@ -133,6 +154,36 @@ class DeviceWork extends RefCounted:
 		if not interaction.prepare(rd,shared,shape,pitch,maximum):
 			error="GPU material interaction setup failed. " + str(interaction.error)
 			return
+		if not boxes.is_empty():
+			# A stable ID's water membership never changes. Before a shattering
+			# action, only IDs originally seeded as sand can be granular.
+			var sand_end := 0
+			interaction.water_start = initialized
+			interaction.water_end = 0
+			for i in range(0, boxes.size(), 8):
+				var after := boxes[i+7]+(boxes[i+3]-boxes[i])*(boxes[i+4]-boxes[i+1])*(boxes[i+5]-boxes[i+2])
+				if boxes[i+6] == 1:
+					sand_end = after
+				elif boxes[i+6] == 2:
+					interaction.water_start = mini(interaction.water_start, boxes[i+7])
+					interaction.water_end = after
+			if interaction.water_end == 0:
+				interaction.water_start = 0
+			contact_groups = ceili(sand_end/128.0)
+			program(SEED)
+			if not error.is_empty(): return
+			var seed_bindings: Array[RDUniform] = [binding(0, shared[0]), binding(1, shared[6])]
+			sets.append(rd.uniform_set_create(seed_bindings, shaders[2], 0))
+			if not sets[2].is_valid():
+				error = "Could not bind the GPU box seed buffers."
+				return
+			var init := rd.compute_list_begin()
+			bind_program(init, 2)
+			for i in range(0, boxes.size(), 8):
+				var extent := Vector3i(boxes[i+3]-boxes[i], boxes[i+4]-boxes[i+1], boxes[i+5]-boxes[i+2])
+				var push := PackedInt32Array([boxes[i],boxes[i+1],boxes[i+2],boxes[i+6], extent.x,extent.y,extent.z,boxes[i+7],shape.x,shape.y,shape.z,0]).to_byte_array()
+				dispatch(init, push, ceili(extent.x*extent.y*extent.z/128.0))
+			rd.compute_list_end()
 		var list := rd.compute_list_begin()
 		bind_program(list,0)
 		dispatch(list,contact_push(8,Vector3.ZERO,false),groups)
@@ -149,11 +200,12 @@ class DeviceWork extends RefCounted:
 
 	func dispatch(list: int,push: PackedByteArray,n: int) -> void:
 		rd.compute_list_set_push_constant(list,push,push.size())
-		rd.compute_list_dispatch(list,n,1,1)
+		var y := ceili(n/float(dispatch_x))
+		rd.compute_list_dispatch(list, ceili(n/float(y)), y, 1)
 
-	func contact_push(phase: int, field: Vector3, pull: bool) -> PackedByteArray:
+	func contact_push(phase: int, field: Vector3, pull: bool, radius := 2.4, strength := 1.0) -> PackedByteArray:
 		var bytes := PackedInt32Array([shape.x,shape.y,shape.z,phase]).to_byte_array()
-		bytes.append_array(PackedFloat32Array([field.x,field.y,field.z,float(pull),pitch,DT,2.4,float(maximum)]).to_byte_array())
+		bytes.append_array(PackedFloat32Array([field.x,field.y,field.z,strength if pull else 0.0,pitch,DT,radius,float(maximum)]).to_byte_array())
 		return bytes
 
 	func pack(list: int) -> void:
@@ -165,19 +217,22 @@ class DeviceWork extends RefCounted:
 
 	func advance(steps: int,cmd: Dictionary,field: Vector3,pull: bool) -> void:
 		if closed: return
+		if cmd.get("action", "") in ["impact", "launch"]:
+			contact_groups = groups
 		var constants: Array[PackedByteArray]=[]
 		for phase in 7:
-			constants.append(contact_push(phase,field,pull))
+			constants.append(contact_push(phase,field,pull,cmd.get("field_radius",2.4),cmd.get("field_strength",1.0)))
 		for step_index in steps:
 			tick_id+=1
 			interaction.dispatch(cmd,tick_id,DT)
 			var list := rd.compute_list_begin()
-			bind_program(list,0)
-			dispatch(list,constants[0],groups)
-			for pass_index in 4:
-				for phase in range(1,7):
-					rd.compute_list_add_barrier(list)
-					dispatch(list,constants[phase],groups)
+			if contact_groups > 0:
+				bind_program(list,0)
+				dispatch(list,constants[0],contact_groups)
+				for pass_index in 4:
+					for phase in range(1,7):
+						rd.compute_list_add_barrier(list)
+						dispatch(list,constants[phase],contact_groups)
 			if step_index+1==steps:
 				rd.compute_list_add_barrier(list)
 				pack(list)
@@ -213,16 +268,21 @@ class DeviceWork extends RefCounted:
 			feedback.call_deferred({"drawn":bytes.decode_u32(0),"draw_tick":stamp})
 
 	func inspect(probes: PackedInt32Array) -> void:
-		snapshot=inventory(rd.buffer_get_data(shared[4]))
+		var actual_inventory := inventory(rd.buffer_get_data(shared[4]))
+		snapshot = actual_inventory.duplicate()
 		snapshot["tick"]=tick_id
 		snapshot["capacity"]=maximum
 		snapshot["drawn"]=rd.buffer_get_data(visible_count).decode_u32(0)
+		snapshot["occupancy_bytes"] = paged.storage_bytes if paged else shape.x*shape.y*shape.z*4
+		if paged:
+			snapshot["initial_pages"] = paged.initial_pages
+			snapshot["reserve_pages"] = paged.reserve_pages
 		var contents := PackedInt32Array()
 		var materials := PackedInt32Array()
 		for p in probes:
 			var token := 0
 			if p>=0 and p<shape.x*shape.y*shape.z:
-				token=rd.buffer_get_data(shared[3],p*4,4).decode_s32(0)
+				token = paged.read_probe(rd,shared[3],shape,p) if paged else rd.buffer_get_data(shared[3],p*4,4).decode_s32(0)
 			contents.append(token)
 			materials.append(rd.buffer_get_data(shared[6],(token-1)*4,4).decode_u32(0) if token>0 else -token)
 		snapshot["probe_cells"]=contents
@@ -230,6 +290,28 @@ class DeviceWork extends RefCounted:
 		if interaction.has_method("snapshot"):
 			snapshot.merge(interaction.snapshot(),true)
 			snapshot["gpu_tick"]=snapshot["tick"]
+		if paged:
+			snapshot["occupancy_exhausted"] = rd.buffer_get_data(shared[3],28,4).decode_u32(0) != 0
+		snapshot.merge(actual_inventory, true)
+
+	func read_export() -> void:
+		var state: Dictionary = interaction.snapshot()
+		state.merge(inventory(rd.buffer_get_data(shared[4])), true)
+		if paged:
+			state["occupancy_exhausted"] = rd.buffer_get_data(shared[3],28,4).decode_u32(0) != 0
+		var count := int(state.allocated)
+		var velocity := rd.buffer_get_data(shared[1], 0, count*12).to_float32_array() if count else PackedFloat32Array()
+		if state.get("flying",false):
+			var root := int(state.get("packed_id",-1))
+			if root>=0 and root<count:
+				var speed: Vector3 = state.packed_velocity
+				for axis in 3: velocity[root*3+axis] = speed[axis]
+		export_data = state
+		export_data["initialized"] = count
+		export_data["positions"] = rd.buffer_get_data(shared[0],0,count*4).to_int32_array() if count else PackedInt32Array()
+		export_data["kinds"] = rd.buffer_get_data(shared[6],0,count*4).to_int32_array() if count else PackedInt32Array()
+		export_data["velocities"] = velocity
+		export_data["travel"] = rd.buffer_get_data(shared[2],0,count*12).to_float32_array() if count else PackedFloat32Array()
 
 	func inspect_particles(ids: PackedInt32Array) -> void:
 		particle_snapshot.clear()
@@ -263,8 +345,30 @@ func initialize(grid: Vector3i, pitch: float, count: int, seed: Dictionary) -> b
 	var terrain: PackedInt32Array=seed.get("static_cells",PackedInt32Array())
 	var velocities: PackedFloat32Array=seed.get("velocities",PackedFloat32Array())
 	var volume := grid.x*grid.y*grid.z
-	if not is_inside_tree() or grid.x<=0 or grid.y<=0 or grid.z<=0 or volume>=0x10000000 or pitch<=0 or count<=0 or pos.size()>count or kinds.size()!=pos.size() or (not terrain.is_empty() and terrain.size()!=volume) or (not velocities.is_empty() and velocities.size()!=pos.size()*3):
+	if not is_inside_tree() or grid.x<=0 or grid.y<=0 or grid.z<=0 or volume>0x40000000 or pitch<=0 or count<=0 or pos.size()>count or kinds.size()!=pos.size() or (not terrain.is_empty() and terrain.size()!=volume) or (not velocities.is_empty() and velocities.size()!=pos.size()*3):
 		last_error="Invalid GPU world dimensions, seed buffers or particle capacity."
+		return false
+	var boxes: PackedInt32Array = seed.get("boxes", PackedInt32Array())
+	var initialized := int(seed.get("id_count", pos.size()))
+	var floor_layers := int(seed.get("floor_layers", 0))
+	if initialized > count or floor_layers < 0 or floor_layers > grid.y or boxes.size() % 8 != 0 or (volume >= PagedGrid.PAGE_THRESHOLD and not terrain.is_empty()):
+		last_error = "Invalid GPU occupancy seed."
+		return false
+	if not boxes.is_empty():
+		var next := 0
+		for i in range(0, boxes.size(), 8):
+			var lo := Vector3i(boxes[i],boxes[i+1],boxes[i+2])
+			var hi := Vector3i(boxes[i+3],boxes[i+4],boxes[i+5])
+			var d := hi-lo
+			if lo.x<0 or lo.y<floor_layers or lo.z<0 or hi.x>grid.x or hi.y>grid.y or hi.z>grid.z or d.x<=0 or d.y<=0 or d.z<=0 or boxes[i+6]<1 or boxes[i+6]>5 or boxes[i+7]!=next:
+				last_error = "Invalid material rectangle or stable ID range."
+				return false
+			next += d.x*d.y*d.z
+		if next != initialized or not pos.is_empty():
+			last_error = "The resident box seed must account for every initialized particle."
+			return false
+	elif initialized != pos.size():
+		last_error = "The resident particle seed does not match its ID count."
 		return false
 	if not RenderingServer.get_rendering_device():
 		last_error="This demo needs a Vulkan, D3D12 or Metal RenderingDevice."
@@ -324,6 +428,14 @@ func debug_snapshot(probes: PackedInt32Array=PackedInt32Array()) -> Dictionary:
 	RenderingServer.force_sync()
 	var result := latest_state.duplicate()
 	result.merge(_work.snapshot,true)
+	return result
+
+func export_state() -> Dictionary:
+	if not operational: return {"error":last_error}
+	RenderingServer.call_on_render_thread(_work.read_export)
+	RenderingServer.force_sync()
+	var result := _work.export_data
+	_work.export_data = {}
 	return result
 
 func debug_particles(ids: PackedInt32Array) -> Array[Dictionary]:

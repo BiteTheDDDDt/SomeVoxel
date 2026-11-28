@@ -10,6 +10,8 @@ layout(set=0,binding=5,std430) buffer Visible { uint visible_count; };
 layout(set=0,binding=6,std430) buffer Draw { uint command[]; };
 layout(rgba16ui,set=0,binding=7) uniform writeonly uimage2D packed_cells;
 layout(push_constant,std430) uniform Params { ivec4 shape; ivec4 draw; } pc;
+#define GRID_SIZE pc.shape.xyz
+#include "storage_pages.glslinc"
 shared uint n, base;
 void write_slot(uint i,uvec4 value) {
     imageStore(packed_cells,ivec2(i%pc.draw.x,i/pc.draw.x),value);
@@ -24,7 +26,7 @@ bool exposed(int p) {
     if (any(equal(q,ivec3(0))) || any(equal(q,pc.shape.xyz-1))) return true;
     int steps[6]=int[6](1,-1,nx,-nx,layer,-layer);
     for (int k=0;k<6;k++) {
-        int peer=cell[p+steps[k]];
+        int peer=read_cell(p+steps[k]);
         // The renderer draws current cell centres. Positive IDs are opaque cubes;
         // -3 is the static scenery mesh. Air and undrawn proxies expose a face.
         if (peer<=0 && peer!=-3) return true;
@@ -32,7 +34,7 @@ bool exposed(int p) {
     return false;
 }
 void main() {
-    uint id=gl_GlobalInvocationID.x, lane=gl_LocalInvocationIndex;
+    uint id=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*gl_WorkGroupSize.x, lane=gl_LocalInvocationIndex;
     if (pc.shape.w==0) {
         if (id==0u) visible_count=0u;
         return;
@@ -60,6 +62,10 @@ void main() {
         int old=previous[id];
         uint a=uint(p)|(material<<28u);
         uint b=uint(old<0 ? p : old)|(shade_key(id)<<28u);
+        if (paged_storage()) {
+            a=uint(p)|((material&3u)<<30u);
+            b=uint(old<0 ? p : old)|((material>>2u)<<30u);
+        }
         write_slot(base+slot,uvec4(a&65535u,a>>16u,b&65535u,b>>16u));
     }
 }

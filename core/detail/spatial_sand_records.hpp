@@ -115,6 +115,19 @@ public:
     Presentation presentation_at(size_t id) const {
         return spatial() ? Presentation{positions[id], previous_positions[id], presentation_tick} : presentation_of(linear[id]);
     }
+    void copy_presentation(int32_t *current, int32_t *previous, uint32_t tick) const {
+        if (spatial()) {
+            std::copy(positions.begin(), positions.end(), current);
+            const auto &history = presentation_tick == tick ? previous_positions : positions;
+            std::copy(history.begin(), history.end(), previous);
+            return;
+        }
+        for (size_t id = 0; id < linear.size(); ++id) {
+            const Grain &grain = linear[id];
+            current[id] = grain.position;
+            previous[id] = grain.moved == tick ? grain.previous : grain.position;
+        }
+    }
     // A grain interpolates from its position at the start of the current tick.
     // Ordinary moves only update the current ID slot, even on a second crossed face.
     void begin_tick(uint32_t tick) {

@@ -3,14 +3,16 @@ extends RefCounted
 const BODY_RADIUS := 0.21
 const BODY_HEIGHT := 1.48
 const PACK_LIMIT := 128
-const INPUT_WORDS := 24
-const STATE_WORDS := 56
+const INPUT_WORDS := 67
+const STATE_WORDS := 64
 const ACTIONS := {"compact": 1, "release": 2, "launch": 3, "impact": 4}
 
 var device: RenderingDevice
 var dimensions := Vector3i.ZERO
 var cell_size := 0.0
 var capacity := 0
+var water_start := 0
+var water_end := 0
 var column_side := 0
 var column_height := 0
 var shader := RID()
@@ -26,6 +28,7 @@ func prepare(rd: RenderingDevice, shared: Array[RID], size: Vector3i, pitch: flo
 	dimensions = size
 	cell_size = pitch
 	capacity = maximum
+	water_end = maximum
 	if shared.size() != 7 or pitch <= 0.0 or maximum <= 0:
 		error = "Interactions require the seven shared world buffers, a positive pitch and capacity."
 		return false
@@ -80,6 +83,8 @@ func dispatch(commands: Dictionary, tick: int, dt: float) -> void:
 	input.resize(INPUT_WORDS * 4)
 	input.fill(0)
 	var body = commands.get("body")
+	if commands.get("remove_body", false):
+		input.encode_s32(0, -1)
 	if body is Vector3 and body.is_finite():
 		input.encode_s32(0, 1)
 		put_vector(input, 1, body)
@@ -91,6 +96,15 @@ func dispatch(commands: Dictionary, tick: int, dt: float) -> void:
 		put_vector(input, 6, origin)
 		put_vector(input, 9, direction)
 		input.encode_float(48, clampf(float(commands.get("ray_length", 10.0)), 0.01, 40.0))
+		input.encode_s32(52, int(not commands.get("include_water", true)))
+	var probes: Array = commands.get("probes", [])
+	var probe_count := mini(6, probes.size())
+	input.encode_s32(96, probe_count)
+	for i in probe_count:
+		var probe: Array = probes[i]
+		put_vector(input, 25+i*7, probe[0])
+		put_vector(input, 28+i*7, probe[1])
+		input.encode_float((31+i*7)*4, probe[2])
 	var act := str(commands.get("action", ""))
 	input.encode_s32(56, ACTIONS.get(act, 0))
 	input.encode_s32(60, int(commands.get("action_id", 0)))
@@ -99,13 +113,16 @@ func dispatch(commands: Dictionary, tick: int, dt: float) -> void:
 	input.encode_float(88, float(commands.get("radius", 0.35)))
 	input.encode_float(92, float(commands.get("strength", 0.8)))
 	device.buffer_update(control, 0, input.size(), input)
-	var constants := PackedInt32Array([dimensions.x, dimensions.y, dimensions.z, 0, tick, capacity, column_side, column_height]).to_byte_array()
+	var constants := PackedInt32Array([dimensions.x, dimensions.y, dimensions.z, 0, tick, water_end, column_side, column_height]).to_byte_array()
 	constants.append_array(PackedFloat32Array([cell_size, dt, 0, 0]).to_byte_array())
+	constants.encode_s32(40, water_start)
 	var list := device.compute_list_begin()
 	device.compute_list_bind_compute_pipeline(list, pipeline)
 	device.compute_list_bind_uniform_set(list, uniform_set, 0)
 	var phases := PackedInt32Array([0])
-	if input.decode_s32(0):
+	if input.decode_s32(0) < 0:
+		phases.append_array(PackedInt32Array([5, 3]))
+	elif input.decode_s32(0) > 0:
 		phases.append_array(PackedInt32Array([2, 1, 4, 5, 6, 3]))
 	phases.append_array(PackedInt32Array([11, 8, 9, 10, 12]))
 	for phase in phases:
@@ -115,10 +132,12 @@ func dispatch(commands: Dictionary, tick: int, dt: float) -> void:
 		if phase in [2, 4, 5, 6]:
 			work = column_side * column_side
 		elif phase >= 8 and phase <= 10:
-			work = capacity
+			work = water_end - water_start
+			if work == 0:
+				continue
 		var groups := ceili(work / 64.0)
-		var x := mini(groups, 65535)
-		device.compute_list_dispatch(list, x, ceili(groups / float(x)), 1)
+		var y := ceili(groups / 65535.0)
+		device.compute_list_dispatch(list, ceili(groups / float(y)), y, 1)
 		if phase != 12:
 			device.compute_list_add_barrier(list)
 	device.compute_list_end()
@@ -129,7 +148,11 @@ func readback(callback: Callable) -> Error:
 static func decode(data: PackedByteArray) -> Dictionary:
 	if data.size() < STATE_WORDS * 4:
 		return {}
+	var ranges := PackedFloat32Array()
+	for i in clampi(data.decode_s32(56 * 4), 0, 6):
+		ranges.append(data.decode_float((57+i)*4))
 	return {
+		"probe_ranges": ranges,
 		"tick": data.decode_s32(0), "body_active": bool(data.decode_s32(4)), "body_position": get_vector(data, 2),
 		"body_accepted": bool(data.decode_s32(20)), "grounded": bool(data.decode_s32(24)),
 		"ray_hit": bool(data.decode_s32(28)), "ray_position": get_vector(data, 8),
@@ -137,6 +160,7 @@ static func decode(data: PackedByteArray) -> Dictionary:
 		"displaced_water": data.decode_s32(48), "water_moves": data.decode_s32(52),
 		"sand_water_swaps": data.decode_s32(56), "fractured": data.decode_s32(60),
 		"action_id": data.decode_s32(64), "packed_mass": data.decode_s32(72),
+		"packed_id": data.decode_s32(68)-1, "packed_velocity": get_vector(data,20), "occupancy_exhausted": bool(data.decode_s32(216)),
 		"flying": bool(data.decode_s32(76)), "packed_position": get_vector(data, 48),
 		"body_reject_flags": data.decode_s32(108), "body_reject_cell": data.decode_s32(204),
 		"body_obstacle_y": data.decode_s32(104), "action_result": data.decode_s32(140), "projectile_hits": data.decode_s32(144),

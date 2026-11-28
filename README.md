@@ -53,7 +53,8 @@ Alternative CPU and GPU solvers can be tested independently using the [simulatio
 ## Build the Godot extension
 
 Godot 4.7 projects with a main RenderingDevice can use the GPU material solver in
-`godot/gpu/resident/`. The SomeAvatar riverbed demo uses it for both its 4 cm and 1 cm maps.
+`godot/gpu/resident/`. SomeAvatar uses it for free sand in its original canal and stone-wall
+maps at 4.5, 3, 2 and 1 cm. The 1 cm canal covers 1296 × 648 × 1008 logical cells.
 The solver owns the occupancy grid, particle IDs, sand contacts, water exchange, character
 displacement, compacted sand and destructible materials. It draws the exposed particles
 directly from GPU storage. The classic C++ solver and its element simulation remain available
@@ -68,6 +69,18 @@ to the solver are local metres. Each `step(ticks, commands, field, pull)` schedu
 1/120-second ticks. The `state_updated` signal supplies the accepted character position, ray
 hit and material counters asynchronously. `debug_snapshot()` explicitly waits for the GPU
 and is intended for tests.
+
+Large original maps can instead initialize the GPU from non-overlapping integer boxes.
+Each box supplies its minimum XYZ, exclusive maximum XYZ, material ID and first particle ID.
+`seed.boxes`, `seed.id_count` and `seed.floor_layers` select the paged grid and an implicit
+solid floor. The feedback flag `occupancy_exhausted` lets the game transfer ownership
+when its reserved page pool fills. A one-time `export_state()` returns the initialized
+positions, materials, velocity and residual travel. A new native world can import these
+arrays with `load_resident_state(fixed_boxes, positions, kinds, velocities, travel)`.
+This is how the demo preserves moved sand and fractured walls when switching spells.
+
+Native worlds can also use `godot/presentation/authoritative_sand.gd` to draw the same
+interpolated fine grains and packed blocks with GPU culling and indirect draws.
 
 The extension build requires Python in addition to CMake and a C++ compiler. CMake fetches and verifies a pinned archive of the Godot 4.6 bindings. Build and install the addon into a Godot project:
 

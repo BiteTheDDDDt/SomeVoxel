@@ -37,6 +37,8 @@ protected:
         using godot::ClassDB;
         using godot::D_METHOD;
         ClassDB::bind_method(D_METHOD("load_boxes", "layout"), &VoxelWorld::load_boxes);
+        ClassDB::bind_method(D_METHOD("load_resident_state", "fixed_boxes", "positions", "materials", "velocities", "travel"),
+                &VoxelWorld::load_resident_state);
         ClassDB::bind_method(D_METHOD("step"), &VoxelWorld::step);
         ClassDB::bind_method(D_METHOD("set_sand_sweep_profiling", "enabled"), &VoxelWorld::set_sand_sweep_profiling);
         ClassDB::bind_method(D_METHOD("sand_sweep_stats"), &VoxelWorld::sand_sweep_stats);
@@ -100,6 +102,7 @@ protected:
             &VoxelWorld::particle_batch);
         ClassDB::bind_method(D_METHOD("sand_snapshot", "cull", "previous_rows"), &VoxelWorld::sand_snapshot);
         ClassDB::bind_method(D_METHOD("compact_sand_snapshot", "cull", "previous_rows"), &VoxelWorld::compact_sand_snapshot);
+        ClassDB::bind_method(D_METHOD("sand_draw_state"), &VoxelWorld::sand_draw_state);
         ClassDB::bind_method(D_METHOD("take_sand_tiles", "cull"), &VoxelWorld::take_sand_tiles);
         ClassDB::bind_method(D_METHOD("sand_palette"), &VoxelWorld::sand_palette);
         ClassDB::bind_method(D_METHOD("range_count", "material", "minimum", "maximum"), &VoxelWorld::range_count);
@@ -175,6 +178,15 @@ public:
 
     bool load_boxes(const godot::PackedInt32Array &layout) {
         return world.load_boxes(layout.ptr(), layout.size());
+    }
+
+    bool load_resident_state(const godot::PackedInt32Array &fixed, const godot::PackedInt32Array &positions,
+            const godot::PackedInt32Array &materials, const godot::PackedFloat32Array &velocities,
+            const godot::PackedFloat32Array &travel) {
+        const int64_t count = positions.size();
+        if (materials.size() != count || velocities.size() != 3 * count || travel.size() != 3 * count) return false;
+        return world.load_resident(fixed.ptr(), fixed.size(), positions.ptr(), materials.ptr(),
+                velocities.ptr(), travel.ptr(), size_t(count));
     }
 
     float packed_particle_mass(int extent) const {
@@ -471,6 +483,7 @@ public:
 
     godot::Array sand_snapshot(bool cull, int previous_rows) { return world.sand_snapshot(cull, previous_rows); }
     godot::Array compact_sand_snapshot(bool cull, int previous_rows) { return world.sand_snapshot<true>(cull, previous_rows); }
+    godot::Array sand_draw_state() const { return world.sand_draw_state(); }
     godot::Array take_sand_tiles(bool cull) { return world.take_sand_tiles(cull); }
     godot::PackedByteArray sand_palette() const { return world.sand_palette(); }
 

@@ -19,8 +19,14 @@ void vertex() {
     uvec4 v=texelFetch(cells,ivec2(slot%texture_width,slot/texture_width),0);
     uint a=v.x|(v.y<<16u), b=v.z|(v.w<<16u), material=a>>28u;
     uint id_shade=b>>28u;
+    uint mask=0x0fffffffu;
+    if(grid_size.x*grid_size.y*grid_size.z>=0x10000000) {
+        mask=0x3fffffffu;
+        material=(a>>30u)|((b>>30u)<<2u);
+        id_shade=6u;
+    }
     float shade=0.92+float(id_shade)*0.011;
-    vec3 point=mix(center(b&0x0fffffffu),center(a&0x0fffffffu),interpolation);
+    vec3 point=mix(center(b&mask),center(a&mask),interpolation);
     float size=material==6u ? 2.15 : (material==1u ? 0.987 : 1.001);
     VERTEX=material==0u ? vec3(0.0) : point+VERTEX*cell_size*size;
     finish=0.88;

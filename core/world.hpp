@@ -1967,6 +1967,8 @@ public:
     int64_t element_version(int kind) const { return element_kind(kind) ? element_versions[kind - Ice] : 0; }
 
     bool load_boxes(const int32_t *layout, size_t length);
+    bool load_resident(const int32_t *layout, size_t length, const int32_t *positions,
+            const int32_t *materials, const float *velocities, const float *travel, size_t count);
     static float packed_particle_mass(int extent);
     int64_t spawn_packed_particle(Vec3 position, int extent, Vec3 impulse = {});
     std::optional<PackedParticleState> packed_particle_state(int64_t handle) const;
