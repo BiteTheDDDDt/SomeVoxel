@@ -63,6 +63,7 @@ class DeviceWork extends RefCounted:
 	var floor_layers := 0
 	var feedback: Callable
 	var awaiting_reply := false
+	var pending_readbacks := 0
 	var previous_request := -4
 	var closed := false
 	var snapshot: Dictionary
@@ -329,14 +330,17 @@ class DeviceWork extends RefCounted:
 			awaiting_reply=true
 			var err: Error=interaction.readback(_on_reply.bind(tick_id))
 			if err!=OK: awaiting_reply=false
-			rd.buffer_get_data_async(shared[4],_on_meta.bind(tick_id))
-			rd.buffer_get_data_async(visible_count,_on_visible.bind(tick_id))
-			elements.readback(_on_elements)
+			else: pending_readbacks+=1
+			if rd.buffer_get_data_async(shared[4],_on_meta.bind(tick_id))==OK: pending_readbacks+=1
+			if rd.buffer_get_data_async(visible_count,_on_visible.bind(tick_id))==OK: pending_readbacks+=1
+			if elements.readback(_on_elements)==OK: pending_readbacks+=1
 
 	func _on_elements(bytes: PackedByteArray) -> void:
+		pending_readbacks-=1
 		if not closed: feedback.call_deferred(elements.decode(bytes))
 
 	func _on_reply(bytes: PackedByteArray, stamp: int) -> void:
+		pending_readbacks-=1
 		awaiting_reply=false
 		if closed: return
 		var data: Dictionary=interaction.decode(bytes)
@@ -382,12 +386,14 @@ class DeviceWork extends RefCounted:
 		return data
 
 	func _on_meta(bytes: PackedByteArray,stamp: int) -> void:
+		pending_readbacks-=1
 		if closed or bytes.size()<32: return
 		var data := inventory(bytes)
 		data["inventory_tick"]=stamp
 		feedback.call_deferred(data)
 
 	func _on_visible(bytes: PackedByteArray,stamp: int) -> void:
+		pending_readbacks-=1
 		if not closed and bytes.size()>=4:
 			feedback.call_deferred({"drawn":bytes.decode_u32(0),"draw_tick":stamp})
 
@@ -455,6 +461,9 @@ class DeviceWork extends RefCounted:
 			var e:=2<<(k-18) if k in [18,19,20] else (2<<(k-22) if k in [22,23,24] else 1)
 			var center := (Vector3(p%shape.x,p/(shape.x*shape.z),p/shape.x%shape.z)+Vector3.ONE*.5*e)*pitch if p>=0 else Vector3.INF
 			particle_snapshot.append({"id":id,"cell":p,"kind":k,"extent":e,"position":center,"velocity":Vector3(v[0],v[1],v[2])})
+
+	func stop_feedback() -> void:
+		closed=true
 
 	func release() -> void:
 		closed=true
@@ -599,6 +608,17 @@ func debug_particles(ids: PackedInt32Array) -> Array[Dictionary]:
 func shutdown() -> void:
 	_epoch+=1
 	operational=false
+	if _work:
+		RenderingServer.call_on_render_thread(_work.stop_feedback)
+		RenderingServer.force_sync()
+		if _work.pending_readbacks>0 and _work.rd:
+			# A submission fence alone does not deliver callbacks held in RD's
+			# frame ring. Retire those frames while their GDScript target and
+			# source buffers still exist, before either RS or ObjectDB shuts down.
+			for frame in _work.rd.get_frame_delay()+2:
+				RenderingServer.force_draw(false)
+				RenderingServer.force_sync()
+				if _work.pending_readbacks==0: break
 	if _instance.is_valid():
 		RenderingServer.free_rid(_instance)
 		_instance=RID()
