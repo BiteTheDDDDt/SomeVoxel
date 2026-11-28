@@ -1,9 +1,6 @@
 #pragma once
 
 #include "../core/world.hpp"
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-#include <xmmintrin.h>
-#endif
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/aabb.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
@@ -27,19 +24,6 @@ class WorldPresentation final : public World {
     uint32_t sand_visibility_tick = 0;
     bool sand_visibility_moved = false;
     std::unordered_set<int> published_water_patches, published_stone_patches;
-
-    // Spatial sand keeps stable IDs but neighboring IDs can occupy distant
-    // pages after a pull. Fetch the record while the worker packs earlier IDs.
-    static constexpr int sand_prefetch_distance = 24;
-    void prefetch_sand_record(int id) const {
-#if defined(__GNUC__) || defined(__clang__)
-        __builtin_prefetch(&grains[id], 0, 1);
-#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-        _mm_prefetch(reinterpret_cast<const char *>(&grains[id]), _MM_HINT_T2);
-#else
-        (void)id;
-#endif
-    }
 
     static void remember_patch(std::unordered_set<int> &published, int id, const godot::Array &mesh) {
         if (mesh.is_empty()) published.erase(id);
@@ -82,7 +66,8 @@ public:
         return build_particle_buffer(Sand, alpha, grain_count(), nullptr);
     }
 
-    V3 grain_render_position(const Grain &grain, float blend) const {
+    template <typename Motion>
+    V3 grain_render_position(const Motion &grain, float blend) const {
         const V3 destination = center(decode(grain.position));
         return grain.moved == tick && grain.previous != grain.position
             ? center(decode(grain.previous)).lerp(destination, blend) : destination;
@@ -138,9 +123,8 @@ public:
                 };
                 if (grains.spatial()) {
                     for (int i = start; i < end; ++i) {
-                        if (i < end - sand_prefetch_distance) prefetch_sand_record(i + sand_prefetch_distance);
-                        const int position = grains.position_at(i);
-                        if (is_enclosed(position) && !grain_interpolates(grains.slot(position))) continue;
+                        const auto motion = grains.presentation_at(i);
+                        if (!grain_interpolates(motion) && is_enclosed(motion.position)) continue;
                         visible.push_back(i);
                     }
                     return;
@@ -171,7 +155,8 @@ public:
         }
     }
 
-    bool grain_interpolates(const Grain &grain) const { return grain.moved == tick && grain.previous != grain.position; }
+    template <typename Motion>
+    bool grain_interpolates(const Motion &grain) const { return grain.moved == tick && grain.previous != grain.position; }
 
     bool exposed_sand(I3 p, int i) const {
         // Only stationary grains buried behind six sand neighbors are invisible.
@@ -239,7 +224,7 @@ public:
         godot::PackedByteArray data;
         if (data.resize(size_t(rows) * width * texel_bytes) != godot::OK) return {};
         uint8_t *cells = data.ptrw();
-        const auto write_grain = [&](size_t instance, const Grain &grain, int index, int style) {
+        const auto write_grain = [&](size_t instance, const auto &grain, int index, int style) {
             if constexpr (Compact) {
                 uint32_t flags = (hash(uint32_t(index)) & 255u) | (uint32_t(style) << 8);
                 if (grain_interpolates(grain)) {
@@ -262,11 +247,14 @@ public:
             return true;
         };
         const auto pack_sand = [&](int start, int end) {
-            for (int i = start; i < end; ++i) {
-                if (grains.spatial() && i < end - sand_prefetch_distance) {
-                    const int ahead = i + sand_prefetch_distance;
-                    prefetch_sand_record(cull ? visible_sand[ahead] : ahead);
+            if (grains.spatial()) {
+                for (int i = start; i < end; ++i) {
+                    const int index = cull ? visible_sand[i] : i;
+                    if (!write_grain(i, grains.presentation_at(index), index, 0)) return false;
                 }
+                return true;
+            }
+            for (int i = start; i < end; ++i) {
                 const int index = cull ? visible_sand[i] : i;
                 if (!write_grain(i, grains[index], index, 0)) return false;
             }
@@ -312,10 +300,11 @@ public:
         return result;
     }
 
-    void append_particle_transform(float *&data, const Grain &grain, float blend, float size_factor) const {
-        const float half_cell_offset = (grain.extent - 1) * 0.5f * scale;
+    template <typename Motion>
+    void append_particle_transform(float *&data, const Motion &grain, float blend, float size_factor, int extent) const {
+        const float half_cell_offset = (extent - 1) * 0.5f * scale;
         const V3 p = grain_render_position(grain, blend) + V3(half_cell_offset, half_cell_offset, half_cell_offset);
-        const float size = size_factor * scale * grain.extent;
+        const float size = size_factor * scale * extent;
         const std::array<float, 12> transform = {size, 0, 0, p.x, 0, size, 0, p.y, 0, 0, size, p.z};
         std::copy(transform.begin(), transform.end(), data);
         data += transform.size();
@@ -326,10 +315,8 @@ public:
             const std::vector<int> *selection, float blend, float size_factor, Palette color,
             int start = 0, int end = -1) const {
         if (end < 0) end = selection == nullptr ? int(particles.size()) : int(selection->size());
-        for (int entry = start; entry < end; ++entry) {
-            const int i = selection == nullptr ? entry : (*selection)[entry];
-            const Grain &grain = particles[i];
-            append_particle_transform(data, grain, blend, size_factor);
+        const auto append = [&](int i, const auto &grain, int extent) {
+            append_particle_transform(data, grain, blend, size_factor, extent);
             if constexpr (Colored) {
                 const V3 rgb = color(grain, (hash(uint32_t(i)) & 255u) / 255.f);
                 *data++ = rgb.x;
@@ -337,6 +324,20 @@ public:
                 *data++ = rgb.z;
                 *data++ = 1.0f;
             }
+        };
+        if constexpr (std::is_same_v<Particles, SandRecords>) {
+            if (particles.spatial()) {
+                for (int entry = start; entry < end; ++entry) {
+                    const int i = selection == nullptr ? entry : (*selection)[entry];
+                    append(i, particles.presentation_at(i), 1);
+                }
+                return;
+            }
+        }
+        for (int entry = start; entry < end; ++entry) {
+            const int i = selection == nullptr ? entry : (*selection)[entry];
+            const Grain &grain = particles[i];
+            append(i, grain, grain.extent);
         }
     }
 
@@ -347,8 +348,11 @@ public:
         if (material == Water) {
             buffer.resize(capacity * 12);
             float *data = buffer.ptrw();
-            for (const auto &entry : form_motion)
-                if (voxels[entry.first].kind == Water) append_particle_transform(data, liquid_particle(entry.first), blend, 0.98f);
+            for (const auto &entry : form_motion) {
+                if (voxels[entry.first].kind != Water) continue;
+                const auto &grain = liquid_particle(entry.first);
+                append_particle_transform(data, grain, blend, 0.98f, grain.extent);
+            }
         } else if (material == Rock) {
             buffer.resize(capacity * 12);
             float *data = buffer.ptrw();
@@ -357,11 +361,11 @@ public:
             buffer.resize(capacity * 12);
             float *data = buffer.ptrw();
             for (const Grain &grain : element_grains[element_grain_slot(Kind(material))])
-                if (mobile_at(grain.position)) append_particle_transform(data, grain, blend, 0.985f);
+                if (mobile_at(grain.position)) append_particle_transform(data, grain, blend, 0.985f, grain.extent);
         } else {
             buffer.resize(capacity * 16);
             float *data = buffer.ptrw();
-            const auto sand_color = [](const Grain &, float tint) {
+            const auto sand_color = [](const auto &, float tint) {
                 return WorldPresentation::sand_color(tint);
             };
 #ifdef SOMEVOXEL_PARALLEL_RENDER_WORKERS

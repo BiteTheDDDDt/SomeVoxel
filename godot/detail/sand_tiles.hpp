@@ -53,14 +53,16 @@ private:
                     const bool fine = voxel.kind == Sand;
                     if (!fine && voxel.kind != Gravel) continue;
                     const int index = voxel.occupant;
-                    const Grain &grain = fine ? grains[index] : gravel[index];
-                    if (grain.position != cell) continue;
-                    const bool moves = grain_interpolates(grain);
+                    const Grain *coarse = fine ? nullptr : &gravel[index];
+                    const auto motion = fine ? grains.presentation_at(index) :
+                        SandRecords::Presentation{coarse->position, coarse->previous, coarse->moved};
+                    if (motion.position != cell) continue;
+                    const bool moves = grain_interpolates(motion);
                     const I3 current(x, y, z);
                     if (fine && cull && !moves && !exposed_sand(current, cell)) continue;
-                    const I3 previous = moves ? decode(grain.previous) : current;
-                    const int extent = grain.extent;
-                    const int style = fine ? 0 : (extent == 8 ? 3 : extent == 4 ? 2 : 1) | (grain.sand_units ? 4 : 0);
+                    const I3 previous = moves ? decode(motion.previous) : current;
+                    const int extent = fine ? 1 : coarse->extent;
+                    const int style = fine ? 0 : (extent == 8 ? 3 : extent == 4 ? 2 : 1) | (coarse->sand_units ? 4 : 0);
                     const size_t start = tile.texels.size();
                     tile.texels.resize(start + 4);
                     write_sand_texel(tile.texels.data() + start, current, previous, shifts, index, style);

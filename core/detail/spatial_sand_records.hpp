@@ -2,10 +2,28 @@
 // the complete mutable record at the grain's current voxel so that contacts can
 // read the adjacent velocity without following an occupant-to-record pointer.
 class SandRecords {
+public:
+    struct Presentation {
+        int position, previous;
+        uint32_t moved;
+    };
+    static_assert(sizeof(Presentation) == 12);
+
+private:
+    static Presentation presentation_of(const Grain &grain) {
+        return {grain.position, grain.previous, grain.moved};
+    }
+
     static constexpr size_t cells = 128;
     using Page = std::array<Grain, cells>;
     std::vector<Grain> linear;
     std::vector<int> positions;
+    std::vector<int> previous_positions;
+    uint32_t presentation_tick = 0;
+
+    int presented_previous(const Grain &grain) const {
+        return grain.moved == presentation_tick ? grain.previous : grain.position;
+    }
     std::vector<std::unique_ptr<Page>> pages;
     std::vector<int> residents;
     size_t reclaim_cursor = 0;
@@ -33,13 +51,15 @@ public:
     size_t capacity() const { return spatial() ? positions.capacity() : linear.capacity(); }
     bool empty() const { return size() == 0; }
     size_t bytes() const {
-        return linear.capacity() * sizeof(Grain) + positions.capacity() * sizeof(int)
+        return linear.capacity() * sizeof(Grain) + (positions.capacity() + previous_positions.capacity()) * sizeof(int)
             + pages.capacity() * sizeof(std::unique_ptr<Page>) + residents.capacity() * sizeof(int)
             + residents.size() * sizeof(Page);
     }
     void swap(SandRecords &other) {
         linear.swap(other.linear);
         positions.swap(other.positions);
+        previous_positions.swap(other.previous_positions);
+        std::swap(presentation_tick, other.presentation_tick);
         pages.swap(other.pages);
         residents.swap(other.residents);
         std::swap(reclaim_cursor, other.reclaim_cursor);
@@ -47,6 +67,7 @@ public:
     void clear() {
         if (spatial()) SandRecords().swap(*this);
         else linear.clear();
+        presentation_tick = 0;
     }
     void reserve(size_t count) { linear.reserve(count); }
 
@@ -75,12 +96,14 @@ public:
         // pages fit in 2.25 times the linear record payload.
         const size_t directory = (size_t(nx) * ny * nz + cells - 1) / cells;
         if (directory * sizeof(std::unique_ptr<Page>) + count * (sizeof(Page) + sizeof(int))
-                + linear.size() * sizeof(int) > linear_bytes(linear.size()) * 9 / 4) return;
+                + linear.size() * 2 * sizeof(int) > linear_bytes(linear.size()) * 9 / 4) return;
         // Leave the live array complete until all optional storage is ready.
         try {
             SandRecords candidate;
             candidate.pages.resize(directory);
             candidate.positions.reserve(linear.size());
+            candidate.previous_positions.reserve(linear.size());
+            candidate.presentation_tick = presentation_tick;
             candidate.residents.reserve(count);
             for (const auto &grain : linear) candidate.push_back(grain);
             swap(candidate);
@@ -89,22 +112,52 @@ public:
         }
     }
     int position_at(size_t id) const { return spatial() ? positions[id] : linear[id].position; }
+    Presentation presentation_at(size_t id) const {
+        return spatial() ? Presentation{positions[id], previous_positions[id], presentation_tick} : presentation_of(linear[id]);
+    }
+    // A grain interpolates from its position at the start of the current tick.
+    // Ordinary moves only update the current ID slot, even on a second crossed face.
+    void begin_tick(uint32_t tick) {
+        if (spatial()) {
+            std::copy(positions.begin(), positions.end(), previous_positions.begin());
+            presentation_tick = tick;
+        }
+    }
+    // Reactions may replace a newly born grain with an existing material's
+    // motion at the same cell. Its render history comes from that material.
+    void replace_motion(size_t id, const Grain &grain) {
+        if (spatial()) {
+            slot(positions[id]) = grain;
+            previous_positions[id] = presented_previous(grain);
+        } else linear[id] = grain;
+    }
     Grain &operator[](size_t id) { return spatial() ? slot(positions[id]) : linear[id]; }
     const Grain &operator[](size_t id) const { return spatial() ? slot(positions[id]) : linear[id]; }
     void push_back(Grain grain) {
         if (spatial()) {
             ensure(grain.position);
+            // Reserve both columns before adding an ID so a failed allocation
+            // cannot leave the stable arrays with different lengths.
+            if (positions.size() == positions.capacity())
+                positions.reserve(std::max<size_t>(1, positions.size() * 2));
+            if (previous_positions.capacity() < positions.capacity())
+                previous_positions.reserve(positions.capacity());
             positions.push_back(grain.position);
+            previous_positions.push_back(presented_previous(grain));
             slot(grain.position) = grain;
         } else linear.push_back(grain);
     }
     void pop_back() {
-        if (spatial()) positions.pop_back();
-        else linear.pop_back();
+        if (spatial()) {
+            positions.pop_back();
+            previous_positions.pop_back();
+        } else linear.pop_back();
     }
     void replace_by_last(int id, int last) {
-        if (spatial()) positions[id] = positions[last];
-        else linear[id] = linear[last];
+        if (spatial()) {
+            positions[id] = positions[last];
+            previous_positions[id] = previous_positions[last];
+        } else linear[id] = linear[last];
     }
     void relocate(int id, int from, int to) {
         if (spatial()) {

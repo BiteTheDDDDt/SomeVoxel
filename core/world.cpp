@@ -765,6 +765,7 @@ void World::step() {
 #endif
     sand_sweep = {};
     ++tick;
+    grains.begin_tick(tick);
     if constexpr (paged_voxels) {
         // The preceding tick has finished using its stamps. Only resident
         // pages enter this bounded scan, irrespective of the logical map size.

@@ -310,7 +310,7 @@ private:
                 replace_element_cell(release, Empty);
                 return;
             }
-            grains[voxels[i].occupant] = sediment;
+            grains.replace_motion(voxels[i].occupant, sediment);
             cell.temperature = std::max(27.f, cell.temperature - 26.f);
             reaction_cells[release].temperature = 105.f;
             return;
