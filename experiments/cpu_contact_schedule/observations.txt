@@ -1,0 +1,111 @@
+Engine b58fdc080ce692f32193e7a66ce0485b300a9ac6
+Fixture SHA-256 F3337ED4B896F3E41B6A5A87F17378057F90D947C2BB3C8439302C45E725B7FA
+Windows 11, AMD Ryzen 9 8945HX, 16 physical cores / 32 logical, clang 23.1.4, -O3, no PGO
+Whole-step controls below are single observations of the instrumented executable with recording and counters OFF.
+Counts were collected separately with recording and sand sweep counters ON. Capture wall times are omitted.
+golden map=1 tick=2 hash=f1f66a2c7a1c8b39
+tick map=1 tick=4 capture=1 events=0 contact_attempts=0 integrated=138098 no_capture_step_ms=71.6298
+tick map=1 tick=12 capture=1 events=9204339 contact_attempts=9204339 integrated=5275400 no_capture_step_ms=334.741
+golden map=1 tick=12 hash=52bcffec74807f0a
+golden map=1 tick=32 hash=a2aceecf17ca6e1d
+tick map=1 tick=40 capture=1 events=13232314 contact_attempts=13232669 integrated=5245346 no_capture_step_ms=585.351
+golden map=1 tick=48 hash=14212c1f596a889
+tick map=1 tick=49 capture=1 events=10912304 contact_attempts=10913633 integrated=4937552 no_capture_step_ms=969.697
+tick map=1 tick=64 capture=1 events=5786661 contact_attempts=5791252 integrated=3723050 no_capture_step_ms=366.211
+golden map=1 tick=64 hash=9ee97a6010d71fbd
+golden map=2 tick=2 hash=6544609f18799cb7
+tick map=2 tick=4 capture=1 events=0 contact_attempts=0 integrated=134354 no_capture_step_ms=62.1696
+tick map=2 tick=12 capture=1 events=8632183 contact_attempts=8632183 integrated=4969713 no_capture_step_ms=301.233
+golden map=2 tick=12 hash=5a8d04657c9984a6
+golden map=2 tick=32 hash=980d3b767e2a10ad
+tick map=2 tick=40 capture=1 events=11970689 contact_attempts=11971283 integrated=4922560 no_capture_step_ms=1039.86
+golden map=2 tick=48 hash=87706a27bd12badb
+tick map=2 tick=49 capture=1 events=10551751 contact_attempts=10554392 integrated=4728070 no_capture_step_ms=1171.8
+tick map=2 tick=64 capture=1 events=5786126 contact_attempts=5787813 integrated=3771806 no_capture_step_ms=532.667
+golden map=2 tick=64 hash=ca23583f657d5192
+
+Seven wall-clock repetitions per immutable kernel; plan_ms is one separate lean build. No other benchmark was timed concurrently.
+case=map1-tick40.bin attempts=13232314 accepted=8381233 compaction=0 linked_inputs=6588172 first_inputs=13719123 external_changes=6157333 grains=5312952 levels=179 ordered_endpoint_depth=301 widest=6835129 plan_ms=209.768 schedule_execution_MiB=454.296
+workers=1 order=source_ids samples=7 parallel_events=0 p50_ms=62.043 p95_ms=63.499 hash=a4f2c603bb94da23
+workers=1 order=source_dag samples=7 parallel_events=0 p50_ms=41.672 p95_ms=46.486 hash=a4f2c603bb94da23
+workers=1 order=levels samples=7 parallel_events=0 p50_ms=46.610 p95_ms=49.669 hash=a4f2c603bb94da23
+workers=4 order=levels samples=7 parallel_events=13226028 p50_ms=23.878 p95_ms=28.551 hash=a4f2c603bb94da23
+workers=8 order=levels samples=7 parallel_events=13203533 p50_ms=23.820 p95_ms=27.652 hash=a4f2c603bb94da23
+workers=16 order=levels samples=7 parallel_events=13101673 p50_ms=24.250 p95_ms=26.126 hash=a4f2c603bb94da23
+case=map2-tick40.bin attempts=11970689 accepted=7192494 compaction=0 linked_inputs=8105861 first_inputs=12529030 external_changes=3306487 grains=5097168 levels=267 ordered_endpoint_depth=269 widest=4144596 plan_ms=247.705 schedule_execution_MiB=410.982
+workers=1 order=source_ids samples=7 parallel_events=0 p50_ms=63.551 p95_ms=89.769 hash=4abbbee6378416a1
+workers=1 order=source_dag samples=7 parallel_events=0 p50_ms=45.862 p95_ms=58.059 hash=4abbbee6378416a1
+workers=1 order=levels samples=7 parallel_events=0 p50_ms=52.346 p95_ms=61.213 hash=4abbbee6378416a1
+workers=4 order=levels samples=7 parallel_events=11961423 p50_ms=26.639 p95_ms=31.466 hash=4abbbee6378416a1
+workers=8 order=levels samples=7 parallel_events=11934271 p50_ms=24.640 p95_ms=27.745 hash=4abbbee6378416a1
+workers=16 order=levels samples=7 parallel_events=11729759 p50_ms=25.553 p95_ms=33.650 hash=4abbbee6378416a1
+case=map1-tick49.bin attempts=10912304 accepted=7064415 compaction=0 linked_inputs=8962812 first_inputs=10965418 external_changes=1896378 grains=5312952 levels=301 ordered_endpoint_depth=301 widest=2760473 plan_ms=298.883 schedule_execution_MiB=374.645
+workers=1 order=source_ids samples=7 parallel_events=0 p50_ms=66.458 p95_ms=77.646 hash=17b43a37a0d2adb1
+workers=1 order=source_dag samples=7 parallel_events=0 p50_ms=46.817 p95_ms=47.327 hash=17b43a37a0d2adb1
+workers=1 order=levels samples=7 parallel_events=0 p50_ms=54.732 p95_ms=55.375 hash=17b43a37a0d2adb1
+workers=4 order=levels samples=7 parallel_events=10895995 p50_ms=24.898 p95_ms=27.753 hash=17b43a37a0d2adb1
+workers=8 order=levels samples=7 parallel_events=10852354 p50_ms=21.837 p95_ms=23.722 hash=17b43a37a0d2adb1
+workers=16 order=levels samples=7 parallel_events=10313802 p50_ms=22.493 p95_ms=23.484 hash=17b43a37a0d2adb1
+case=map2-tick49.bin attempts=10551751 accepted=6439883 compaction=0 linked_inputs=8464291 first_inputs=10718572 external_changes=1920639 grains=5097168 levels=280 ordered_endpoint_depth=280 widest=2994221 plan_ms=248.988 schedule_execution_MiB=362.267
+workers=1 order=source_ids samples=7 parallel_events=0 p50_ms=76.081 p95_ms=95.510 hash=eb929efc14f5b0a1
+workers=1 order=source_dag samples=7 parallel_events=0 p50_ms=54.358 p95_ms=57.249 hash=eb929efc14f5b0a1
+workers=1 order=levels samples=7 parallel_events=0 p50_ms=60.790 p95_ms=63.721 hash=eb929efc14f5b0a1
+workers=4 order=levels samples=7 parallel_events=10532964 p50_ms=28.610 p95_ms=30.286 hash=eb929efc14f5b0a1
+workers=8 order=levels samples=7 parallel_events=10464611 p50_ms=23.395 p95_ms=25.249 hash=eb929efc14f5b0a1
+workers=16 order=levels samples=7 parallel_events=10067253 p50_ms=22.364 p95_ms=23.954 hash=eb929efc14f5b0a1
+case=map1-tick12.bin attempts=9204339 accepted=9108820 compaction=0 linked_inputs=1808451 first_inputs=9403430 external_changes=7196797 grains=5312952 levels=101 ordered_endpoint_depth=155 widest=7395888 plan_ms=114.069 schedule_execution_MiB=316.006
+workers=1 order=source_ids samples=7 parallel_events=0 p50_ms=27.255 p95_ms=30.626 hash=44d00dc1dea78eba
+workers=1 order=source_dag samples=7 parallel_events=0 p50_ms=22.919 p95_ms=23.213 hash=44d00dc1dea78eba
+workers=1 order=levels samples=7 parallel_events=0 p50_ms=24.763 p95_ms=25.871 hash=44d00dc1dea78eba
+workers=4 order=levels samples=7 parallel_events=9203597 p50_ms=14.016 p95_ms=15.828 hash=44d00dc1dea78eba
+workers=8 order=levels samples=7 parallel_events=9172662 p50_ms=15.700 p95_ms=16.096 hash=44d00dc1dea78eba
+workers=16 order=levels samples=7 parallel_events=9051312 p50_ms=14.830 p95_ms=16.061 hash=44d00dc1dea78eba
+case=map2-tick12.bin attempts=8632183 accepted=8371640 compaction=0 linked_inputs=1754678 first_inputs=8812916 external_changes=6696772 grains=5097168 levels=137 ordered_endpoint_depth=159 widest=6877505 plan_ms=106.563 schedule_execution_MiB=296.363
+workers=1 order=source_ids samples=7 parallel_events=0 p50_ms=27.383 p95_ms=28.051 hash=1c1152eb85c22e51
+workers=1 order=source_dag samples=7 parallel_events=0 p50_ms=22.275 p95_ms=22.675 hash=1c1152eb85c22e51
+workers=1 order=levels samples=7 parallel_events=0 p50_ms=23.473 p95_ms=26.065 hash=1c1152eb85c22e51
+workers=4 order=levels samples=7 parallel_events=8618701 p50_ms=14.581 p95_ms=14.979 hash=1c1152eb85c22e51
+workers=8 order=levels samples=7 parallel_events=8546064 p50_ms=13.836 p95_ms=15.225 hash=1c1152eb85c22e51
+workers=16 order=levels samples=7 parallel_events=8546064 p50_ms=15.198 p95_ms=16.960 hash=1c1152eb85c22e51
+case=map1-tick64.bin attempts=5786661 accepted=3755501 compaction=0 linked_inputs=5490627 first_inputs=5509096 external_changes=573599 grains=5312952 levels=294 ordered_endpoint_depth=312 widest=1179247 plan_ms=132.395 schedule_execution_MiB=198.670
+workers=1 order=source_ids samples=7 parallel_events=0 p50_ms=38.876 p95_ms=40.657 hash=fa9b770d9be113b9
+workers=1 order=source_dag samples=7 parallel_events=0 p50_ms=22.729 p95_ms=23.101 hash=fa9b770d9be113b9
+workers=1 order=levels samples=7 parallel_events=0 p50_ms=25.564 p95_ms=26.781 hash=fa9b770d9be113b9
+workers=4 order=levels samples=7 parallel_events=5717842 p50_ms=13.940 p95_ms=16.173 hash=fa9b770d9be113b9
+workers=8 order=levels samples=7 parallel_events=5641188 p50_ms=12.174 p95_ms=14.907 hash=fa9b770d9be113b9
+workers=16 order=levels samples=7 parallel_events=5504499 p50_ms=12.638 p95_ms=13.955 hash=fa9b770d9be113b9
+case=map2-tick64.bin attempts=5786126 accepted=3956639 compaction=0 linked_inputs=5461507 first_inputs=5691383 external_changes=419362 grains=5097168 levels=276 ordered_endpoint_depth=276 widest=1112020 plan_ms=130.664 schedule_execution_MiB=198.652
+workers=1 order=source_ids samples=7 parallel_events=0 p50_ms=42.278 p95_ms=43.529 hash=b7ce5961a7ac4b06
+workers=1 order=source_dag samples=7 parallel_events=0 p50_ms=23.808 p95_ms=24.469 hash=b7ce5961a7ac4b06
+workers=1 order=levels samples=7 parallel_events=0 p50_ms=25.552 p95_ms=26.209 hash=b7ce5961a7ac4b06
+workers=4 order=levels samples=7 parallel_events=5696884 p50_ms=13.508 p95_ms=15.819 hash=b7ce5961a7ac4b06
+workers=8 order=levels samples=7 parallel_events=5645836 p50_ms=12.309 p95_ms=14.187 hash=b7ce5961a7ac4b06
+workers=16 order=levels samples=7 parallel_events=5552681 p50_ms=12.568 p95_ms=14.259 hash=b7ce5961a7ac4b06
+case=map1-tick4.bin attempts=0 accepted=0 compaction=0 linked_inputs=0 first_inputs=0 external_changes=0 grains=5312952 levels=0 ordered_endpoint_depth=0 widest=0 plan_ms=7.514 schedule_execution_MiB=0.000
+workers=1 order=source_ids samples=7 parallel_events=0 p50_ms=0.000 p95_ms=0.000 hash=cbf29ce484222325
+workers=1 order=source_dag samples=7 parallel_events=0 p50_ms=0.000 p95_ms=0.000 hash=cbf29ce484222325
+workers=1 order=levels samples=7 parallel_events=0 p50_ms=0.000 p95_ms=0.000 hash=cbf29ce484222325
+workers=4 order=levels samples=7 parallel_events=0 p50_ms=0.000 p95_ms=0.000 hash=cbf29ce484222325
+workers=8 order=levels samples=7 parallel_events=0 p50_ms=0.000 p95_ms=0.000 hash=cbf29ce484222325
+workers=16 order=levels samples=7 parallel_events=0 p50_ms=0.000 p95_ms=0.000 hash=cbf29ce484222325
+case=map2-tick4.bin attempts=0 accepted=0 compaction=0 linked_inputs=0 first_inputs=0 external_changes=0 grains=5097168 levels=0 ordered_endpoint_depth=0 widest=0 plan_ms=6.850 schedule_execution_MiB=0.000
+workers=1 order=source_ids samples=7 parallel_events=0 p50_ms=0.000 p95_ms=0.000 hash=cbf29ce484222325
+workers=1 order=source_dag samples=7 parallel_events=0 p50_ms=0.000 p95_ms=0.000 hash=cbf29ce484222325
+workers=1 order=levels samples=7 parallel_events=0 p50_ms=0.000 p95_ms=0.000 hash=cbf29ce484222325
+workers=4 order=levels samples=7 parallel_events=0 p50_ms=0.000 p95_ms=0.000 hash=cbf29ce484222325
+workers=8 order=levels samples=7 parallel_events=0 p50_ms=0.000 p95_ms=0.000 hash=cbf29ce484222325
+workers=16 order=levels samples=7 parallel_events=0 p50_ms=0.000 p95_ms=0.000 hash=cbf29ce484222325
+case=chain:250000 attempts=250000 accepted=250000 compaction=250000 linked_inputs=249999 first_inputs=250001 external_changes=0 grains=250001 levels=250000 ordered_endpoint_depth=250000 widest=1 plan_ms=4.088 schedule_execution_MiB=9.537
+workers=1 order=source_ids samples=7 parallel_events=0 p50_ms=1.328 p95_ms=1.340 hash=a083646e3a122838
+workers=1 order=source_dag samples=7 parallel_events=0 p50_ms=1.309 p95_ms=1.318 hash=a083646e3a122838
+workers=1 order=levels samples=7 parallel_events=0 p50_ms=1.314 p95_ms=1.335 hash=a083646e3a122838
+workers=4 order=levels samples=7 parallel_events=0 p50_ms=1.306 p95_ms=1.336 hash=a083646e3a122838
+workers=8 order=levels samples=7 parallel_events=0 p50_ms=1.304 p95_ms=1.375 hash=a083646e3a122838
+workers=16 order=levels samples=7 parallel_events=0 p50_ms=1.300 p95_ms=1.314 hash=a083646e3a122838
+case=independent:250000 attempts=250000 accepted=250000 compaction=250000 linked_inputs=0 first_inputs=500000 external_changes=0 grains=500000 levels=1 ordered_endpoint_depth=1 widest=250000 plan_ms=3.378 schedule_execution_MiB=8.583
+workers=1 order=source_ids samples=7 parallel_events=0 p50_ms=0.970 p95_ms=1.083 hash=6e1ea78048862565
+workers=1 order=source_dag samples=7 parallel_events=0 p50_ms=0.545 p95_ms=0.621 hash=6e1ea78048862565
+workers=1 order=levels samples=7 parallel_events=0 p50_ms=0.563 p95_ms=0.604 hash=6e1ea78048862565
+workers=4 order=levels samples=7 parallel_events=250000 p50_ms=0.282 p95_ms=0.316 hash=6e1ea78048862565
+workers=8 order=levels samples=7 parallel_events=250000 p50_ms=0.182 p95_ms=0.267 hash=6e1ea78048862565
+workers=16 order=levels samples=7 parallel_events=250000 p50_ms=0.178 p95_ms=0.198 hash=6e1ea78048862565

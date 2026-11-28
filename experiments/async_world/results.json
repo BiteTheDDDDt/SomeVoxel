@@ -1,0 +1,529 @@
+{
+  "core": "b58fdc0",
+  "extension_sha256": "3D870C6FD7E6E336B93189199A9AB778C7C8E688AD25978CD9B06DD6FE53B40D",
+  "godot": "4.7.2.stable.official.ed1daf0bf",
+  "renderer": "Vulkan Forward+, NVIDIA GeForce RTX 5070 Ti Laptop GPU, 1280x800",
+  "date": "2026-11-28",
+  "runs": [
+    {
+      "initial": {
+        "gravel": 0,
+        "grid_bytes": 409022895,
+        "map": 0,
+        "particle_bytes": 461128032,
+        "refinement": 18,
+        "sand": 5312952,
+        "water": 8328096
+      },
+      "result": {
+        "checkpoints": [
+          [
+            0,
+            [
+              5312952,
+              0,
+              8328096,
+              0,
+              0,
+              279452
+            ]
+          ],
+          [
+            5,
+            [
+              5312952,
+              0,
+              8328096,
+              150428,
+              0,
+              506424
+            ]
+          ],
+          [
+            15,
+            [
+              5312952,
+              0,
+              8328096,
+              419974,
+              0,
+              715945
+            ]
+          ],
+          [
+            23,
+            [
+              5312952,
+              0,
+              8328096,
+              796848,
+              0,
+              1162219
+            ]
+          ],
+          [
+            31,
+            [
+              5312952,
+              0,
+              8328096,
+              317811,
+              0,
+              708403
+            ]
+          ]
+        ],
+        "collision_acks": 24,
+        "collision_apply_ms": [
+          912.818,
+          1523.998
+        ],
+        "collision_visible_ack_ms": [
+          1866.859,
+          2716.952
+        ],
+        "displayed_snapshot_age_ms": [
+          519.086,
+          1191.082
+        ],
+        "input_events": 1442,
+        "input_service_ms": [
+          499.212,
+          1173.957
+        ],
+        "mailbox_to_main_ms": [
+          0.021,
+          0.034
+        ],
+        "main_frame_ms": [
+          916.353,
+          1534.991
+        ],
+        "main_frames": 25,
+        "map": 0,
+        "max_adjacent_packets_bytes": 37355520,
+        "mode": "sync",
+        "pack_ms": [
+          16.424,
+          28.649
+        ],
+        "peak_packet_bytes": 28418048,
+        "physics_batch_ms": [
+          887.56,
+          1499.36
+        ],
+        "physics_batches": 24,
+        "placement_replies": [
+          [
+            5,
+            1
+          ],
+          [
+            15,
+            1
+          ],
+          [
+            23,
+            0
+          ]
+        ],
+        "ticks_per_second": 1.99810579570567,
+        "total_payload_bytes": 266309632,
+        "upload_ms": [
+          0.69,
+          1.845
+        ]
+      }
+    },
+    {
+      "initial": {
+        "gravel": 0,
+        "grid_bytes": 409022895,
+        "map": 0,
+        "particle_bytes": 461128032,
+        "refinement": 18,
+        "sand": 5312952,
+        "water": 8328096
+      },
+      "result": {
+        "checkpoints": [
+          [
+            0,
+            [
+              5312952,
+              0,
+              8328096,
+              0,
+              0,
+              279452
+            ]
+          ],
+          [
+            5,
+            [
+              5312952,
+              0,
+              8328096,
+              150428,
+              0,
+              506424
+            ]
+          ],
+          [
+            15,
+            [
+              5312952,
+              0,
+              8328096,
+              419974,
+              0,
+              715945
+            ]
+          ],
+          [
+            23,
+            [
+              5312952,
+              0,
+              8328096,
+              796848,
+              0,
+              1162219
+            ]
+          ],
+          [
+            31,
+            [
+              5312952,
+              0,
+              8328096,
+              317811,
+              0,
+              708403
+            ]
+          ]
+        ],
+        "collision_acks": 12,
+        "collision_apply_ms": [
+          1142.369,
+          1678.996
+        ],
+        "collision_visible_ack_ms": [
+          2100.028,
+          2972.743
+        ],
+        "displayed_snapshot_age_ms": [
+          572.628,
+          1301.82
+        ],
+        "input_events": 1557,
+        "input_service_ms": [
+          15.482,
+          23.783
+        ],
+        "mailbox_to_main_ms": [
+          8.797,
+          25.626
+        ],
+        "main_frame_ms": [
+          16.668,
+          35.462
+        ],
+        "main_frames": 1396,
+        "map": 0,
+        "max_adjacent_packets_bytes": 37355520,
+        "mode": "async",
+        "pack_ms": [
+          18.854,
+          27.577
+        ],
+        "peak_packet_bytes": 28418048,
+        "physics_batch_ms": [
+          1026.133,
+          1621.553
+        ],
+        "physics_batches": 24,
+        "placement_replies": [
+          [
+            5,
+            1
+          ],
+          [
+            15,
+            1
+          ],
+          [
+            23,
+            0
+          ]
+        ],
+        "ticks_per_second": 1.85184970850728,
+        "total_payload_bytes": 266309632,
+        "upload_ms": [
+          0.775,
+          1.896
+        ]
+      }
+    },
+    {
+      "initial": {
+        "gravel": 0,
+        "grid_bytes": 531712599,
+        "map": 1,
+        "particle_bytes": 449167248,
+        "refinement": 18,
+        "sand": 5097168,
+        "water": 8398080
+      },
+      "result": {
+        "checkpoints": [
+          [
+            0,
+            [
+              5097168,
+              0,
+              8398080,
+              0,
+              0,
+              276284
+            ]
+          ],
+          [
+            5,
+            [
+              5097168,
+              0,
+              8398080,
+              148825,
+              0,
+              497121
+            ]
+          ],
+          [
+            15,
+            [
+              5097168,
+              0,
+              8398080,
+              878916,
+              0,
+              1122151
+            ]
+          ],
+          [
+            23,
+            [
+              5097168,
+              0,
+              8398080,
+              2668071,
+              0,
+              2908838
+            ]
+          ],
+          [
+            31,
+            [
+              5097168,
+              0,
+              8398080,
+              882349,
+              0,
+              1271786
+            ]
+          ]
+        ],
+        "collision_acks": 12,
+        "collision_apply_ms": [
+          1462.214,
+          2002.24
+        ],
+        "collision_visible_ack_ms": [
+          2533.639,
+          3619.898
+        ],
+        "displayed_snapshot_age_ms": [
+          745.622,
+          1639.091
+        ],
+        "input_events": 2031,
+        "input_service_ms": [
+          14.136,
+          23.938
+        ],
+        "mailbox_to_main_ms": [
+          7.353,
+          17.067
+        ],
+        "main_frame_ms": [
+          16.676,
+          31.429
+        ],
+        "main_frames": 1787,
+        "map": 1,
+        "max_adjacent_packets_bytes": 52489216,
+        "mode": "async",
+        "pack_ms": [
+          26.537,
+          56.39
+        ],
+        "peak_packet_bytes": 26307584,
+        "physics_batch_ms": [
+          1286.031,
+          1951.18
+        ],
+        "physics_batches": 24,
+        "placement_replies": [
+          [
+            5,
+            1
+          ],
+          [
+            15,
+            1
+          ],
+          [
+            23,
+            0
+          ]
+        ],
+        "ticks_per_second": 1.41916317919635,
+        "total_payload_bytes": 298252288,
+        "upload_ms": [
+          1.32,
+          3.599
+        ]
+      }
+    },
+    {
+      "initial": {
+        "gravel": 0,
+        "grid_bytes": 531712599,
+        "map": 1,
+        "particle_bytes": 449167248,
+        "refinement": 18,
+        "sand": 5097168,
+        "water": 8398080
+      },
+      "result": {
+        "checkpoints": [
+          [
+            0,
+            [
+              5097168,
+              0,
+              8398080,
+              0,
+              0,
+              276284
+            ]
+          ],
+          [
+            5,
+            [
+              5097168,
+              0,
+              8398080,
+              148825,
+              0,
+              497121
+            ]
+          ],
+          [
+            15,
+            [
+              5097168,
+              0,
+              8398080,
+              878916,
+              0,
+              1122151
+            ]
+          ],
+          [
+            23,
+            [
+              5097168,
+              0,
+              8398080,
+              2668071,
+              0,
+              2908838
+            ]
+          ],
+          [
+            31,
+            [
+              5097168,
+              0,
+              8398080,
+              882349,
+              0,
+              1271786
+            ]
+          ]
+        ],
+        "collision_acks": 24,
+        "collision_apply_ms": [
+          1006.513,
+          1688.043
+        ],
+        "collision_visible_ack_ms": [
+          2145.686,
+          2863.362
+        ],
+        "displayed_snapshot_age_ms": [
+          571.631,
+          1260.693
+        ],
+        "input_events": 1575,
+        "input_service_ms": [
+          545.12,
+          1237.175
+        ],
+        "mailbox_to_main_ms": [
+          0.022,
+          0.034
+        ],
+        "main_frame_ms": [
+          1012.186,
+          1690.406
+        ],
+        "main_frames": 25,
+        "map": 1,
+        "max_adjacent_packets_bytes": 52489216,
+        "mode": "sync",
+        "pack_ms": [
+          20.358,
+          33.314
+        ],
+        "peak_packet_bytes": 26307584,
+        "physics_batch_ms": [
+          990.572,
+          1643.236
+        ],
+        "physics_batches": 24,
+        "placement_replies": [
+          [
+            5,
+            1
+          ],
+          [
+            15,
+            1
+          ],
+          [
+            23,
+            0
+          ]
+        ],
+        "ticks_per_second": 1.82968764258699,
+        "total_payload_bytes": 298252288,
+        "upload_ms": [
+          0.928,
+          2.989
+        ]
+      }
+    }
+  ]
+}
