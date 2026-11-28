@@ -115,6 +115,8 @@ somevoxel_sand_world_bench experiments/fixtures/sand_world_3cm.txt check
 somevoxel_sand_world_bench experiments/fixtures/sand_world_3cm.txt timing
 ```
 
+For the 2 cm SomeAvatar maps use refinement 9, 120 Hz physics, 60 Hz water, the same sweep phase, and `experiments/fixtures/sand_world_2cm.txt`. Both resolutions also accept `motion` to check the ordered particle records, positions, subcell motion, water heads and peak stone impact at the five checkpoints per map. This mode follows the live material inventories and can run separately from full-grid occupancy checks and timing.
+
 Compare the complete `check` output between revisions or worker limits. It reports a full-grid material hash, sand and water inventories, particle movement counts, fractures and peak stone-contact impulse at ticks 2, 70, 240, 360 and 480 in each map. The independent `timing` run reports the wall time of two `World::step()` calls per sample, after the first 45 batches of each map. The default is 240 batches per map. The optional arguments after the mode are batch count and per-world sand-worker limit. For example, `timing 240 1` and `timing 240 4` use the same binary and water solver.
 
 Two alternating Release runs per build on a Ryzen 9 8945HX measured the following ranges. The baseline was `d185842`, water used four workers, and each map contributed 195 samples per run.

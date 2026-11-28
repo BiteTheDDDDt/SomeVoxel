@@ -110,10 +110,19 @@ public:
         if (visibility_revision != sand_revision || (sand_visibility_moved && sand_visibility_tick != tick)) {
             visible_sand.clear();
             const auto select = [&](int start, int end, std::vector<int> &visible) {
+                int previous_row = -1;
+                unsigned enclosed = 0;
                 for (int i = start; i < end; ++i) {
-                    const Grain &g = grains[i];
-                    if (grain_interpolates(g) || exposed_sand(decode(g.position), g.position))
-                        visible.push_back(i);
+                    const Grain &grain = grains[i];
+                    if (!grain_interpolates(grain)) {
+                        const int row = grain.position / block;
+                        if (row != previous_row) {
+                            enclosed = enclosed_sand_row(decode(row * block), row);
+                            previous_row = row;
+                        }
+                        if (enclosed & (1u << (grain.position % block))) continue;
+                    }
+                    visible.push_back(i);
                 }
             };
 #ifdef SOMEVOXEL_PARALLEL_RENDER_WORKERS
@@ -183,50 +192,83 @@ public:
 
 #include "detail/sand_tiles.hpp"
 
+    // Both encodings preserve grain order and interpolation endpoints. A short
+    // packet stores the flat cell, palette entry and signed XYZ displacement.
+    template <bool Compact = false>
     godot::Array sand_snapshot(bool cull, int previous_rows) {
         if (cull) update_sand_visibility();
         const int sand_count = int(cull ? visible_sand.size() : grains.size());
         const int count = sand_count + int(gravel.size());
         constexpr int width = 1024;
-        const int needed = (count + width - 1) / width;
+        const int needed = count / width + int(count % width != 0);
         if (needed > 16384) return {};
-        const int padded = (needed + 3) & ~3;
+        const int reserve = Compact && previous_rows < needed ? needed / 8 : 0;
+        const int padded = std::min(16384, (needed + reserve + 3) & ~3);
         int rows = padded;
         if (count != 0 && previous_rows >= needed && previous_rows <= 16384 &&
                 previous_rows <= padded + std::max(padded / 2, 4))
             rows = previous_rows;
         constexpr I3 bits = sand_texture_layout();
-        constexpr size_t texel_bytes = 4 * sizeof(float);
+        constexpr size_t texel_bytes = Compact ? 4 * sizeof(uint16_t) : 4 * sizeof(float);
         godot::PackedByteArray data;
         if (data.resize(size_t(rows) * width * texel_bytes) != godot::OK) return {};
         uint8_t *cells = data.ptrw();
         const auto write_grain = [&](size_t instance, const Grain &grain, int index, int style) {
+            if constexpr (Compact) {
+                uint32_t flags = (hash(uint32_t(index)) & 255u) | (uint32_t(style) << 8);
+                if (grain_interpolates(grain)) {
+                    const I3 delta = decode(grain.previous) - decode(grain.position);
+                    if (delta.x < -64 || delta.x > 63 || delta.y < -64 || delta.y > 63 ||
+                            delta.z < -64 || delta.z > 63) return false;
+                    flags |= ((uint32_t(delta.x) & 127) << 11) | ((uint32_t(delta.y) & 127) << 18) |
+                        ((uint32_t(delta.z) & 127) << 25);
+                }
+                const uint32_t cell = uint32_t(grain.position);
+                const uint16_t texel[4] = {uint16_t(cell), uint16_t(cell >> 16), uint16_t(flags), uint16_t(flags >> 16)};
+                std::memcpy(cells + instance * texel_bytes, texel, sizeof(texel));
+                return true;
+            }
             const I3 current = decode(grain.position);
             const I3 previous = grain_interpolates(grain) ? decode(grain.previous) : current;
             float texel[4];
             write_sand_texel(texel, current, previous, bits, index, style);
             std::memcpy(cells + instance * texel_bytes, texel, sizeof(texel));
+            return true;
         };
         const auto pack_sand = [&](int start, int end) {
             for (int i = start; i < end; ++i) {
                 const int index = cull ? visible_sand[i] : i;
-                write_grain(i, grains[index], index, 0);
+                if (!write_grain(i, grains[index], index, 0)) return false;
             }
+            return true;
         };
+        bool packed = true;
 #ifdef SOMEVOXEL_PARALLEL_RENDER_WORKERS
         if (sand_count >= 65536) {
             constexpr int workers = SOMEVOXEL_PARALLEL_RENDER_WORKERS;
             if (!render_workers) render_workers = std::make_unique<HeadWorkers>(workers);
+            std::array<uint8_t, workers> valid{};
             render_workers->run([&](int id) {
-                pack_sand(int(int64_t(sand_count) * id / workers), int(int64_t(sand_count) * (id + 1) / workers));
+                valid[id] = pack_sand(int(int64_t(sand_count) * id / workers), int(int64_t(sand_count) * (id + 1) / workers));
             });
+            packed = std::all_of(valid.begin(), valid.end(), [](uint8_t ok) { return ok != 0; });
         } else
 #endif
-            pack_sand(0, sand_count);
+            packed = pack_sand(0, sand_count);
         for (int i = 0; i < int(gravel.size()); ++i) {
             const Grain &grain = gravel[i];
             const int style = (grain.extent == 8 ? 3 : grain.extent == 4 ? 2 : 1) | (grain.sand_units ? 4 : 0);
-            write_grain(sand_count + i, grain, i, style);
+            packed &= write_grain(sand_count + i, grain, i, style);
+        }
+        if constexpr (Compact) {
+            if (!packed) {
+                // Public operations can move a particle repeatedly in one tick.
+                // Keep those endpoints exact by returning a wide snapshot.
+                data.clear();
+                auto wide = sand_snapshot<false>(cull, previous_rows);
+                if (!wide.is_empty()) wide.push_back(false);
+                return wide;
+            }
         }
         if (rows * width > count)
             std::memset(cells + size_t(count) * texel_bytes, 0, size_t(rows * width - count) * texel_bytes);
@@ -235,7 +277,8 @@ public:
         result.push_back(width);
         result.push_back(rows);
         result.push_back(data);
-        result.push_back(godot::Vector3i(bits.x, bits.y, bits.z));
+        result.push_back(Compact ? godot::Vector3i(-nx, ny, nz) : godot::Vector3i(bits.x, bits.y, bits.z));
+        if constexpr (Compact) result.push_back(true);
         return result;
     }
 

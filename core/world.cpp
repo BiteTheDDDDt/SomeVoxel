@@ -5,6 +5,16 @@
 
 namespace somevoxel {
 
+static void prefetch_particle(const void *address) {
+#if defined(__clang__) || defined(__GNUC__)
+    __builtin_prefetch(address, 0, 3);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch(static_cast<const char *>(address), _MM_HINT_T0);
+#else
+    (void)address;
+#endif
+}
+
 // Callers skip empty masks.
 static int next_row_cell(unsigned row, bool descending) {
 #ifdef _MSC_VER
@@ -876,6 +886,21 @@ void World::step() {
                     const I3 row(chunk.x * block, y, chunk.z * block + (reverse_z ? block - 1 - z : z));
                     const int row_start = flat(row);
                     const int row_id = row_start / block;
+                    // Moving grains lose the spatial locality of their original IDs.
+                    // Fetch the records for the row two visits ahead in this chunk.
+                    if (paged_voxels && z + 2 < block) {
+                        const int upcoming = row_start + (reverse_z ? -2 : 2) * nx;
+                        unsigned bits = sand_rows[upcoming / block];
+                        if (bits) {
+                            const Voxel *cells = voxels.resident_data(upcoming);
+                            if (cells) {
+                                for (; bits; bits &= bits - 1) {
+                                    const int dx = next_row_cell(bits, false);
+                                    prefetch_particle(&grains[cells[dx].occupant]);
+                                }
+                            }
+                        }
+                    }
                     unsigned mask = mobile_rows[row_id];
                     if (!mask) {
                         if (profile_sand_sweep) ++sand_sweep.empty_rows;

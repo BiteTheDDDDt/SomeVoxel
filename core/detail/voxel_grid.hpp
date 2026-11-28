@@ -21,6 +21,7 @@ class VoxelGrid<Value, Cells, false> {
 public:
     static constexpr size_t size() { return Cells; }
     size_t bytes() const { return cells.capacity() * sizeof(Value); }
+    const Value *resident_data(size_t i) const { return cells.data() + i; }
     const Value &operator[](size_t i) const { return cells[i]; }
     Value &edit(size_t i) { return cells[i]; }
     void reset() { std::fill(cells.begin(), cells.end(), Value{}); }
@@ -107,6 +108,13 @@ public:
     size_t bytes() const {
         return regions.capacity() * sizeof(Region) + directories * sizeof(Directory) +
             resident_pages.capacity() * sizeof(size_t) + resident_pages.size() * sizeof(Block);
+    }
+    // Contiguous through the end of this page. Uniform pages have no resident span.
+    const Value *resident_data(size_t i) const {
+        const Region &region = regions[i / region_width];
+        if (!region.pages) return nullptr;
+        const Page &page = (*region.pages)[i / width % fanout];
+        return page.cells ? page.cells->data() + i % width : nullptr;
     }
     const Value &operator[](size_t i) const {
         const Region &region = regions[i / region_width];

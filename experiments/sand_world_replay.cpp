@@ -1,4 +1,4 @@
-#include "core/world.hpp"
+#include "world_replay_digest.hpp"
 
 #include <algorithm>
 #include <array>
@@ -19,13 +19,14 @@ using Clock = std::chrono::steady_clock;
 
 struct Scene {
     Vec3 start, target;
-    int sand, gravel, water;
+    struct Inventory { int sand, gravel, water; };
+    Inventory three_cm, two_cm;
 };
 
 // Inputs and motion from SomeAvatar b9ecd51, lab_layouts.gd and voxel_lab_bench.gd.
 constexpr std::array<Scene, 2> scenes{{
-    {{3.95f, 1.35f, 3.87f}, {6.42f, 0.47f, 3.87f}, 142312, 5107, 308448},
-    {{3.30f, 1.45f, 6.57f}, {3.30f, 0.47f, 4.40f}, 124768, 6364, 311040}
+    {{3.95f, 1.35f, 3.87f}, {6.42f, 0.47f, 3.87f}, {142312, 5107, 308448}, {485999, 16973, 1041012}},
+    {{3.30f, 1.45f, 6.57f}, {3.30f, 0.47f, 4.40f}, {124768, 6364, 311040}, {425698, 21251, 1049760}}
 }};
 constexpr int batches = 240, warmup = 45;
 
@@ -63,11 +64,12 @@ void checkpoint(const World &world, int map, int tick) {
         << " peak_impulse=" << peak.impulse << std::defaultfloat << '\n';
 }
 
-bool replay(World &world, int map, const std::vector<int32_t> &layout, bool check, int count) {
+bool replay(World &world, int map, const std::vector<int32_t> &layout, std::string_view mode, int count) {
     const Scene &scene = scenes[map - 1];
     if (!world.load_boxes(layout.data(), layout.size())) return false;
     const auto initial = world.status();
-    if (initial.sand != scene.sand || initial.gravel != scene.gravel || initial.water != scene.water) {
+    const auto expected = initial.refinement == 6 ? scene.three_cm : scene.two_cm;
+    if (initial.sand != expected.sand || initial.gravel != expected.gravel || initial.water != expected.water) {
         std::cerr << "Map " << map << " failed its initial material inventory check.\n";
         return false;
     }
@@ -79,10 +81,14 @@ bool replay(World &world, int map, const std::vector<int32_t> &layout, bool chec
         const auto start = Clock::now();
         world.step();
         world.step();
-        if (check) {
+        if (mode != "timing") {
             // Sample settling, the start and end of the pull, travel and the released pile.
-            if (frame == 0 || frame == 34 || frame == 119 || frame == 179 || frame == count - 1)
-                checkpoint(world, map, (frame + 1) * 2);
+            if (frame == 0 || frame == 34 || frame == 119 || frame == 179 || frame == count - 1) {
+                const int tick = (frame + 1) * 2;
+                if (mode == "check") checkpoint(world, map, tick);
+                else std::cout << "map=" << map << " tick=" << tick << " motion_hash=" << std::hex
+                               << somevoxel::WorldReplayDigest().checkpoint(world) << std::dec << '\n';
+            }
         } else if (frame >= warmup) {
             samples.push_back(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
         }
@@ -92,7 +98,7 @@ bool replay(World &world, int map, const std::vector<int32_t> &layout, bool chec
         std::cerr << "Map " << map << " did not conserve sand or water.\n";
         return false;
     }
-    if (!check) {
+    if (mode == "timing") {
         std::sort(samples.begin(), samples.end());
         const auto percentile = [&](int percent) { return samples[(samples.size() * percent + 99) / 100 - 1]; };
         std::cout << "map=" << map << " steps_per_batch=2 samples=" << samples.size()
@@ -112,9 +118,9 @@ int main(int argc, char **argv) {
     };
     const int count = argc >= 4 ? number(argv[3]) : batches;
     const int workers = argc == 5 ? number(argv[4]) : -1;
-    if (argc < 3 || argc > 5 || (mode != "check" && mode != "timing") || (argc == 5 && workers < 0)
+    if (argc < 3 || argc > 5 || (mode != "check" && mode != "motion" && mode != "timing") || (argc == 5 && workers < 0)
             || count < 1 || count > batches || (mode == "timing" && count <= warmup)) {
-        std::cerr << "Usage: somevoxel_sand_world_bench sand_world_3cm.txt check|timing [batches [sand_workers]]\n";
+        std::cerr << "Usage: somevoxel_sand_world_bench layout.txt check|motion|timing [batches [sand_workers]]\n";
         return 2;
     }
     std::array<std::vector<int32_t>, 2> layouts;
@@ -125,11 +131,13 @@ int main(int argc, char **argv) {
     auto world = std::make_unique<World>();
     world->set_sand_workers(workers);
     const auto config = world->status();
-    if (config.refinement != 6 || std::abs(120.f * config.step_seconds - 1.f) > 1e-6f || config.bulk_water_hz != 90) {
-        std::cerr << "Use the 3 cm, 120 Hz physics, 90 Hz water configuration.\n";
+    const bool supported = (config.refinement == 6 && config.bulk_water_hz == 90)
+                        || (config.refinement == 9 && config.bulk_water_hz == 60);
+    if (!supported || std::abs(120.f * config.step_seconds - 1.f) > 1e-6f) {
+        std::cerr << "Use 120 Hz physics with either 3 cm/90 Hz water or 2 cm/60 Hz water.\n";
         return 2;
     }
     for (int map = 1; map <= 2; ++map)
-        if (!replay(*world, map, layouts[map - 1], mode == "check", count)) return 1;
+        if (!replay(*world, map, layouts[map - 1], mode, count)) return 1;
     return 0;
 }
