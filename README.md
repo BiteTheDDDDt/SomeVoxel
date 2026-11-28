@@ -52,6 +52,23 @@ Alternative CPU and GPU solvers can be tested independently using the [simulatio
 
 ## Build the Godot extension
 
+Godot 4.7 projects with a main RenderingDevice can use the GPU material solver in
+`godot/gpu/resident/`. The SomeAvatar riverbed demo uses it for both its 4 cm and 1 cm maps.
+The solver owns the occupancy grid, particle IDs, sand contacts, water exchange, character
+displacement, compacted sand and destructible materials. It draws the exposed particles
+directly from GPU storage. The classic C++ solver and its element simulation remain available
+through `VoxelWorld`.
+
+Add an instance of `addons/somevoxel/gpu/resident/solver.gd` to the scene tree and call
+`initialize(grid, cell_size, capacity, seed)`. The seed takes parallel `PackedInt32Array`
+values for `positions` and `kinds`. The position index is `x + grid.x * (z + grid.z * y)`.
+Material IDs 1 through 5 are sand, water, stone, wood and ice. The optional `static_cells`
+array uses zero for air and negative material IDs for fixed geometry. World positions supplied
+to the solver are local metres. Each `step(ticks, commands, field, pull)` schedules fixed
+1/120-second ticks. The `state_updated` signal supplies the accepted character position, ray
+hit and material counters asynchronously. `debug_snapshot()` explicitly waits for the GPU
+and is intended for tests.
+
 The extension build requires Python in addition to CMake and a C++ compiler. CMake fetches and verifies a pinned archive of the Godot 4.6 bindings. Build and install the addon into a Godot project:
 
 ```sh
