@@ -35,6 +35,9 @@ var storage_bytes := 0
 var jet_deadline := -1
 var next_pulse := 0
 
+func structural_history() -> RID:
+	return buffers[0]
+
 func prepare(rd: RenderingDevice, shared: Array[RID], dims: Vector3i, pitch: float, maximum: int, seed: Dictionary = {}) -> bool:
 	device = rd
 	dimensions = dims

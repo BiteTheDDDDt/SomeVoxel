@@ -13,6 +13,7 @@ layout(set=0,binding=6,std430) buffer Material {uint kind[];};
 layout(set=0,binding=7,std430) buffer Membership {int member[];};
 layout(set=0,binding=8,std430) buffer Feedback {int s[];};
 layout(set=0,binding=9,std430) buffer Pressure {int history[];};
+layout(set=0,binding=10,std430) readonly buffer ElementState {ivec2 element_state[];};
 layout(push_constant,std430) uniform Parameters {
     ivec4 shape_phase, range, action;
     vec4 units, field, point, direction, target;
@@ -330,21 +331,7 @@ bool move_face(int id,int e,int axis,int dir,bool ballistic,out int blocker,out 
     }
     o[axis]+=dir;pos[id]=cell_index(o);atomicAdd(meta[25],1u);return true;
 }
-void fracture_wall(ivec3 at,vec3 v){
-    int reach=min(24,int(ceil(.20/pc.units.x)));
-    for(int y=-reach;y<=reach;++y)for(int z=-reach;z<=reach;++z)for(int x=-reach;x<=reach;++x){
-        ivec3 d=ivec3(x,y,z),p=at+d;if(dot(vec3(d),vec3(d))>reach*reach||!inside(p))continue;
-        int dest=cell_index(p),raw=read_cell(dest);
-        vec3 kick=v*.17+normalize(vec3(d)+vec3(.1,.5,.1))*1.9;
-        if(raw==-3&&excavate_floor(dest,kick)){atomicAdd(s[15],1);continue;}
-        if(raw<=0)continue;
-        int other=raw-1;uint k=kind[other];
-        if(k!=3u&&k!=4u&&k!=5u)continue;
-        if(atomicCompSwap(kind[other],k,k==3u?8u:(k==4u?7u:9u))!=k)continue;
-        set_speed(other,kick);
-        atomicAdd(s[15],1);
-    }
-}
+#include "wall_contact.glslinc"
 void move_axis(int id,int e,int slot,int axis){
     int address=3*id+axis;float h=pc.units.x;
     for(int i=0;i<32&&abs(travel[address])>=h;++i){
@@ -354,7 +341,9 @@ void move_axis(int id,int e,int slot,int axis){
         float v=component(address);
         vec3 incoming=velocity(id);
         float target=0.,units=float(mass(id)),load=0.;
-        if(other>0&&(kind[other-1]==1u||grain_extent(kind[other-1])>1)){
+        bool rigid=other!=0&&hit_cell>=0&&v*dir>2.4&&record_wall_face(id,e,axis,dir,v*dir);
+        if(rigid)load=.02*1600.*h*units*v*v;
+        else if(other>0&&(kind[other-1]==1u||grain_extent(kind[other-1])>1)){
             int b=(other-1)*3+axis;float u=component(b),n=float(mass(other-1));
             if((v-u)*dir>0.){
                 target=(units*v+n*u)/(units+n);add_speed(b,target-u);
@@ -371,8 +360,6 @@ void move_axis(int id,int e,int slot,int axis){
             float strain=load+(slot>=0?intBitsToFloat(member[slot+3]):travel[3*(id+1)+2]);
             if(slot>=0)member[slot+3]=floatBitsToInt(strain);else travel[3*(id+1)+2]=strain;
             if(strain>=resistance){
-                if(other>0&&(kind[other-1]==3u||kind[other-1]==4u||kind[other-1]==5u))fracture_wall(xyz(pos[other-1]),incoming);
-                if(other==-3&&hit_cell>=0)fracture_wall(xyz(hit_cell),incoming);
                 incoming[axis]=target;
                 if(split(id,slot,incoming))return;
             }
@@ -385,6 +372,7 @@ void move_axis(int id,int e,int slot,int axis){
 void main(){
     int i=int(gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*gl_WorkGroupSize.x);
     int phase=pc.shape_phase.w;if(phase==0){if(i==0)command();return;}
+    if(phase==9){if(i<WALL_MAX)resolve_wall(i);return;}
     if(phase>=6){if(i==0)push_bearing_face(phase-6);return;}
     if(phase==5){
         if(i!=0)return;

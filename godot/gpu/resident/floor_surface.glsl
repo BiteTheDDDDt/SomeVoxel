@@ -10,8 +10,11 @@ void main(){
     if(pc.shape.w==1){if(i==0)cell[n-2]=0;return;}
     const int queue=4096;
     int mask=n-2-queue-area;
-    if(i>=(dirty>queue?area:dirty))return;
-    int col=dirty>queue?i:cell[mask+area+i];
-    uint bits=uint(cell[mask+col]);
-    imageStore(cuts,ivec2(col%pc.shape.x,col/pc.shape.x),vec4(uvec4(bits,bits>>8u,bits>>16u,bits>>24u)&uvec4(255u))/255.);
+    int count=dirty>queue?area:dirty;
+    int stride=int(gl_NumWorkGroups.x*gl_NumWorkGroups.y*gl_WorkGroupSize.x);
+    for(;i<count;i+=stride){
+        int col=dirty>queue?i:cell[mask+area+i];
+        uint bits=uint(cell[mask+col]);
+        imageStore(cuts,ivec2(col%pc.shape.x,col/pc.shape.x),vec4(uvec4(bits,bits>>8u,bits>>16u,bits>>24u)&uvec4(255u))/255.);
+    }
 }

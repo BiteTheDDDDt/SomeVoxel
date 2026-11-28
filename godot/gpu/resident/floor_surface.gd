@@ -38,7 +38,7 @@ func update() -> void:
 	device.compute_list_bind_uniform_set(list,bindings,0)
 	var push:=PackedInt32Array([dimensions.x,dimensions.y,dimensions.z,0]).to_byte_array()
 	device.compute_list_set_push_constant(list,push,16)
-	var groups:=ceili(dimensions.x*dimensions.z/128.0)
+	var groups:=ceili(mini(4096,dimensions.x*dimensions.z)/128.0)
 	var y:=ceili(groups/65535.0)
 	device.compute_list_dispatch(list,ceili(groups/float(y)),y,1)
 	device.compute_list_add_barrier(list)

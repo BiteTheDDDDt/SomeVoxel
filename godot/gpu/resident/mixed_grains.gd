@@ -5,6 +5,7 @@ const SOURCE := preload("mixed_grains.glsl")
 const PRESSURE := preload("grain_pressure.glsl")
 const SLOTS := 512
 const STRIDE := 644
+const HISTORY_WORDS := 66 + 8192*4 + 1 + 8192*11
 const ACTIONS := {"compact":1,"release":2,"launch":3,"impact":4}
 var device: RenderingDevice
 var dimensions: Vector3i
@@ -22,7 +23,7 @@ var authored: Array[Vector3i] = []
 var may_have_formed := false
 var clock:=0
 
-func prepare(rd: RenderingDevice, shared: Array[RID], feedback: RID, shape: Vector3i, h: float, seed: Dictionary) -> bool:
+func prepare(rd: RenderingDevice, shared: Array[RID], feedback: RID, shape: Vector3i, h: float, seed: Dictionary, element_history: RID) -> bool:
 	device=rd
 	dimensions=shape
 	pitch=h
@@ -40,14 +41,15 @@ func prepare(rd: RenderingDevice, shared: Array[RID], feedback: RID, shape: Vect
 	if not shader.is_valid(): return false
 	pipeline=rd.compute_pipeline_create(shader)
 	members=rd.storage_buffer_create(SLOTS*STRIDE*4)
-	pressure_history=rd.storage_buffer_create((66+8192*4)*4)
+	pressure_history=rd.storage_buffer_create(HISTORY_WORDS*4)
 	if not pipeline.is_valid() or not members.is_valid() or not pressure_history.is_valid(): return false
 	rd.buffer_clear(members,0,SLOTS*STRIDE*4)
-	rd.buffer_clear(pressure_history,0,(66+8192*4)*4)
+	rd.buffer_clear(pressure_history,0,HISTORY_WORDS*4)
 	var resources: Array[RID]=shared.duplicate()
 	resources.append(members)
 	resources.append(feedback)
 	resources.append(pressure_history)
+	resources.append(element_history)
 	var uniforms: Array[RDUniform]=[]
 	for i in resources.size():
 		var u:=RDUniform.new()
@@ -160,7 +162,10 @@ func motion(cmd: Dictionary, field: Vector3, pull: bool, dt: float) -> void:
 		bytes.encode_s32(12,phase)
 		for r in authored: schedule(list,bytes,r,false)
 		if may_have_formed: schedule(list,bytes,Vector3i(0,0,SLOTS),true)
-		if phase<4: device.compute_list_add_barrier(list)
+		device.compute_list_add_barrier(list)
+	bytes.encode_s32(12,9)
+	device.compute_list_set_push_constant(list,bytes,bytes.size())
+	device.compute_list_dispatch(list,8192/64,1,1)
 	device.compute_list_end()
 
 func release() -> void:

@@ -1,0 +1,108 @@
+// Persistent work per occupied world cell, including the editable paged floor.
+// The 8192-entry bound matches the native terrain-strain table. Collection
+// and resolution are separate dispatches so opposite faces can contribute to
+// the same wall cell before its velocity or material changes.
+const int WALL_MAX=8192, WALL_BASE=66+8192*4, WALL_WORDS=11;
+// key, last token/material/tick/work, current token/material/work/impulse.xyz
+int wall_row(int slot){return WALL_BASE+1+slot*WALL_WORDS;}
+int wall_slot(int key){
+    uint h=uint(key);h^=h>>16;h*=0x7feb352du;h^=h>>15;
+    for(;;){
+        int empty=-1;
+        for(int n=0;n<WALL_MAX;++n){
+            int i=int((h+uint(n))&uint(WALL_MAX-1)),r=wall_row(i),old=atomicAdd(history[r],0);
+            if(old==key)return r;
+            if(old<=0&&empty<0)empty=r;
+            if(old==0)break;
+        }
+        if(empty<0)return -1;
+        int prior=atomicAdd(history[empty],0);
+        if(prior==key)return empty;
+        if(prior>0)continue;
+        int seen=atomicCompSwap(history[empty],prior,key);
+        if(seen==key)return empty;
+        if(seen==prior){atomicAdd(history[WALL_BASE],1);return empty;}
+    }
+}
+void add_wall_value(int word,float value){
+    int old=atomicAdd(history[word],0);
+    for(;;){
+        int updated=floatBitsToInt(intBitsToFloat(old)+value);
+        int seen=atomicCompSwap(history[word],old,updated);
+        if(seen==old)return;
+        old=seen;
+    }
+}
+int wall_kind(int raw){
+    if(raw<=0)return raw==-3?3:0;
+    int k=int(kind[raw-1]);
+    // Unsupported timber and ice are already mobile in the element pass.
+    if((k==4||k==5)&&(element_state[raw-1].y&256)!=0)return 0;
+    return k;
+}
+float toughness(int k){
+    float ratio=pc.units.x/.045;
+    return ratio*ratio*(k==3?23.:(k==4?13.:6.));
+}
+bool record_wall_face(int id,int e,int axis,int dir,float normal){
+    float h=pc.units.x,kg=1600.*h*h*h*float(mass(id));
+    float work=.31*kg*normal*normal;
+    ivec3 o=xyz(pos[id]);int front=dir>0?e:-1;
+    int bearing[64],count=0;
+    for(int i=0;i<e*e;++i){
+        int at=face_cell(o,e,axis,front,i),k=wall_kind(read_cell(at));
+        if(k>=3&&k<=5)bearing[count++]=at;
+    }
+    if(count==0)return false;
+    work/=float(count);
+    float impulse=float(dir)*kg*normal/float(count);
+    if(work<.018*toughness(5))return true;
+    for(int i=0;i<count;++i){
+        int at=bearing[i],raw=read_cell(at),k=wall_kind(raw);
+        if(k<3||k>5||work<.018*toughness(k))continue;
+        // Bedrock bears its share of the force but cannot detach.
+        if(raw==-3&&(!editable_floor()||xyz(at).y==0))continue;
+        int r=wall_slot(at+1);if(r<0)continue;
+        atomicExchange(history[r+5],raw);atomicExchange(history[r+6],k);
+        add_wall_value(r+7,work);add_wall_value(r+8+axis,impulse);
+    }
+    return true;
+}
+void forget_wall(int r){
+    for(int n=1;n<WALL_WORDS;++n)history[r+n]=0;
+    atomicExchange(history[r],-1);atomicAdd(history[WALL_BASE],-1);
+}
+void resolve_wall(int i){
+    int r=wall_row(i),key=atomicAdd(history[r],0);
+    if(key<=0){
+        if(key<0&&(atomicAdd(history[WALL_BASE],0)==0||atomicAdd(history[wall_row((i+1)&(WALL_MAX-1))],0)==0))
+            atomicExchange(history[r],0);
+        return;
+    }
+    int at=key-1,raw=read_cell(at),k=wall_kind(raw),tick=pc.action.w;
+    float dt=pc.units.y,work=intBitsToFloat(history[r+7]);
+    int elapsed=tick-history[r+3];
+    if(work<=0.){
+        if(raw!=history[r+1]||k!=history[r+2]||float(elapsed)*dt>=3.)forget_wall(r);
+        return;
+    }
+    if(raw!=history[r+5]||k!=history[r+6]){forget_wall(r);return;}
+    if(raw==history[r+1]&&k==history[r+2]&&float(elapsed)*dt<3.)
+        work+=intBitsToFloat(history[r+4])*exp(-1.1*float(elapsed)*dt);
+    vec3 impulse=intBitsToFloat(ivec3(history[r+8],history[r+9],history[r+10]));
+    for(int n=7;n<WALL_WORDS;++n)history[r+n]=0;
+    float limit=toughness(k);
+    if(work<limit){
+        history[r+1]=raw;history[r+2]=k;history[r+3]=tick;history[r+4]=floatBitsToInt(work);return;
+    }
+    float h=pc.units.x,kg=(k==3?2600.:(k==4?580.:917.))*h*h*h;
+    vec3 kick=impulse/kg;
+    float peak=min(32.4,sqrt(2.*(work-limit)/kg));
+    kick*=min(1.,peak/max(length(kick),1e-10));
+    if(raw==-3){
+        if(excavate_floor(at,kick))atomicAdd(s[15],1);
+    }else if(atomicCompSwap(kind[raw-1],uint(k),k==3?8u:(k==4?7u:9u))==uint(k)){
+        previous[raw-1]=at;floor_motion(raw-1,kick);atomicAdd(s[15],1);
+    }
+    forget_wall(r);
+}

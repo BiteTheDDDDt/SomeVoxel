@@ -1,6 +1,6 @@
 # Resident GPU regressions
 
-Run the eight standalone regressions from the SomeVoxel root with Godot 4.7.2 and a Vulkan RenderingDevice. The tests create their own material fixtures. The floor test also renders the excavated surface. Use a fresh project on each run so changes to a shader include are recompiled.
+Run the nine standalone regressions from the SomeVoxel root with Godot 4.7.2 and a Vulkan RenderingDevice. The tests create their own material fixtures. The floor test also renders the excavated surface. Use a fresh project on each run so changes to a shader include are recompiled.
 
 ```powershell
 $godot = (Get-Command godot -ErrorAction Stop).Source
@@ -8,7 +8,7 @@ $project = Join-Path ([IO.Path]::GetTempPath()) ("somevoxel-rules-" + [guid]::Ne
 $assets = New-Item -ItemType Directory -Force (Join-Path $project 'addons/somevoxel/gpu/resident')
 Set-Content -Encoding ascii (Join-Path $project 'project.godot') 'config_version=5'
 Get-ChildItem godot/gpu/resident -File | Where-Object Extension -in '.gd','.glsl','.glslinc','.gdshader' | Copy-Item -Destination $assets.FullName
-$rules = @('interactions','paging','mixed','pressure','floor','hydraulics','elements','techniques')
+$rules = @('interactions','paging','mixed','wall_contact','pressure','floor','hydraulics','elements','techniques')
 foreach ($rule in $rules) {
     Copy-Item -LiteralPath "tests/godot_resident_$rule.gd" -Destination $project
 }
@@ -27,6 +27,7 @@ On Windows, `$godot` may instead point to the full path of the Godot console exe
 | `interactions` | Walks across water at 1 cm, stops at a solid wall, verifies submerged foot support, and rejects placement in a sealed tank without changing occupancy. Exercises the original eight-word interaction protocol, including its explicit packed root, hidden donor IDs, release, deduplication and timber fracture. Checks initialized IDs and unused slots. |
 | `paging` | On the original 1 cm dimensions, crosses an unallocated page past global cell 548,715,383 and forces one allocation to fail. Checks both original IDs, the exhaustion flag, and restart after an overlapping seed. Two freely launched grains retain opposite transverse velocities and diverge into different occupied cells. The production solver rejects underfilled compaction and exports the root velocity and all constituent IDs of a separately created 125% packed projectile. |
 | `mixed` | Stacks authored multi-cell grains, verifies complete footprints, compacts ten fine units into a 2×2×2 body and checks them through release, relaunch and wall impact. |
+| `wall_contact` | Launches the same ten-grain body at 12.59 m/s on a 4 cm grid. Checks the four wood or ice IDs on the contact face, adjacent undamaged cells, the eight occupied projectile cells, inventory and normal momentum and energy bounds. Detached fragments move into free space and stop against a backing wall. Stone withstands one hit, fractures on immediate re-impact, and withstands a second hit after four seconds. A downward shot preserves the fixed floor. |
 | `pressure` | Compares ordinary and strong force fields at 1 cm, including automatic creation of pressure-formed blocks, splitting and recruitment by a held shape. Checks the same total mass throughout. |
 | `floor` | Runs dense and full-size paged fixtures. Checks the GPU occupancy and rendered pixels before and after excavating an overlying stone layer, intact bedrock and conserved stone inventory. |
 | `hydraulics` | Checks U-tube equalization, a plugged conduit, water IDs, empty-page reclamation under pressure, a supported rock ledge and its detachment after the last support is cut. |

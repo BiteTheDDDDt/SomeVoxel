@@ -195,11 +195,11 @@ class DeviceWork extends RefCounted:
 		if not interaction.prepare(rd,shared,shape,pitch,maximum):
 			error="GPU material interaction setup failed. " + str(interaction.error)
 			return
-		if not mixed.prepare(rd,shared,interaction.feedback,shape,pitch,seed):
-			error="GPU mixed grain setup failed. "+mixed.error
-			return
 		if not elements.prepare(rd,shared,shape,pitch,maximum,seed):
 			error="GPU element setup failed. "+elements.error
+			return
+		if not mixed.prepare(rd,shared,interaction.feedback,shape,pitch,seed,elements.structural_history()):
+			error="GPU mixed grain setup failed. "+mixed.error
 			return
 		if not hydraulics.prepare(rd,shared,shape,maximum):
 			error="GPU connected water pass setup failed."
@@ -302,6 +302,11 @@ class DeviceWork extends RefCounted:
 			elements.dispatch(cmd,tick_id,DT)
 			mixed.automatic_pressure(tick_id,cmd,field,pull,DT)
 			mixed.motion(cmd,field,pull,DT)
+			# A falling authored or pressure-formed grain can detach stone,
+			# wood or ice outside the seed sand range without a player action.
+			if not mixed.authored.is_empty() or mixed.may_have_formed:
+				contact_groups=groups
+				if floor_surface: floor_surface.may_change=true
 			var list := rd.compute_list_begin()
 			if schedule_contacts or contact_groups > 0:
 				bind_program(list,0)
