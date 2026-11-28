@@ -427,6 +427,50 @@ static bool connected_stone_layout(somevoxel::World &world) {
         at({13, 4, 2}) == World::Stone && at({14, 4, 3}) == World::Rock;
 }
 
+template <typename Cost>
+static bool water_frontier_order(Cost start) {
+    using Entry = std::pair<Cost, int>;
+    std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> ordered;
+    somevoxel::detail::BodyWaterFrontier<Cost> radix;
+    const auto insert = [&](Cost cost, int cell) {
+        ordered.emplace(cost, cell);
+        radix.emplace(cost, cell);
+    };
+    uint32_t seed = 7;
+    const auto random_cell = [&]() {
+        seed = seed * 1664525u + 1013904223u;
+        return int(seed >> 1);
+    };
+    for (int i = 0; i < 1000; ++i) insert(start + i % 5, random_cell());
+    for (int i = 0; !ordered.empty(); ++i) {
+        const auto [cost, cell] = ordered.top();
+        if (radix.empty() || radix.pop() != ordered.top()) return false;
+        ordered.pop();
+        if (i < 5000) {
+            if (i % 3 == 0) insert(cost, cell | 31);
+            else insert(cost + 1, random_cell());
+        }
+    }
+    return radix.empty();
+}
+
+static bool moving_body_occupancy(somevoxel::World &world) {
+    const int32_t wall[] = {21, 0, 11, 22, 12, 14, somevoxel::World::Stone};
+    if (!world.load_boxes(wall, 7)) return false;
+    const float s = world.status().cell_size;
+    const auto point = [s](float x, float y, float z) { return somevoxel::Vec3(x, y, z) * s; };
+    const float radius = 2.3f * s, height = 6.5f * s;
+    if (!world.place_body(point(12.5f, 3, 12.5f), radius, height) ||
+            !world.place_body(point(15.5f, 4, 12.5f), radius, height) ||
+            world.place_body(point(20.5f, 4, 12.5f), radius, height)) return false;
+    // Probe the vacated edge, the overlapping area and the newly occupied byte.
+    if (!world.spawn_packed_particle(point(11, 6, 13), 2) ||
+            world.spawn_packed_particle(point(14, 6, 13), 2) ||
+            world.spawn_packed_particle(point(17, 6, 13), 2)) return false;
+    world.remove_body();
+    return world.spawn_packed_particle(point(17, 6, 13), 2) != 0;
+}
+
 int main() {
     if (!sparse_row_masks()) {
         std::cerr << "Sparse row masks lost occupancy at a band boundary\n";
@@ -438,6 +482,14 @@ int main() {
     }
     using somevoxel::World;
     World world;
+    if (!water_frontier_order<uint32_t>(0) || !water_frontier_order<uint64_t>(uint64_t(UINT32_MAX) - 2)) {
+        std::cerr << "Water displacement candidates diverged from cost and cell order\n";
+        return 1;
+    }
+    if (!moving_body_occupancy(world)) {
+        std::cerr << "A moving or rejected body did not preserve occupancy across adjacent rows\n";
+        return 1;
+    }
     if (!connected_stone_layout(world)) {
         std::cerr << "Layout stone did not follow face connectivity to bedrock\n";
         return 1;

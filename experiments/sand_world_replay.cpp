@@ -20,15 +20,21 @@ using Clock = std::chrono::steady_clock;
 struct Scene {
     Vec3 start, target;
     struct Inventory { int sand, gravel, water; };
-    Inventory three_cm, two_cm;
+    Inventory three_cm, two_cm, one_cm;
 };
 
 // Inputs and motion from SomeAvatar b9ecd51, lab_layouts.gd and voxel_lab_bench.gd.
 constexpr std::array<Scene, 2> scenes{{
-    {{3.95f, 1.35f, 3.87f}, {6.42f, 0.47f, 3.87f}, {142312, 5107, 308448}, {485999, 16973, 1041012}},
-    {{3.30f, 1.45f, 6.57f}, {3.30f, 0.47f, 4.40f}, {124768, 6364, 311040}, {425698, 21251, 1049760}}
+    {{3.95f, 1.35f, 3.87f}, {6.42f, 0.47f, 3.87f}, {142312, 5107, 308448}, {485999, 16973, 1041012}, {5312952, 0, 8328096}},
+    {{3.30f, 1.45f, 6.57f}, {3.30f, 0.47f, 4.40f}, {124768, 6364, 311040}, {425698, 21251, 1049760}, {5097168, 0, 8398080}}
 }};
-constexpr int batches = 240, warmup = 45;
+// The centimetre game benchmark samples the same gesture over 32 frames per map.
+constexpr bool short_route = SOMEVOXEL_REFINEMENT == 18;
+constexpr int batches = short_route ? 32 : 240;
+constexpr int warmup = short_route ? 8 : 45;
+constexpr int first_pull = short_route ? 5 : 34;
+constexpr int mid_pull = short_route ? 15 : 119;
+constexpr int last_pull = short_route ? 23 : 179;
 
 bool load_layouts(const char *path, std::array<std::vector<int32_t>, 2> &layouts) {
     std::ifstream input(path);
@@ -68,7 +74,7 @@ bool replay(World &world, int map, const std::vector<int32_t> &layout, std::stri
     const Scene &scene = scenes[map - 1];
     if (!world.load_boxes(layout.data(), layout.size())) return false;
     const auto initial = world.status();
-    const auto expected = initial.refinement == 6 ? scene.three_cm : scene.two_cm;
+    const auto expected = short_route ? scene.one_cm : initial.refinement == 6 ? scene.three_cm : scene.two_cm;
     if (initial.sand != expected.sand || initial.gravel != expected.gravel || initial.water != expected.water) {
         std::cerr << "Map " << map << " failed its initial material inventory check.\n";
         return false;
@@ -76,14 +82,15 @@ bool replay(World &world, int map, const std::vector<int32_t> &layout, std::stri
     std::vector<double> samples;
     samples.reserve(count);
     for (int frame = 0; frame < count; ++frame) {
-        const double t = std::clamp((frame - 72) / 93.0, 0.0, 1.0);
-        world.set_field(scene.start.lerp(scene.target, float(t * t * (3.0 - 2.0 * t))), frame >= 34 && frame < 180);
+        const double route_time = short_route ? frame * 239.0 / 31.0 : frame;
+        const double t = std::clamp((route_time - 72) / 93.0, 0.0, 1.0);
+        world.set_field(scene.start.lerp(scene.target, float(t * t * (3.0 - 2.0 * t))), route_time >= 34 && route_time < 180);
         const auto start = Clock::now();
         world.step();
         world.step();
         if (mode != "timing") {
             // Sample settling, the start and end of the pull, travel and the released pile.
-            if (frame == 0 || frame == 34 || frame == 119 || frame == 179 || frame == count - 1) {
+            if (frame == 0 || frame == first_pull || frame == mid_pull || frame == last_pull || frame == count - 1) {
                 const int tick = (frame + 1) * 2;
                 if (mode == "check") checkpoint(world, map, tick);
                 else std::cout << "map=" << map << " tick=" << tick << " motion_hash=" << std::hex
@@ -132,9 +139,9 @@ int main(int argc, char **argv) {
     world->set_sand_workers(workers);
     const auto config = world->status();
     const bool supported = (config.refinement == 6 && config.bulk_water_hz == 90)
-                        || (config.refinement == 9 && config.bulk_water_hz == 60);
+                        || ((config.refinement == 9 || config.refinement == 18) && config.bulk_water_hz == 60);
     if (!supported || std::abs(120.f * config.step_seconds - 1.f) > 1e-6f) {
-        std::cerr << "Use 120 Hz physics with either 3 cm/90 Hz water or 2 cm/60 Hz water.\n";
+        std::cerr << "Use 120 Hz physics with 3 cm/90 Hz water, 2 cm/60 Hz water or 1 cm/60 Hz water.\n";
         return 2;
     }
     for (int map = 1; map <= 2; ++map)

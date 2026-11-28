@@ -20,6 +20,7 @@
 #include "detail/paged_field.hpp"
 #include "detail/row_masks.hpp"
 #include "detail/voxel_grid.hpp"
+#include "detail/body_water_frontier.hpp"
 // Direct engine builds can reuse the simulation worker configuration.
 #ifndef SOMEVOXEL_PARALLEL_SAND_WORKERS
 #ifdef SOMEVOXEL_PARALLEL_WATER_WORKERS
@@ -300,14 +301,30 @@ private:
 #ifdef SOMEVOXEL_PARALLEL_WATER_WORKERS
     int water_scan_end = 0;
 #endif
-    // Current and proposed occupancy use one two-bit field per voxel.
-    PagedField<uint8_t, (size_t(nx) * ny * nz + 3) / 4, true> body_mask;
-    std::vector<int> body_cells;
-    std::vector<int> body_next;
+    struct BodySpan {
+        int first = 0;
+        int end = 0;
+    };
+    struct BodyFootprint {
+        int bottom = 0;
+        int head = -1;
+        int first_z = 0;
+        std::vector<BodySpan> rows;
+        BodySpan span(int y, int z) const {
+            if (y < bottom || y > head || z < first_z || size_t(z - first_z) >= rows.size()) return {};
+            return rows[z - first_z];
+        }
+        bool contains(I3 p) const {
+            const auto row = span(p.y, p.z);
+            return p.x >= row.first && p.x < row.end;
+        }
+    };
+    PagedField<uint8_t, (size_t(nx) * ny * nz + 7) / 8, true> body_mask;
+    BodyFootprint body_footprint;
     V3 body_feet;
     float body_radius = 0;
     float body_height = 0;
-    int water_displaced = 0;
+    int64_t water_displaced = 0;
     PagedField<SupportStamp, size_t(nx) * ny * nz> support_seen;
     SupportStamp support_epoch = 0;
     // Pad every X row so head workers that own different Z chunks never
@@ -747,15 +764,9 @@ private:
         if (kind == Preset36) return 8;
         return 0;
     }
-    uint8_t body_flags(int i) const {
-        return (body_mask.get(i / 4) >> ((i % 4) * 2)) & 3;
+    bool body_at(int i) const {
+        return !body_mask.empty() && (body_mask.get(i / 8) & (1u << (i % 8)));
     }
-    void set_body_flags(int i, uint8_t flags) {
-        const int shift = (i % 4) * 2;
-        const uint8_t lane = body_mask.get(i / 4);
-        body_mask.set(i / 4, uint8_t((lane & ~(3u << shift)) | (flags << shift)));
-    }
-    bool body_at(int i) const { return !body_mask.empty() && body_flags(i) != 0; }
 
     void set_rock(int i) {
         const I3 p = decode(i);
@@ -2177,31 +2188,99 @@ public:
         return miss;
     }
 
-    template <typename Contact>
-    bool scan_body(V3 feet, float radius, float height, Contact contact) const {
+private:
+    static bool make_body_footprint(V3 feet, float radius, float height, BodyFootprint &shape) {
         if (!feet.is_finite() || !std::isfinite(radius) || !std::isfinite(height) ||
                 radius <= 0 || radius > 0.5f || height <= 0 || height > 3.f) return false;
         const I3 lo = grid(feet - V3(radius, -0.007f, radius));
         const I3 hi = grid(feet + V3(radius, height, radius));
         if (lo.x < 0 || lo.y < 0 || lo.z < 0 || hi.x >= nx || hi.z >= nz) return false;
+        shape.bottom = lo.y;
+        shape.head = hi.y;
+        shape.first_z = lo.z;
+        shape.rows.reserve(hi.z - lo.z + 1);
         for (int z = lo.z; z <= hi.z; ++z) {
             const float dz = feet.z - std::clamp(feet.z, z * scale, (z + 1) * scale);
-            for (int x = lo.x; x <= hi.x; ++x) {
+            const auto outside = [&](int x) {
                 const float dx = feet.x - std::clamp(feet.x, x * scale, (x + 1) * scale);
-                if (dx * dx + dz * dz >= radius * radius) continue;
-                for (int y = lo.y; y <= std::min(hi.y, ny - 1); ++y) {
-                    const int i = flat({x, y, z});
-                    if (!contact(i, hi.y)) return false;
-                }
-            }
+                return dx * dx + dz * dz >= radius * radius;
+            };
+            int first = lo.x;
+            int end = hi.x + 1;
+            while (first < end && outside(first)) ++first;
+            while (end > first && outside(end - 1)) --end;
+            shape.rows.push_back({first, end});
         }
         return true;
     }
 
+    // Preserve source order when planning an impulse or routing displaced water.
+    template <typename Contact>
+    static bool scan_body(const BodyFootprint &shape, Contact &&contact) {
+        for (size_t z = 0; z < shape.rows.size(); ++z) {
+            const auto row = shape.rows[z];
+            for (int x = row.first; x < row.end; ++x)
+                for (int y = shape.bottom; y <= std::min(shape.head, ny - 1); ++y)
+                    if (!contact(flat({x, y, shape.first_z + int(z)}), shape.head)) return false;
+        }
+        return true;
+    }
+
+    template <bool detect_water>
+    Kind first_body_contact(const BodyFootprint &shape) const {
+        for (int y = shape.bottom; y <= std::min(shape.head, ny - 1); ++y) {
+            for (size_t z = 0; z < shape.rows.size(); ++z) {
+                const auto row = shape.rows[z];
+                const int base = flat({0, y, shape.first_z + int(z)});
+                for (int i = base + row.first; i < base + row.end;) {
+                    const Kind material = voxels[i].kind;
+                    if (!passable_body(material) || (detect_water && material == Water)) return material;
+                    if constexpr (paged_voxels) i = int(voxels.uniform_end(i));
+                    else ++i;
+                }
+            }
+        }
+        return Empty;
+    }
+
+    // The body may overlap most of its previous position. Only cells entering
+    // or leaving the cylinder change the committed occupancy mask.
+    void change_body_cells(const BodyFootprint &from, const BodyFootprint &exclude, bool occupied) {
+        for (size_t row_index = 0; row_index < from.rows.size(); ++row_index) {
+            const int z = from.first_z + int(row_index);
+            const auto row = from.rows[row_index];
+            for (int y = from.bottom; y <= std::min(from.head, ny - 1); ++y) {
+                const auto overlap = exclude.span(y, z);
+                const auto change = [&](int first, int end) {
+                    if (first >= end) return;
+                    if (!occupied) wake_box({first, y, z}, {end - 1, y, z}, awake);
+                    const int base = flat({0, y, z});
+                    for (int x = first; x < end;) {
+                        const int offset = x % 8;
+                        const int count = std::min(8 - offset, end - x);
+                        const int index = (base + x) / 8;
+                        const uint8_t mask = uint8_t(((1u << count) - 1) << offset);
+                        const uint8_t before = body_mask.get(index);
+                        body_mask.set(index, occupied ? before | mask : before & ~mask);
+                        x += count;
+                    }
+                };
+                change(row.first, std::min(row.end, overlap.first));
+                change(std::max(row.first, overlap.end), row.end);
+            }
+        }
+    }
+
+public:
+    template <typename Contact>
+    bool scan_body(V3 feet, float radius, float height, Contact contact) const {
+        BodyFootprint shape;
+        return make_body_footprint(feet, radius, height, shape) && scan_body(shape, contact);
+    }
+
     bool body_clear(V3 feet, float radius, float height) const {
-        return scan_body(feet, radius, height, [&](int i, int) {
-            return passable_body(voxels[i].kind);
-        });
+        BodyFootprint shape;
+        return make_body_footprint(feet, radius, height, shape) && first_body_contact<false>(shape) == Empty;
     }
 
     float push_body_up(V3 feet, float radius, float height, float speed, float body_mass) {
@@ -2274,39 +2353,30 @@ public:
     }
 
     void remove_body() {
-        for (int i : body_cells) {
-            set_body_flags(i, 0);
-            wake_near(decode(i), awake);
-        }
-        body_cells.clear();
+        change_body_cells(body_footprint, {}, false);
+        body_footprint = {};
         body_radius = body_height = 0;
     }
 
     bool place_body(V3 feet, float radius, float height) {
         if (feet == body_feet && radius == body_radius && height == body_height && radius > 0.f) return true;
-        body_next.clear();
+        BodyFootprint next_body;
+        if (!make_body_footprint(feet, radius, height, next_body)) return false;
+        const Kind first = first_body_contact<true>(next_body);
+        if (!passable_body(first)) return false;
         std::vector<int> displaced;
-        if (!scan_body(feet, radius, height, [&](int i, int) {
-                const Kind material = voxels[i].kind;
-                if (!passable_body(material)) return false;
-                body_next.push_back(i);
-                if (material == Water) displaced.push_back(i);
-                return true;
-            })) return false;
-        constexpr uint8_t current_body = 1;
-        constexpr uint8_t proposed_body = 2;
-        for (int i : body_next) set_body_flags(i, body_flags(i) | proposed_body);
         std::vector<int> destinations;
-        if (!displaced.empty()) {
+        if (first == Water) {
+            if (!scan_body(next_body, [&](int i, int) {
+                    const Kind material = voxels[i].kind;
+                    if (material == Water) displaced.push_back(i);
+                    return passable_body(material);
+                })) return false;
             struct WaterComponent {
                 int parent;
                 int demand = 1;
                 int capacity = 0;
                 int pending = 1;
-            };
-            struct WaterRoute {
-                int cost;
-                int component;
             };
             std::vector<WaterComponent> components;
             components.reserve(displaced.size());
@@ -2336,10 +2406,13 @@ public:
             };
             std::vector<int> exits;
             exits.reserve(displaced.size());
-            using SearchEntry = std::pair<int, int>;
-            std::priority_queue<SearchEntry, std::vector<SearchEntry>, std::greater<SearchEntry>> frontier;
-            std::unordered_map<int, WaterRoute> routes;
-            routes.reserve(displaced.size() * 3);
+            // A route gains at most eight units per visit. Bound the search
+            // by the largest valid cylinder at this build's cell size.
+            constexpr double width = 1.0 / scale + 2;
+            constexpr double visits = std::max(24000.0, 12 * width * width * (3.0 / scale + 2));
+            using RouteCost = std::conditional_t<8 * (visits + 1) <= UINT32_MAX, uint32_t, uint64_t>;
+            detail::BodyWaterFrontier<RouteCost> frontier;
+            detail::BodyWaterRoutes<RouteCost> routes;
             const int highest_wet_cell = *std::max_element(displaced.begin(), displaced.end()) / slice;
             const int head = grid(feet + V3(0, height, 0)).y;
             const int lift_cost = 1 + std::clamp((head - highest_wet_cell) / refinement, 0, 7);
@@ -2347,64 +2420,60 @@ public:
             for (int source : displaced) {
                 const int component = int(components.size());
                 components.push_back({component});
-                routes.emplace(source, WaterRoute{0, component});
+                routes[source] = {0, component};
                 frontier.emplace(0, source);
             }
-            int visited = 0;
+            size_t visited = 0;
             // A finer body voxelization can supply more source cells than
             // the entire search budget of the standard resolutions.
             constexpr int reference_search_budget = 24000;
             const size_t search_budget = refinement > 8 ?
                 std::max<size_t>(reference_search_budget, displaced.size() * 12) : reference_search_budget;
-            while (!frontier.empty() && unfilled > 0 && size_t(visited) < search_budget) {
-                const auto [cost, i] = frontier.top();
-                frontier.pop();
-                const auto [best_cost, component] = routes.at(i);
+            while (!frontier.empty() && unfilled > 0 && visited < search_budget) {
+                const auto [cost, i] = frontier.pop();
+                const I3 point = decode(i);
+                const auto [best_cost, component] = routes[i];
                 if (best_cost != cost) continue;
                 ++visited;
                 --components[root(component)].pending;
                 // Open space inside the proposed cylinder can connect an
                 // interior drop to its boundary. Only exterior cells store water.
-                if (voxels[i].kind == Empty && !(body_flags(i) & proposed_body)) {
+                if (voxels[i].kind == Empty && !next_body.contains(point)) {
                     exits.push_back(i);
                     auto &group = components[root(component)];
                     if (group.capacity < group.demand) --unfilled;
                     ++group.capacity;
                     if (unfilled == 0) break;
                 }
-                const I3 point = decode(i);
                 for (I3 direction : dirs) {
                     const I3 next = point + direction;
                     if (!inside(next)) continue;
                     const int neighbor = flat(next);
                     // The part of the body that was and will stay occupied
                     // cannot conduct flow across the character.
-                    if (body_flags(neighbor) == (current_body | proposed_body)) continue;
+                    if (body_at(neighbor) && next_body.contains(next)) continue;
                     const Kind kind = voxels[neighbor].kind;
                     if (kind != Empty && kind != Water) continue;
                     // Pressure climbs a wet column readily. Shallow water
                     // spreads sideways before filling a dry vertical column.
                     const int level_cost = kind == Water ? 4 : 1;
                     const int climb_cost = kind == Water ? 0 : lift_cost;
-                    const int next_cost = cost + (direction.y > 0 ? climb_cost : level_cost);
-                    auto [route, inserted] = routes.emplace(neighbor, WaterRoute{next_cost, component});
-                    if (inserted) {
+                    const RouteCost next_cost = cost + (direction.y > 0 ? climb_cost : level_cost);
+                    auto &route = routes[neighbor];
+                    if (route.component < 0) {
+                        route = {next_cost, component};
                         ++components[root(component)].pending;
                     } else {
-                        if (route->second.component != component) unite(component, route->second.component);
-                        if (route->second.cost <= next_cost) continue;
-                        route->second.cost = next_cost;
+                        if (route.component != component) unite(component, route.component);
+                        if (route.cost <= next_cost) continue;
+                        route.cost = next_cost;
                     }
                     frontier.emplace(next_cost, neighbor);
                 }
                 const int group = root(component);
                 if (components[group].pending == 0 && deficit(group) > 0) break;
             }
-            if (unfilled > 0) {
-                for (int i : body_next) set_body_flags(i, 0);
-                for (int i : body_cells) set_body_flags(i, current_body);
-                return false;
-            }
+            if (unfilled > 0) return false;
             // The whole move is feasible. Assign the closest visited exits to
             // their own connected sources, then commit the displacements.
             std::vector<int> first_source(displaced.size(), -1), next_source(displaced.size(), -1);
@@ -2415,26 +2484,22 @@ public:
                 first = i;
             }
             for (int exit : exits) {
-                int &first = first_source[root(routes.at(exit).component)];
+                int &first = first_source[root(routes[exit].component)];
                 if (first < 0) continue;
                 destinations[first] = exit;
                 first = next_source[first];
             }
         }
-        for (int i : body_cells) {
-            if (body_flags(i) & proposed_body) continue;
-            set_body_flags(i, 0);
-            wake_near(decode(i), awake);
-        }
-        for (int i : body_next) set_body_flags(i, current_body);
+        change_body_cells(body_footprint, next_body, false);
+        change_body_cells(next_body, body_footprint, true);
+        body_footprint = std::move(next_body);
         for (size_t i = 0; i < destinations.size(); ++i) {
             const I3 from = decode(displaced[i]), to = decode(destinations[i]);
             move(from, to);
             wake_near(from, awake);
             wake_near(to, awake);
         }
-        water_displaced += int(destinations.size());
-        body_cells.swap(body_next);
+        water_displaced += int64_t(destinations.size());
         body_feet = feet;
         body_radius = radius;
         body_height = height;

@@ -119,6 +119,8 @@ For the 2 cm SomeAvatar maps use refinement 9, 120 Hz physics, 60 Hz water, the 
 
 Compare the complete `check` output between revisions or worker limits. It reports a full-grid material hash, sand and water inventories, particle movement counts, fractures and peak stone-contact impulse at ticks 2, 70, 240, 360 and 480 in each map. The independent `timing` run reports the wall time of two `World::step()` calls per sample, after the first 45 batches of each map. The default is 240 batches per map. The optional arguments after the mode are batch count and per-world sand-worker limit. For example, `timing 240 1` and `timing 240 4` use the same binary and water solver.
 
+For the 1 cm game benchmark use refinement 18, 120 Hz physics, 60 Hz water, the same sweep phase, and `experiments/fixtures/sand_world_1cm.txt`. This fixture uses the game's default fine-sand layout. It starts with 5,312,952 and 5,097,168 sand particles respectively. Each map runs 32 frames of two steps each, including 19 frames of attraction. The timing run skips the first eight frames of each map. The five full-route checkpoints are at ticks 2, 12, 32, 48 and 64.
+
 Two alternating Release runs per build on a Ryzen 9 8945HX measured the following ranges. The baseline was `d185842`, water used four workers, and each map contributed 195 samples per run.
 
 | Map | Baseline P50 / P95 (ms) | 4 sand workers P50 / P95 (ms) |
