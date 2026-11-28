@@ -32,14 +32,15 @@ class WorldReplayDigest {
 public:
     uint64_t checkpoint(const World &w) {
         add(w.tick);
-        for (const auto *particles : {&w.grains, &w.gravel, &w.rock_fragments}) {
-            add(uint32_t(particles->size()));
-            for (const auto &g : *particles) {
+        const auto add_records = [&](const auto &particles) {
+            add(uint32_t(particles.size()));
+            for (const auto &g : particles) {
                 grain(g);
                 add(w.voxels[g.position].kind);
                 add(w.voxels[g.position].occupant);
             }
-        }
+        };
+        add_records(w.grains); add_records(w.gravel); add_records(w.rock_fragments);
         add(uint32_t(w.water_positions.size()));
         for (int p : w.water_positions) {
             add(p);

@@ -241,6 +241,7 @@ bool World::publish_dry_range(int y, int first, int end, bool reverse_x, bool re
                     // The eight aligned X lanes share a page. Allocate it before
                     // workers write disjoint destinations in that page.
                     voxels.edit(row_start - drop * slice);
+                    if (grains.spatial()) grains.ensure(row_start - drop * slice);
                 }
                 const int cy = (y - drop) / block;
                 if (chunk.y != cy) {
@@ -289,6 +290,7 @@ bool World::publish_dry_range(int y, int first, int end, bool reverse_x, bool re
                         if (grain.moved != tick) grain.previous = index;
                         grain.position = target;
                         grain.moved = tick;
+                        grains.relocate(voxels[index].occupant, index, target);
                         Voxel &source = voxels.edit(index), &arrival = voxels.edit(target);
                         std::swap(source, arrival);
                         source.stamp = arrival.stamp = voxel_stamp;

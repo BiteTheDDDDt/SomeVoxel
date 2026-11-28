@@ -1,6 +1,9 @@
 #pragma once
 
 #include "../core/world.hpp"
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <xmmintrin.h>
+#endif
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/aabb.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
@@ -24,6 +27,19 @@ class WorldPresentation final : public World {
     uint32_t sand_visibility_tick = 0;
     bool sand_visibility_moved = false;
     std::unordered_set<int> published_water_patches, published_stone_patches;
+
+    // Spatial sand keeps stable IDs but neighboring IDs can occupy distant
+    // pages after a pull. Fetch the record while the worker packs earlier IDs.
+    static constexpr int sand_prefetch_distance = 24;
+    void prefetch_sand_record(int id) const {
+#if defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(&grains[id], 0, 1);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+        _mm_prefetch(reinterpret_cast<const char *>(&grains[id]), _MM_HINT_T2);
+#else
+        (void)id;
+#endif
+    }
 
     static void remember_patch(std::unordered_set<int> &published, int id, const godot::Array &mesh) {
         if (mesh.is_empty()) published.erase(id);
@@ -112,16 +128,26 @@ public:
             const auto select = [&](int start, int end, std::vector<int> &visible) {
                 int previous_row = -1;
                 unsigned enclosed = 0;
+                const auto is_enclosed = [&](int position) {
+                    const int row = position / block;
+                    if (row != previous_row) {
+                        enclosed = enclosed_sand_row(decode(row * block), row);
+                        previous_row = row;
+                    }
+                    return (enclosed & (1u << (position % block))) != 0;
+                };
+                if (grains.spatial()) {
+                    for (int i = start; i < end; ++i) {
+                        if (i < end - sand_prefetch_distance) prefetch_sand_record(i + sand_prefetch_distance);
+                        const int position = grains.position_at(i);
+                        if (is_enclosed(position) && !grain_interpolates(grains.slot(position))) continue;
+                        visible.push_back(i);
+                    }
+                    return;
+                }
                 for (int i = start; i < end; ++i) {
                     const Grain &grain = grains[i];
-                    if (!grain_interpolates(grain)) {
-                        const int row = grain.position / block;
-                        if (row != previous_row) {
-                            enclosed = enclosed_sand_row(decode(row * block), row);
-                            previous_row = row;
-                        }
-                        if (enclosed & (1u << (grain.position % block))) continue;
-                    }
+                    if (!grain_interpolates(grain) && is_enclosed(grain.position)) continue;
                     visible.push_back(i);
                 }
             };
@@ -237,6 +263,10 @@ public:
         };
         const auto pack_sand = [&](int start, int end) {
             for (int i = start; i < end; ++i) {
+                if (grains.spatial() && i < end - sand_prefetch_distance) {
+                    const int ahead = i + sand_prefetch_distance;
+                    prefetch_sand_record(cull ? visible_sand[ahead] : ahead);
+                }
                 const int index = cull ? visible_sand[i] : i;
                 if (!write_grain(i, grains[index], index, 0)) return false;
             }
@@ -291,8 +321,8 @@ public:
         data += transform.size();
     }
 
-    template <bool Colored, typename Palette>
-    void append_particle_instances(float *&data, const std::vector<Grain> &particles,
+    template <bool Colored, typename Palette, typename Particles>
+    void append_particle_instances(float *&data, const Particles &particles,
             const std::vector<int> *selection, float blend, float size_factor, Palette color,
             int start = 0, int end = -1) const {
         if (end < 0) end = selection == nullptr ? int(particles.size()) : int(selection->size());

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <new>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -276,7 +277,8 @@ private:
     RowMasks<row_count, block * bx, paged_row_masks, slice> sand_rows;
     uint32_t sand_occupancy_revision = 0;
     std::vector<uint8_t> settled_sand_chunks = std::vector<uint8_t>(chunk_count);
-    std::vector<Grain> grains;
+#include "detail/spatial_sand_records.hpp"
+    SandRecords grains;
     std::vector<Grain> gravel;
     std::unordered_map<int64_t, int> tracked_packed_particles;
     int64_t next_packed_handle = 1;
@@ -485,7 +487,7 @@ private:
                 const int row = flat(start + I3(0, y, z));
                 for (int x = 0; x < block; ++x) {
                     const Voxel &cell = voxels[row + x];
-                    const Grain &grain = grains[cell.occupant];
+                    const Grain &grain = grains.spatial() ? grains.slot(row + x) : grains[cell.occupant];
                     if (cell.formed || grain.velocity != V3() || grain.travel.y != 0.f ||
                             (grain.blocked_faces & grain_axis_faces(1))) return;
                 }
@@ -619,6 +621,7 @@ private:
 
     void move(I3 from, I3 to) {
         const int a = flat(from), b = flat(to);
+        if (grains.spatial() && voxels[a].kind == Sand) grains.ensure(b);
 #if SOMEVOXEL_PARALLEL_SAND_WORKERS > 1
         if (sand_band_end) {
             if (voxels[a].kind == Sand) restore_sand_prediction(from);
@@ -672,7 +675,8 @@ private:
         }
         if (source.kind == Rock) record_grain_move(rock_fragments[source.occupant], b, moved_rock);
         if (source.kind == Sand) {
-            record_grain_move(grains[source.occupant], b, moved_grains);
+            record_grain_move(grains.spatial() ? grains.slot(a) : grains[source.occupant], b, moved_grains);
+            grains.relocate(source.occupant, a, b);
             mark_sand_tiles(from);
             mark_sand_tiles(to);
         }
@@ -835,7 +839,7 @@ private:
         forget_particle_form(grains[id].position);
         const int last = int(grains.size()) - 1;
         if (id != last) {
-            grains[id] = grains[last];
+            grains.replace_by_last(id, last);
             voxels.edit(grains[id].position).occupant = id;
             if (!sand_tile_dirty.empty()) mark_sand_tile(sand_tile_id(decode(grains[id].position)));
         }
@@ -1354,7 +1358,7 @@ private:
 #if SOMEVOXEL_PARALLEL_SAND_WORKERS > 1
                 if (sand_band_end) restore_sand_prediction(decode(i));
 #endif
-                return &grains[cell.occupant];
+                return grains.spatial() ? &grains.slot(i) : &grains[cell.occupant];
             case Rock: return &rock_fragments[cell.occupant];
             case Gravel: return &gravel[cell.occupant];
             case Water: return cell.liquid_moving ? &liquid_particle(i) : nullptr;
@@ -1378,7 +1382,7 @@ private:
 #if SOMEVOXEL_PARALLEL_SAND_WORKERS > 1
         if (sand_band_end) restore_sand_prediction(attempted);
 #endif
-        Grain &other = grains[voxels[obstacle].occupant];
+        Grain &other = grains.spatial() ? grains.slot(obstacle) : grains[voxels[obstacle].occupant];
         const float relative_speed = (grain.velocity[axis] - other.velocity[axis]) * direction;
         if (relative_speed > 0.f) {
             constexpr float mass = particle_mass(Sand, 1);
@@ -1919,7 +1923,7 @@ private:
             return;
         }
         if (kind == Sand) {
-            Grain &grain = grains[voxel.occupant];
+            Grain &grain = grains.spatial() ? grains.slot(index) : grains[voxel.occupant];
             // In a closed neighborhood a radial field only needs live face
             // contact. Its bearing pressure was already sampled before the sweep.
             SandPull local_pull;
@@ -2772,7 +2776,7 @@ public:
         data.bulk_water_hz = bulk_water_hz;
         data.voxel_bytes = sizeof(Voxel);
         data.grain_bytes = sizeof(Grain);
-        data.particle_record_bytes = (grains.capacity() + gravel.capacity() + rock_fragments.capacity()) * sizeof(Grain);
+        data.particle_record_bytes = grains.bytes() + (gravel.capacity() + rock_fragments.capacity()) * sizeof(Grain);
         for (const auto &particles : element_grains)
             data.particle_record_bytes += particles.capacity() * sizeof(Grain);
         data.particle_record_bytes += water_positions.capacity() * sizeof(int) +

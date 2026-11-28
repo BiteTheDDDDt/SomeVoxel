@@ -542,6 +542,7 @@ bool World::load_boxes(const int32_t *layout, size_t length) {
             awake.set_for_cell(decode(i));
         }
     }
+    grains.enable();
     settle_unanchored_layout(stone_height * slice);
     for (int i : element_cells(Vine))
         vine_roots[voxels[i].occupant] = vine_touches_anchor(decode(i));
@@ -669,7 +670,7 @@ void World::restore_sand_prediction(I3 p) {
     if (!(sand_ready_rows[row] & bit)) return;
     sand_ready_rows[row] &= uint8_t(~bit);
     const auto &plan = sand_pull_cache[row * block + p.x % block];
-    Grain &grain = grains[voxels[flat(p)].occupant];
+    Grain &grain = grains.spatial() ? grains.slot(flat(p)) : grains[voxels[flat(p)].occupant];
     grain.velocity = plan.old_velocity;
     grain.travel = plan.old_travel;
     grain.blocked_faces = plan.old_blocked;
@@ -721,7 +722,7 @@ void World::prepare_sand_band(int first_y, int layers) {
                     for (unsigned bits = sand_rows[base / block]; bits; bits &= bits - 1) {
                         const int x = next_row_cell(bits, false);
                         const Voxel &voxel = voxels[base + x];
-                        Grain &grain = grains[voxel.occupant];
+                        Grain &grain = grains.spatial() ? grains.slot(base + x) : grains[voxel.occupant];
                         auto &prediction = window[(dy * block + z) * block + x];
                         const I3 p = row + I3(x, 0, 0);
                         prediction.pull = free_particle_pull(grain, p, Sand, false);
@@ -888,7 +889,7 @@ void World::step() {
                     const int row_id = row_start / block;
                     // Moving grains lose the spatial locality of their original IDs.
                     // Fetch the records for the row two visits ahead in this chunk.
-                    if (paged_voxels && z + 2 < block) {
+                    if (paged_voxels && !grains.spatial() && z + 2 < block) {
                         const int upcoming = row_start + (reverse_z ? -2 : 2) * nx;
                         unsigned bits = sand_rows[upcoming / block];
                         if (bits) {
@@ -995,6 +996,13 @@ void World::finish_step() {
     step_humidity();
     refresh_element_support();
     refresh_vine_support();
+    if constexpr (refinement >= 18) {
+        grains.reclaim([&](int first, int end) {
+            for (int row = first / block; row <= (end - 1) / block; ++row)
+                if (sand_rows[row]) return false;
+            return true;
+        });
+    }
     if (moved_grains || moved_gravel) ++sand_revision;
     if (moved_rock) ++rock_revision;
     if (moved_water_form) ++water_form_revision;
