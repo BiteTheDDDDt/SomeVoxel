@@ -1,0 +1,9 @@
+#ifndef SOMEVOXEL_GRAIN_EXTENT
+#define SOMEVOXEL_GRAIN_EXTENT
+int grain_extent(uint k) {
+    if(k>=18u && k<=20u) return 2 << int(k-18u);
+    if(k>=22u && k<=24u) return 2 << int(k-22u);
+    return 1;
+}
+bool seeded_material(uint k) { return (k>=1u && k<=5u) || (k>=11u && k<=20u); }
+#endif

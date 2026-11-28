@@ -1,0 +1,371 @@
+// Bounded stable-ID records for the actively held material. The material and its
+// grid occupant remain authoritative while held. The lookup is also used by aim rays.
+const int FORM_LIMIT=620, HASH_SIZE=2048;
+const int MEMBERS=64, STYLE=65, FORM_KIND=66, FORM_FLIGHT=67, LAUNCHED=68, LASHES=69;
+const int FOCUS=70, TIP=73, FLIGHT_V=76, AGE_LIMIT=79, LASH_TICK=80, HIT_THIS_STEP=81, FORM_HITS=82;
+const int WAVE_ON=83, WAVE_SERIAL=84, WAVE_END=85, EJECTED=86, DISTURBED=87;
+const int WAVE_POS=88, WAVE_DIR=91, TRAVELLED=94, WAVE_RANGE=95, POWER=96, RADIUS=97, MARKS=98;
+int forms_base(){return 2*PACK_LIMIT+pc.clock_span.z*pc.clock_span.z*pc.clock_span.w;}
+int hash_base(){return forms_base()+4*FORM_LIMIT;}
+bool loose_block(uint k){return k>=18u && k<=20u;}
+bool coarse_kind(uint k){return loose_block(k) || (k>=22u && k<=24u);}
+float form_weight(uint k){
+    float e=float(head_extent(k));return e*e*e*(k>=22u && k<=24u?1.25:1.);
+}
+vec3 particle_center(int id){
+    float extent=float(head_extent(kind[id]));
+    return (vec3(xyz(pos[id]))+.5*extent)*h();
+}
+uint scramble(uint k){k^=k>>16;k*=0x7feb352du;k^=k>>15;k*=0x846ca68bu;return k^(k>>16);}
+float random_unit(uint k){return float(scramble(k)&65535u)/65535.;}
+int member_bucket(int id){
+    int base=hash_base();
+    uint index=scramble(uint(id));
+    for(uint i=0u;i<64u;i++){
+        int index_in_hash=int((index+i)&uint(HASH_SIZE-1));
+        int value=scratch_words[base+index_in_hash];
+        if(value==id+1 || value==0)return base+index_in_hash;
+    }
+    return -1;
+}
+bool member(int id){
+    if(s[MEMBERS]==0 || id<0)return false;
+    int b=member_bucket(id);
+    return b>=0 && scratch_words[b]==id+1;
+}
+void clear_members(){
+    s[MEMBERS]=0;s[STYLE]=0;s[FORM_FLIGHT]=0;s[FORM_KIND]=0;s[LASH_TICK]=-1000000;s[198]=0;s[199]=0;
+}
+bool candidate_kind(uint k){return k==uint(s[FORM_KIND]) || (s[FORM_KIND]==1 && coarse_kind(k));}
+vec3 geometric_half(){
+    float r=intBitsToFloat(input_words[78]);
+    vec3 half_size=s[STYLE]==2?vec3(max(.17,.58*r),max(.062,.105*r),max(.047,.052*r)):vec3(max(.11,.21*r));
+    float volume=2.01062*half_size.x*half_size.y*half_size.z;
+    float available=float(FORM_LIMIT)*h()*h()*h();
+    return half_size*pow(min(1.,available/min(volume,float(FORM_LIMIT)*.045*.045*.045)),1./3.);
+}
+int whip_base(){return head_base()+HEAD_LIMIT+HEAD_HASH;}
+vec3 whip_node(int word){return intBitsToFloat(ivec3(scratch_words[word],scratch_words[word+1],scratch_words[word+2]));}
+void set_node(int word,vec3 v){for(int a=0;a<3;a++)scratch_words[word+a]=floatBitsToInt(v[a]);}
+int member_motion(int slot){return whip_base()+60+3*slot;}
+void drop_members(){
+    for(int i=0;i<s[MEMBERS];i++){
+        int id=scratch_words[forms_base()+i];
+        if(pos[id]>=0 && candidate_kind(kind[id]) && !coarse_kind(kind[id]))set_motion(id,whip_node(member_motion(i)));
+    }
+    clear_members();
+}
+void update_whip(){
+    if((tick()-s[LASH_TICK])*pc.scale_dt.y>2.5)return;
+    float dt=pc.scale_dt.y;int b=whip_base();
+    for(int i=1;i<10;i++){
+        vec3 node=whip_node(b+3*i),v=whip_node(b+30+3*i);
+        vec3 next=whip_node(b+3*min(i+1,9)),prior=whip_node(b+3*(i-1));
+        set_node(b+30+3*i,v+((prior+next-2.*node)*1300.-node*70.-v*6.)*dt);
+    }
+    for(int i=1;i<10;i++){
+        vec3 node=whip_node(b+3*i)+whip_node(b+30+3*i)*dt;
+        set_node(b+3*i,node*min(1.,1.65/max(.00001,length(node))));
+    }
+}
+void recruit(vec3 point){
+    vec3 half_size=geometric_half();
+    float volume=h()*h()*h();
+    int capacity=s[STYLE]==3?clamp(int(.011*distance(input_vec(75),point)/volume),18,420):
+        clamp(int(2.01062*half_size.x*half_size.y*half_size.z/volume),12,FORM_LIMIT);
+    int initial=s[MEMBERS],base=forms_base(),limit=min(capacity,initial+96);
+    if(initial>=limit)return;
+    float radius=intBitsToFloat(input_words[78]);
+    // Find a material surface beneath or near the focus. The rotating columns
+    // avoid scanning an entire sphere on the 1 cm maps.
+    for(int probe=0;probe<7 && s[MEMBERS]<limit;probe++){
+        float a=2.399963*float(tick()*7+probe);
+        float r=probe==0?0.:radius*(.08+.80*random_unit(uint(tick()+probe*61)));
+        vec3 origin=point+vec3(cos(a)*r,0,sin(a)*r);
+        ivec3 q=ivec3(floor(origin/h()));
+        if(q.x<0 || q.x>=dims().x || q.z<0 || q.z>=dims().z)continue;
+        int start=clamp(q.y+2,0,dims().y-1);
+        int bottom=max(0,q.y-int(ceil(radius/h())));
+        for(int y=start;y>=bottom;y--){
+            q.y=y;
+            int raw=read_cell(flat_cell(q));
+            if(raw==0 || raw==BODY)continue;
+            if(raw<0)break;
+            if(!candidate_kind(kind[raw-1]))break;
+            // Prefer exposed cells, recruit successively deeper layers on later ticks.
+            for(int dy=0;dy<4 && s[MEMBERS]<limit;dy++)
+            for(int z=-3;z<=3 && s[MEMBERS]<limit;z++)
+            for(int x=-3;x<=3 && s[MEMBERS]<limit;x++){
+                ivec3 cell_pos=q+ivec3(x,-dy,z);
+                if(!inside(cell_pos))continue;
+                int token=read_cell(flat_cell(cell_pos));
+                if(token<=0 || !candidate_kind(kind[token-1]))continue;
+                int id=token-1,b=member_bucket(id);
+                if(b<0 || scratch_words[b]!=0 || distance(particle_center(id),point)>radius+.05)continue;
+                int slot=s[MEMBERS]++;
+                scratch_words[b]=token;scratch_words[base+slot]=id;
+                set_node(member_motion(slot),vec3(velocity[3*id],velocity[3*id+1],velocity[3*id+2]));
+                for(int axis=0;axis<3;axis++)scratch_words[base+FORM_LIMIT+3*slot+axis]=0;
+            }
+            break;
+        }
+    }
+}
+void plan_form(){
+    s[HIT_THIS_STEP]=0;
+    // Thermal and mixed-material phases may convert or split a live member.
+    int base=forms_base(), count=0, old=s[MEMBERS];
+    for(int i=0;i<old;i++){
+        int id=scratch_words[base+i];
+        if(pos[id]<0 || !candidate_kind(kind[id]))continue;
+        if(i!=count){
+            scratch_words[base+count]=id;
+            set_node(member_motion(count),whip_node(member_motion(i)));
+            for(int a=0;a<3;a++)scratch_words[base+FORM_LIMIT+3*count+a]=scratch_words[base+FORM_LIMIT+3*i+a];
+        }
+        count++;
+    }
+    if(count<old){
+        for(int i=0;i<HASH_SIZE;i++)scratch_words[hash_base()+i]=0;
+        for(int i=0;i<count;i++){int id=scratch_words[base+i], bucket=member_bucket(id);if(bucket>=0)scratch_words[bucket]=id+1;}
+        s[MEMBERS]=count;
+    }
+    int style=input_words[67],type=input_words[68];
+    if(s[FORM_FLIGHT]!=0){
+        if(tick()>=s[AGE_LIMIT]){drop_members();return;}
+        vec3 v=state_vec(FLIGHT_V);v.y-=9.81*pc.scale_dt.y;
+        store_vec(FLIGHT_V,v);store_vec(FOCUS,state_vec(FOCUS)+v*pc.scale_dt.y);
+        return;
+    }
+    if(style==0){if(s[STYLE]!=0)drop_members();return;}
+    if(style!=s[STYLE] || type!=s[FORM_KIND]){
+        drop_members();s[STYLE]=style;s[FORM_KIND]=type;
+        for(int i=0;i<HASH_SIZE;i++)scratch_words[hash_base()+i]=0;
+        if(style==3)for(int i=0;i<60;i++)scratch_words[whip_base()+i]=0;
+    }
+    store_vec(FOCUS,input_vec(69));
+    recruit(input_vec(69));
+    if(style==3)update_whip();
+}
+vec3 target_for(int slot,int id){
+    vec3 focus=state_vec(FOCUS);
+    vec3 dir=input_vec(72);
+    if(s[FORM_FLIGHT]!=0)dir=normalize(state_vec(FLIGHT_V));
+    if(length(dir)<.001)dir=vec3(0,0,-1);
+    vec3 side=normalize(abs(dir.y)<.98?cross(dir,vec3(0,1,0)):cross(dir,vec3(1,0,0)));
+    vec3 up=normalize(cross(side,dir));
+    uint key=uint(id+1);float a=random_unit(key^0xab71u)*6.283185;
+    float z=random_unit(key)*2.-1., disk=sqrt(max(0.,1.-z*z));
+    vec3 unit=vec3(cos(a)*disk,z,sin(a)*disk)*pow(max(.00001,random_unit(key^0x3513u)),.33333);
+    float r=intBitsToFloat(input_words[78]);
+    if(s[STYLE]==3){
+        float t=slot==0?1.:random_unit(key^167u);
+        vec3 origin=input_vec(75),line=focus-origin;
+        if(length(line)>3.8)focus=origin+normalize(line)*3.8;
+        float bend=sin(3.14159*t),width=.037+.063*(1.-t);
+        vec3 p=mix(origin,focus,t)+side*(unit.x*width+bend*.09)+up*(unit.y*width-bend*.14);
+        float sample_at=t*9.;int first=min(int(sample_at),8);
+        return p+mix(whip_node(whip_base()+3*first),whip_node(whip_base()+3*(first+1)),sample_at-first);
+    }
+    vec3 half_size=geometric_half();
+    return focus+side*(half_size.x*unit.x)+up*(half_size.y*unit.y)+dir*(half_size.z*unit.z);
+}
+bool fracture_by_form(int target,vec3 speed){
+    uint k=kind[target];uint fragment=k==3u?8u:(k==4u?7u:(k==5u?9u:0u));
+    if(fragment==0u || length(speed)<(k==3u?7.:2.8))return false;
+    if(atomicCompSwap(kind[target],k,fragment)!=k)return false;
+    set_motion(target,speed*.25+vec3(0,1.2,0));atomicAdd(s[FRACTURES],1);return true;
+}
+void steer_form(int slot){
+    if(slot>=s[MEMBERS])return;
+    int base=forms_base(),id=scratch_words[base+slot];
+    if(pos[id]<0 || !candidate_kind(kind[id]))return;
+    vec3 at=particle_center(id),target=target_for(slot,id);
+    vec3 v=(target-at)*mix(9.,24.,clamp(intBitsToFloat(input_words[79])*.25,0.,1.));
+    if(s[FORM_FLIGHT]!=0)v+=state_vec(FLIGHT_V);
+    float speed=length(v);
+    if(speed>28.)v*=28./speed;
+    if(coarse_kind(kind[id])){for(int ax=0;ax<3;ax++)velocity[3*id+ax]=v[ax];set_node(member_motion(slot),v);return;}
+    int mem=base+FORM_LIMIT+3*slot;
+    vec3 rem=intBitsToFloat(ivec3(scratch_words[mem],scratch_words[mem+1],scratch_words[mem+2]));
+    int sub=max(1,int(ceil(length(v)*pc.scale_dt.y/(.45*h()))));
+    int origin=pos[id];ivec3 loc=xyz(origin);
+    for(int j=0;j<sub;j++){
+        rem+=v*(pc.scale_dt.y/float(sub));
+        for(int axis=0;axis<3;axis++){
+            if(abs(rem[axis])<.5*h())continue;
+            int d=rem[axis]>0.?1:-1;ivec3 next=loc;next[axis]+=d;
+            int target_cell=inside(next)?flat_cell(next):-1;
+            int address=target_cell>=0?reserve_cell(target_cell):-1;
+            int raw=address>=0?atomicCompSwap(cell[address],0,id+1):-3;
+            if(raw==0){
+                write_cell(pos[id],0);pos[id]=target_cell;loc=next;rem[axis]-=float(d)*h();
+            }else{
+                if(raw>0 && !member(raw-1) && (s[FORM_FLIGHT]!=0 || s[STYLE]==2 ||
+                    (s[STYLE]==3 && (tick()-s[LASH_TICK])*pc.scale_dt.y<.75))){
+                    if(fracture_by_form(raw-1,v) || (s[FORM_FLIGHT]!=0 && material(raw)>=3u)){
+                        atomicAdd(s[FORM_HITS],1);atomicOr(s[HIT_THIS_STEP],1);
+                    }
+                }
+                if(raw<0 && s[FORM_FLIGHT]!=0)atomicOr(s[HIT_THIS_STEP],1);
+                v[axis]=0.;rem[axis]=0.;
+            }
+        }
+    }
+    previous[id]=origin;
+    set_node(member_motion(slot),v);
+    for(int a=0;a<3;a++)scratch_words[mem+a]=floatBitsToInt(rem[a]);
+    set_motion(id,vec3(0));
+    if(slot==0)store_vec(TIP,particle_center(id));
+}
+void finish_form(){
+    vec3 sum=vec3(0);float total=0.;int blocks=0;
+    for(int i=0;i<s[MEMBERS];i++){
+        int id=scratch_words[forms_base()+i];
+        if(pos[id]<0 || !candidate_kind(kind[id]))continue;
+        float weight=form_weight(kind[id]);if(coarse_kind(kind[id]))blocks++;
+        sum+=particle_center(id)*weight;total+=weight;
+    }
+    if(total>0.)store_vec(101,sum/total);
+    s[198]=blocks;s[199]=floatBitsToInt(total*h()*h()*h()*(s[FORM_KIND]==2?1000.:1600.));
+    s[106]=s[MEMBERS]>0?scratch_words[forms_base()]+1:0;
+    s[107]=s[MEMBERS]>0?scratch_words[forms_base()+s[MEMBERS]/2]+1:0;
+    if(s[FORM_FLIGHT]!=0 && s[HIT_THIS_STEP]!=0){
+        vec3 recoil=state_vec(FLIGHT_V)*.22;
+        for(int i=0;i<s[MEMBERS];i++){
+            int id=scratch_words[forms_base()+i];
+            if(pos[id]>=0 && candidate_kind(kind[id]))set_motion(id,recoil);
+        }
+        clear_members();
+    }
+}
+bool fresh_aim(){return input_words[90]!=0 && s[189]==input_words[15];}
+bool launch_target(out vec3 target){
+    if(fresh_aim()){target=state_vec(191);return s[190]>0;}
+    target=input_vec(82);return input_words[81]!=0;
+}
+vec3 aimed_velocity(vec3 point,vec3 drift,vec3 direction,float speed,float gravity){
+    if(fresh_aim() && length(state_vec(194))>.001)direction=state_vec(194);
+    vec3 shot=normalize(direction);
+    vec3 destination;
+    if(launch_target(destination)){
+        vec3 delta=destination-point;
+        if(length(delta)>.05){
+            vec3 half_g=vec3(0,.5*gravity,0);
+            float low=max(.002,.4*length(delta)/(speed+length(drift))),high=low;
+            float limit=2.+(speed+length(drift))/half_g.y;
+            bool found=false;
+            for(int i=0;i<128 && high<limit;i++){
+                high*=1.16;
+                vec3 impulse=delta/high+half_g*high-drift;
+                if(dot(impulse,impulse)<=speed*speed){
+                    found=true;
+                    for(int j=0;j<16;j++){
+                        float mid=(low+high)*.5;
+                        impulse=delta/mid+half_g*mid-drift;
+                        if(dot(impulse,impulse)<=speed*speed)high=mid;else low=mid;
+                    }
+                    break;
+                }
+                low=high;
+            }
+            if(!found)high=length(delta)/max(.5,speed+dot(drift,normalize(delta)));
+            shot=normalize(delta/high+half_g*high-drift);
+        }
+    }
+    return drift+shot*speed;
+}
+float charge_speed(float base,float mass){
+    float twice_work=min(mass,170.)/max(.00001,mass)*529.*intBitsToFloat(input_words[86]);
+    return min(32.4,sqrt(base*base+twice_work));
+}
+void launch_form(vec3 direction,float power){
+    if(s[MEMBERS]==0 || s[FORM_FLIGHT]!=0 || length(direction)<.001)return;
+    if(s[STYLE]==3){
+        if((tick()-s[LASH_TICK])*pc.scale_dt.y<.48)return;
+        s[LASH_TICK]=tick();
+        vec3 destination;
+        if(fresh_aim() && length(state_vec(194))>.001)direction=state_vec(194);
+        if(launch_target(destination) && distance(state_vec(TIP),destination)>.20)direction=destination-state_vec(TIP);
+        vec3 stroke=normalize(direction)*clamp(55.*sqrt(intBitsToFloat(input_words[85])*intBitsToFloat(input_words[79])),9.,90.);
+        for(int i=1;i<=3;i++){
+            int word=whip_base()+30+3*i;
+            set_node(word,whip_node(word)+stroke*(i==1?1.:(i==2?.6:.25)));
+        }
+        s[LASHES]++;s[ACTION_RESULT]=5;return;
+    }
+    vec3 mass_center=vec3(0),mean_velocity=vec3(0);float total=0.;
+    for(int slot=0;slot<s[MEMBERS];slot++){
+        int id=scratch_words[forms_base()+slot];
+        if(pos[id]<0 || !candidate_kind(kind[id]))continue;
+        float mass=form_weight(kind[id]);
+        mass_center+=mass*particle_center(id);
+        mean_velocity+=mass*whip_node(member_motion(slot));total+=mass;
+    }
+    if(total<=0.)return;
+    mass_center/=total;mean_velocity/=total;
+    float density=s[FORM_KIND]==1?1600.:1000.;
+    float base=(s[STYLE]==2?14.:17.)*sqrt(intBitsToFloat(input_words[79])*intBitsToFloat(input_words[85]));
+    float speed=base*1000./density/sqrt(1.+base*base/(32.4*32.4));
+    speed=charge_speed(speed,total*h()*h()*h()*density);
+    store_vec(FOCUS,mass_center);store_vec(FLIGHT_V,aimed_velocity(mass_center,mean_velocity,direction,speed,9.81));
+    s[FORM_FLIGHT]=1;s[LAUNCHED]=s[MEMBERS];s[AGE_LIMIT]=tick()+int(ceil(1.5/pc.scale_dt.y));s[ACTION_RESULT]=5;
+}
+void body_material(){
+    s[99]=0;s[100]=0;
+    if(s[ACTOR_ON]==0)return;
+    vec3 feet=state_vec(FEET);
+    ivec3 q=ivec3(floor((feet-vec3(0,.5*h(),0))/h()));
+    if(inside(q))s[99]=int(material(read_cell(flat_cell(q))));
+    const vec3 sides[4]=vec3[4](vec3(1,0,0),vec3(-1,0,0),vec3(0,0,1),vec3(0,0,-1));
+    for(int i=0;i<4;i++){
+        ivec3 p=ivec3(floor((feet+vec3(0,.21,0)+sides[i]*(.21+1.5*h()))/h()));
+        if(inside(p) && water(read_cell(flat_cell(p))))s[100]++;
+    }
+}
+int wave_surface(vec3 here){
+    ivec3 p=ivec3(floor(here/h()));
+    if(p.x<0 || p.x>=dims().x || p.z<0 || p.z>=dims().z)return -1;
+    int bottom=max(0,p.y-int(ceil(.26/h())));
+    for(int y=min(dims().y-1,p.y+int(ceil(.18/h())));y>=bottom;y--){
+        p.y=y;int raw=read_cell(flat_cell(p));uint k=material(raw);
+        if(raw!=BODY && (k==1u || k==3u || k==8u || coarse_kind(k) || k==16u))return flat_cell(p);
+        if(raw>0 && k!=2u && k!=11u && k!=13u)return -1;
+    }
+    return -1;
+}
+void wave_mark(vec3 p){
+    store_vec(108+(s[MARKS]%16)*3,p);s[MARKS]++;
+}
+void start_wave(vec3 feet,vec3 dir,float radius,float strength){
+    dir.y=0.;float range=length(dir);
+    if(s[WAVE_ON]!=0 || range<.20 || wave_surface(feet)<0)return;
+    s[WAVE_ON]=1;s[WAVE_SERIAL]++;s[WAVE_END]=0;s[EJECTED]=0;s[DISTURBED]=0;s[MARKS]=0;
+    store_vec(WAVE_POS,feet);store_vec(WAVE_DIR,dir/range);s[TRAVELLED]=0;
+    s[WAVE_RANGE]=floatBitsToInt(min(range,5.));s[RADIUS]=floatBitsToInt(clamp(radius,.12,.85));
+    s[POWER]=floatBitsToInt(clamp(strength,.1,4.));wave_mark(feet);s[ACTION_RESULT]=6;
+}
+void advance_wave(){
+    if(s[WAVE_ON]==0)return;
+    vec3 dir=state_vec(WAVE_DIR),old=state_vec(WAVE_POS);
+    float radius=intBitsToFloat(s[RADIUS]),power=intBitsToFloat(s[POWER]),distance_so_far=intBitsToFloat(s[TRAVELLED]);
+    float step_distance=min(pc.scale_dt.y*(3.5+power),intBitsToFloat(s[WAVE_RANGE])-distance_so_far);
+    vec3 point=old+dir*step_distance;
+    int surface=wave_surface(point);
+    if(surface<0 || step_distance<=.00001){s[WAVE_ON]=0;s[WAVE_END]=s[EJECTED]>0?1:2;return;}
+    point.y=(float(xyz(surface).y)+1.)*h();store_vec(WAVE_POS,point);
+    s[TRAVELLED]=floatBitsToInt(distance_so_far+step_distance);
+    if((tick()&1)==0)wave_mark(point);
+    vec3 side=vec3(-dir.z,0,dir.x),push=dir*(1.4*power)+vec3(0,2.+power*2.,0);
+    int span=min(64,int(ceil(radius/h())));
+    for(int i=-span;i<=span;i++){
+        int at=wave_surface(point+side*(float(i)*h()));
+        if(at<0)continue;
+        int raw=read_cell(at);
+        if(raw==-3 && excavate_floor(at,push)){s[EJECTED]++;s[DISTURBED]++;s[FRACTURES]++;continue;}
+        if(raw<=0)continue;
+        int id=raw-1;uint k=kind[id];
+        if(k==3u){kind[id]=8u;s[EJECTED]++;s[FRACTURES]++;}
+        if(k==1u || k==3u || k==8u || coarse_kind(k)){set_motion(id,push);s[DISTURBED]++;}
+    }
+}

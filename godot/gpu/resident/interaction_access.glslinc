@@ -1,0 +1,24 @@
+const int BODY = -7;
+const int PACK_LIMIT = 128;
+const int ACTOR_ON=1, FEET=2, ACCEPTED=5, GROUND=6, RAY_HIT=7, RAY_POS=8, RAY_KIND=11;
+const int DISPLACED=12, WATER_MOVES=13, SWAPS=14, FRACTURES=15, LAST_ACTION=16;
+const int PACK_ID=17, PACK_MASS=18, FLYING=19, IMPULSE=20;
+const int MAX_OBSTACLE=26, BAD=27, PROPOSAL=28, SUPPORT=31, RAY_NORMAL=32;
+const int ACTION_RESULT=35, CONTACTS=36, BLOCKED_LAST=37, SKIP=38;
+const int OLD_GROUND=39, COUNTS=40, PACK_POINT=48, REJECT_CELL=51;
+float h() { return pc.scale_dt.x; }
+ivec3 dims() { return pc.size_phase.xyz; }
+int tick() { return pc.clock_span.x; }
+bool inside(ivec3 p) {return all(greaterThanEqual(p,ivec3(0))) && all(lessThan(p,dims()));}
+int flat_cell(ivec3 p) {return p.x+dims().x*(p.z+dims().z*p.y);}
+ivec3 xyz(int i) {int row=i/dims().x;return ivec3(i%dims().x,row/dims().z,row%dims().z);}
+vec3 center(int i) {return (vec3(xyz(i))+.5)*h();}
+vec3 input_vec(int i) {return intBitsToFloat(ivec3(input_words[i],input_words[i+1],input_words[i+2]));}
+vec3 state_vec(int i) {return intBitsToFloat(ivec3(s[i],s[i+1],s[i+2]));}
+void store_vec(int i,vec3 value) {ivec3 bits=floatBitsToInt(value);s[i]=bits.x;s[i+1]=bits.y;s[i+2]=bits.z;}
+uint material(int raw) {return raw>0?kind[raw-1]:uint(max(-raw,0));}
+bool water(int raw) {return raw>0 && kind[raw-1]==2u;}
+bool displaceable(int raw){return raw>0 && (kind[raw-1]==2u || kind[raw-1]==13u || kind[raw-1]==11u);}
+bool barrier_for_body(int raw) {return raw!=0 && raw!=BODY && !displaceable(raw);}
+void set_motion(int id,vec3 v) {for(int a=0;a<3;++a){velocity[3*id+a]=v[a];travel[3*id+a]=0.;}}
+#define FLOOR_SET_MOTION set_motion

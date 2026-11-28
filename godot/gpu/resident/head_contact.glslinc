@@ -1,0 +1,80 @@
+// A rising cylinder can move a stack only if its entire upper face has room.
+// Survey, validation and commit are separate dispatches, including water outflow.
+const int HEAD_SPEED=104,HEAD_COUNT=105,HEAD_LIMIT=4096,HEAD_HASH=8192;
+int head_base(){return 2*PACK_LIMIT+pc.clock_span.z*pc.clock_span.z*pc.clock_span.w+4*620+2048;}
+int head_bucket(int id){
+    int key=int((uint(id)*0x9e3779b9u)>>19);
+    for(int i=0;i<HEAD_HASH;i++){
+        int at=head_base()+HEAD_LIMIT+((key+i)&(HEAD_HASH-1));
+        if(scratch_words[at]==0 || scratch_words[at]==id+1)return at;
+    }
+    return -1;
+}
+int head_extent(uint k){return k>=18u && k<=20u?2<<int(k-18u):(k>=22u && k<=24u?2<<int(k-22u):1);}
+float head_density(uint k){
+    if(k==1u || (k>=18u && k<=20u))return 1600.;
+    if(k>=22u && k<=24u)return 2000.;
+    if(k==8u)return 2600.;
+    if(k==7u || k==17u)return 650.;
+    if(k==9u)return 917.;
+    if(k==12u)return 280.;
+    if(k==16u)return 2600.;
+    return 0.;
+}
+bool head_enqueue(int raw,int head_y,inout int count){
+    if(raw==0)return true;
+    if(raw<0 || head_density(kind[raw-1])==0. || xyz(pos[raw-1]).y<head_y)return false;
+    int b=head_bucket(raw-1);
+    if(b<0)return false;
+    if(scratch_words[b]!=0)return true;
+    if(count>=HEAD_LIMIT)return false;
+    scratch_words[b]=raw;scratch_words[head_base()+count++]=raw-1;return true;
+}
+bool plan_head(vec3 old,vec3 goal){
+    int old_y=int(floor((old.y+1.48-.00001)/h())),head_y=int(floor((goal.y+1.48-.00001)/h()));
+    if(head_y<=old_y || head_y>old_y+1)return false;
+    int count=0;
+    for(int i=0;i<HEAD_HASH;i++)scratch_words[head_base()+HEAD_LIMIT+i]=0;
+    for(int i=0;i<pc.clock_span.z*pc.clock_span.z;i++){
+        ivec3 q;int upper;if(!column(goal,i,q,upper))continue;
+        if(!inside(ivec3(q.x,head_y,q.z)))return false;
+        int raw=read_cell(flat_cell(ivec3(q.x,head_y,q.z)));
+        if(raw!=BODY && !displaceable(raw) && !head_enqueue(raw,head_y,count))return false;
+    }
+    float mass=0.,momentum=0.;
+    float speed=intBitsToFloat(input_words[87]);
+    if(speed<0.)speed=(goal.y-old.y)/pc.scale_dt.y;
+    float player_mass=intBitsToFloat(input_words[88]),energy=.5*player_mass*speed*speed;
+    for(int i=0;i<count;i++){
+        int id=scratch_words[head_base()+i],e=head_extent(kind[id]);ivec3 q=xyz(pos[id]);
+        float w=head_density(kind[id])*pow(h()*float(e),3.);
+        mass+=w;momentum+=w*velocity[3*id+1];
+        if(mass*13.*h()>=energy || q.y+e>=dims().y)return false;
+        for(int z=0;z<e;z++)for(int x=0;x<e;x++){
+            int at=flat_cell(q+ivec3(x,e,z));
+            if(!writable_cell(at) || !head_enqueue(read_cell(at),head_y,count))return false;
+        }
+    }
+    float total=mass+player_mass,shared_speed=(player_mass*speed+momentum)/total;
+    float remaining=shared_speed*shared_speed-2.*mass*13.*h()/total;
+    if(shared_speed<=0. || remaining<=0.)return false;
+    s[HEAD_COUNT]=count;s[HEAD_SPEED]=floatBitsToInt(sqrt(remaining));return true;
+}
+bool planned_head(int raw){
+    if(s[HEAD_COUNT]==0 || raw<=0)return false;
+    int b=head_bucket(raw-1);return b>=0 && scratch_words[b]==raw;
+}
+void commit_head(){
+    if(s[BAD]!=0 || s[HEAD_COUNT]==0)return;
+    // First clear every vacated bottom face. Overlapping face destinations are
+    // filled only after that pass, so both vertical stacks and multi-cell roots work.
+    for(int pass=0;pass<2;pass++)for(int i=0;i<s[HEAD_COUNT];i++){
+        int id=scratch_words[head_base()+i],e=head_extent(kind[id]);ivec3 q=xyz(pos[id]);
+        for(int z=0;z<e;z++)for(int x=0;x<e;x++)
+            write_cell(flat_cell(q+ivec3(x,pass==0?0:e,z)),pass==0?0:id+1);
+        if(pass==1){
+            previous[id]=pos[id];pos[id]+=dims().x*dims().z;
+            velocity[3*id+1]=intBitsToFloat(s[HEAD_SPEED]);travel[3*id+1]=0.;
+        }
+    }
+}

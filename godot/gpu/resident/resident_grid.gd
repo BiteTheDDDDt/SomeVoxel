@@ -10,10 +10,58 @@ var storage_bytes := 0
 var directory_size := Vector3i.ZERO
 var page_data_start := 0
 var floor_end := 0
+var editable_floor := false
+const FLOOR_QUEUE_SIZE := 4096
+
+static func floor_extra_words(shape: Vector3i) -> int:
+	return shape.x*shape.z + FLOOR_QUEUE_SIZE + 2
+
+static func floor_storage_words(base: int, shape: Vector3i) -> int:
+	# Godot binds storage buffers rounded up to 16 bytes. Align explicitly so
+	# the CPU and the shader agree on the tail offsets returned by .length().
+	return (base+floor_extra_words(shape)+3)&~3
+var device: RenderingDevice
+var recycle_shader := RID()
+var recycle_pipeline := RID()
+var recycle_set := RID()
+
+func prepare_recycling(rd: RenderingDevice, grid: RID) -> bool:
+	device = rd
+	var source: RDShaderFile = preload("reclaim_pages.glsl")
+	var spirv := source.get_spirv()
+	if not spirv.get_stage_compile_error(RenderingDevice.SHADER_STAGE_COMPUTE).is_empty():
+		return false
+	recycle_shader = rd.shader_create_from_spirv(spirv)
+	if not recycle_shader.is_valid():
+		return false
+	recycle_pipeline = rd.compute_pipeline_create(recycle_shader)
+	var occupancy := RDUniform.new()
+	occupancy.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
+	occupancy.binding = 0
+	occupancy.add_id(grid)
+	recycle_set = rd.uniform_set_create([occupancy], recycle_shader, 0)
+	return recycle_pipeline.is_valid() and recycle_set.is_valid()
+
+func recycle() -> void:
+	var list := device.compute_list_begin()
+	device.compute_list_bind_compute_pipeline(list, recycle_pipeline)
+	device.compute_list_bind_uniform_set(list, recycle_set, 0)
+	device.compute_list_set_push_constant(list, PackedInt32Array([0, 0, 0, 0]).to_byte_array(), 16)
+	device.compute_list_dispatch(list, ceili(reserve_pages / 64.0), 1, 1)
+	device.compute_list_add_barrier(list)
+	device.compute_list_set_push_constant(list, PackedInt32Array([1, 0, 0, 0]).to_byte_array(), 16)
+	device.compute_list_dispatch(list, 1, 1, 1)
+	device.compute_list_end()
+
+func release() -> void:
+	for rid: RID in [recycle_set, recycle_pipeline, recycle_shader]:
+		if rid.is_valid():
+			device.free_rid(rid)
 
 func configure(shape: Vector3i, seed: Dictionary) -> void:
 	directory_size = (shape + Vector3i.ONE * (TILE - 1)) / TILE
 	floor_end = int(seed.get("floor_layers", 0)) * shape.x * shape.z
+	editable_floor = bool(seed.get("editable_floor", false))
 	var directory := PackedInt32Array()
 	directory.resize(directory_size.x * directory_size.y * directory_size.z)
 	var boxes: PackedInt32Array = seed.get("boxes", PackedInt32Array())
@@ -43,13 +91,19 @@ func configure(shape: Vector3i, seed: Dictionary) -> void:
 	var tag_start := 8 + directory.size()
 	page_data_start = tag_start + reserve_pages
 	storage_bytes = (page_data_start + (initial_pages + reserve_pages) * PAGE_CELLS) * 4
-	directory_prefix = PackedInt32Array([directory_size.x, directory_size.z, floor_end, tag_start,
+	if editable_floor:
+		storage_bytes = 4*floor_storage_words(storage_bytes/4,shape)
+	directory_prefix = PackedInt32Array([directory_size.x, directory_size.z, -floor_end if editable_floor else floor_end, tag_start,
 		page_data_start, initial_pages, reserve_pages, 0])
 	directory_prefix.append_array(directory)
 
 func read_probe(rd: RenderingDevice, buffer: RID, shape: Vector3i, index: int) -> int:
 	if index < floor_end:
-		return -3
+		if not editable_floor: return -3
+		var layer := shape.x*shape.z
+		var mask_at := storage_bytes/4-floor_extra_words(shape)+index%layer
+		var bits := rd.buffer_get_data(buffer,mask_at*4,4).decode_u32(0)
+		if (bits & (1<<(index/layer)))==0: return -3
 	var row := index / shape.x
 	var p := Vector3i(index % shape.x, row / shape.z, row % shape.z)
 	var q := p / TILE

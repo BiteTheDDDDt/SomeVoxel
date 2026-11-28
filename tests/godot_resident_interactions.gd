@@ -74,7 +74,8 @@ func step(command: Dictionary) -> Dictionary:
 func check_inventory() -> void:
 	var occupancy := device.buffer_get_data(shared[3]).to_int32_array()
 	var location := device.buffer_get_data(shared[0]).to_int32_array()
-	var material := device.buffer_get_data(shared[6]).to_int32_array().slice(0, counts[0])
+	var all_kinds := device.buffer_get_data(shared[6]).to_int32_array()
+	var material := all_kinds.slice(0, counts[0])
 	var present := PackedByteArray()
 	present.resize(counts[0])
 	for i in occupancy.size():
@@ -92,6 +93,11 @@ func check_inventory() -> void:
 	expect(material.count(2) == counts[2], "Water mass changed")
 	expect(material.count(1) + material.count(6) == counts[1], "Sand mass changed")
 	expect(material.count(4) + material.count(7) == counts[4], "Wood mass changed")
+	expect(material.count(3) + material.count(8) == counts[3] and material.count(5)+material.count(9)==counts[5],
+		"Rock or ice material inventory changed")
+	var spare := location.size()-counts[0]
+	expect(location.slice(counts[0]).count(0)==spare and all_kinds.slice(counts[0]).count(2)==spare,
+		"Spare particle records were modified above the initialized high-water mark")
 
 func release_fixture() -> void:
 	rules.release()
@@ -120,6 +126,9 @@ func verify_interactions() -> void:
 	state = step({"action": "compact", "action_id": 1, "point": point, "radius": 0.32})
 	var packed := int(state.packed_mass)
 	expect(packed >= 8 and state.sand + packed == counts[1], "Compaction changed mass")
+	var payload_locations := device.buffer_get_data(shared[0]).to_int32_array().slice(0,counts[0])
+	expect(payload_locations.count(-1)==packed-1 and payload_locations[state.packed_id]>=0,
+		"The compatibility payload must retain one placed root and all hidden constituent IDs")
 	check_inventory()
 	state = step({"action": "release", "action_id": 1})
 	expect(state.packed_mass == packed, "A replayed action ID changed the payload")

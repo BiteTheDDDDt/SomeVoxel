@@ -46,13 +46,64 @@ func run() -> void:
 	expect(not solver.initialize(GRID, 0.01, 2, {"positions":PackedInt32Array([high,high]),"kinds":seed.kinds}), "Overlapping seeds were accepted")
 	expect(not solver.operational and solver.initialize(GRID, 0.01, 2, seed), "Failed initialization blocked a clean retry")
 	solver.shutdown()
-	var small := Vector3i(32,32,32)
+	var small := Vector3i(64,32,32)
 	var source := 10 + small.x*(10 + small.z*10)
-	expect(solver.initialize(small, 0.04, 5, {"positions": PackedInt32Array([source,source+1]), "kinds": seed.kinds}), "Could not start the projectile handoff fixture")
-	solver.step(1, {"action":"launch", "action_id":1, "point":Vector3(0.42,0.42,0.42),
-		"direction":Vector3.RIGHT, "radius":0.1, "strength":1.0}, Vector3.ZERO, false)
+	var original := PackedInt32Array([source,source+small.x])
+	var pair := {"positions":original,"kinds":seed.kinds,"velocities":PackedFloat32Array([0,0,-2,0,0,2])}
+	if not solver.initialize(small,0.04,5,pair):
+		push_error(solver.last_error)
+		quit(1)
+		return
+	var launch := {"action":"launch", "action_id":1, "point":Vector3(.42,.42,.44),
+		"direction":Vector3.RIGHT, "radius":.12, "strength":1.0}
+	solver.step(1,launch,Vector3.ZERO,false)
+	var loose := solver.export_state()
+	expect(loose.free_launched==2 and loose.packed_mass==0 and not loose.flying and loose.initialized==2
+		and loose.kinds==seed.kinds and loose.positions.count(-1)==0 and loose.sand_mass==2,
+		"A free release must preserve both independent fine IDs and their exact mass")
+	expect(loose.velocities[0]>5.0 and loose.velocities[3]>5.0 and loose.velocities[2]<-1.0 and loose.velocities[5]>1.0,
+		"Free release discarded the individual grains' pre-existing transverse speeds")
+	solver.step(2,{},Vector3.ZERO,false)
+	var flown := solver.export_state()
+	var ends: PackedInt32Array=flown.positions
+	var p0 := Vector3i(ends[0]%small.x,ends[0]/(small.x*small.z),(ends[0]/small.x)%small.z)
+	var p1 := Vector3i(ends[1]%small.x,ends[1]/(small.x*small.z),(ends[1]/small.x)%small.z)
+	expect(p0.x>10 and p1.x>10 and p1.z-p0.z>=3 and solver.debug_snapshot(ends).probe_cells==PackedInt32Array([1,2]),
+		"The independent loose trajectories disagree with the authoritative grid")
+	solver.shutdown()
+	# A sparse pair has insufficient mass to make a real pressure-formed
+	# 2x2x2 grain. Rejecting the command must leave both loose IDs intact.
+	if not solver.initialize(small,.04,5,pair):
+		push_error(solver.last_error)
+		quit(1)
+		return
+	var compact := {"action":"compact","action_id":1,"point":launch.point,"radius":launch.radius,"compact_extent":2}
+	solver.step(1,compact,Vector3.ZERO,false)
+	var refused := solver.export_state()
+	expect(refused.packed_mass==0 and refused.positions.count(-1)==0 and refused.kinds==seed.kinds,
+		"An underfilled shape became a hidden-donor point projectile")
+	solver.shutdown()
+	var sources := PackedInt32Array()
+	for y in 2:
+		for z in 2:
+			for x in 2: sources.append(source+x+small.x*(z+small.z*y))
+	sources.append(source-1)
+	sources.append(source-1+small.x)
+	var materials := PackedInt32Array()
+	materials.resize(10)
+	materials.fill(1)
+	if not solver.initialize(small,.04,13,{"positions":sources,"kinds":materials}):
+		push_error(solver.last_error)
+		quit(1)
+		return
+	solver.step(1,compact,Vector3.ZERO,false)
+	var packed := solver.export_state()
+	expect(packed.packed_mass==10 and not packed.flying and packed.sand_mass==10,"Explicit compaction lost mass before launch")
+	launch.action_id=2
+	solver.step(1,launch,Vector3.ZERO,false)
 	var flying := solver.export_state()
-	expect(flying.flying and flying.packed_mass == 2 and flying.positions.count(-1) == 1 and flying.kinds.count(6) == 2, "Flying handoff lost its hidden donor")
+	expect(flying.flying and flying.initialized==10 and flying.packed_mass==10 and flying.positions.count(-1)==9
+		and flying.kinds.count(22)==1 and flying.sand_mass==10,"Flying handoff lost its packed root or reserved donors")
 	var root_id := int(flying.packed_id)
 	if root_id >= 0:
 		var v := Vector3(flying.velocities[3*root_id],flying.velocities[3*root_id+1],flying.velocities[3*root_id+2])
@@ -60,5 +111,6 @@ func run() -> void:
 	else:
 		expect(false, "Flying handoff is missing its root ID")
 	solver.shutdown()
-	print("resident_paging passed=", not failed, " high=", high, " blocked_particles=", 2-moved)
+	print("resident_paging passed=", not failed, " high=", high, " blocked_particles=", 2-moved,
+		" loose destinations=",p0,",",p1," packed mass=",flying.packed_mass)
 	quit(1 if failed else 0)

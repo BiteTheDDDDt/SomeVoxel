@@ -1,0 +1,38 @@
+void move_id(int id,int to) {
+    int origin=pos[id];
+    previous[id]=origin;
+    pos[id]=to;
+    write_cell(to,id+1);
+}
+bool swap_with_target(int id,int to) {
+    if(!writable_cell(to))return false;
+    int old=pos[id], other=read_cell(to);
+    write_cell(old,other);
+    if(other>0) {previous[other-1]=to;pos[other-1]=old;}
+    move_id(id,to);
+    return true;
+}
+
+// Each invocation owns one complete x/z column of the foot cylinder.
+bool column(vec3 feet,int index,out ivec3 bottom,out int top) {
+    int side=pc.clock_span.z;
+    int dx=index%side-side/2, dz=index/side-side/2;
+    ivec3 anchor=ivec3(floor(feet/h()));
+    bottom=ivec3(anchor.x+dx,int(floor((feet.y+min(.007,h()*.15))/h())),anchor.z+dz);
+    top=int(floor((feet.y+1.48-.00001)/h()));
+    vec2 low=vec2(bottom.x,bottom.z)*h();
+    vec2 nearest=feet.xz-clamp(feet.xz,low,low+vec2(h()));
+    return dot(nearest,nearest)<.21*.21;
+}
+// Evaluate actual sole height instead of the voxel-overlap tolerance used by the cylinder.
+bool supported_column(vec3 feet,ivec3 p) {
+    float allowance=min(.012,max(.0045,.5*h()));
+    int below=int(floor((feet.y+allowance)/h()))-1;
+    if(below<0 || below>=dims().y)return false;
+    return abs(feet.y-float(below+1)*h())<=allowance &&
+        barrier_for_body(read_cell(flat_cell(ivec3(p.x,below,p.z))));
+}
+void reject_at(int reason,int at) {
+    atomicOr(s[BAD],reason);
+    if(at>=0)atomicMin(s[REJECT_CELL],at);
+}

@@ -1,0 +1,29 @@
+#ifndef SOMEVOXEL_FLOOR_MATERIAL
+#define SOMEVOXEL_FLOOR_MATERIAL
+// One integral material ID is created only when the authored stone actually
+// detaches. The immutable bottom voxel remains bedrock at every resolution.
+bool excavate_floor(int index,vec3 impulse){
+    if(!editable_floor())return false;
+    int area=GRID_SIZE.x*GRID_SIZE.z, y=index/area;
+    if(y<1||y>=cell[cell.length()-1]||read_cell(index)!=-3)return false;
+    int slot=physical_cell(index);if(slot<0)return false;
+    int expected=paged_storage()?0:-3;
+    const int claim=-2147483646;
+    if(atomicCompSwap(cell[slot],expected,claim)!=expected)return false;
+    uint next=atomicAdd(meta[0],0u);
+    for(;;){
+        if(next>=meta[28]){atomicExchange(cell[slot],expected);return false;}
+        uint seen=atomicCompSwap(meta[0],next,next+1u);
+        if(seen==next)break;next=seen;
+    }
+    int id=int(next),column=index%area,mask=floor_mask_start();
+    pos[id]=index;previous[id]=index;kind[id]=8u;
+    FLOOR_SET_MOTION(id,impulse);
+    atomicAdd(meta[3],1u);atomicAdd(meta[31],1u);
+    atomicExchange(cell[slot],id+1);
+    atomicOr(cell[mask+column],int(1u<<uint(y)));
+    int item=atomicAdd(cell[cell.length()-2],1);
+    if(item<FLOOR_QUEUE_SIZE)cell[mask+area+item]=column;
+    return true;
+}
+#endif

@@ -3,9 +3,15 @@ extends RefCounted
 const BODY_RADIUS := 0.21
 const BODY_HEIGHT := 1.48
 const PACK_LIMIT := 128
-const INPUT_WORDS := 67
-const STATE_WORDS := 64
-const ACTIONS := {"compact": 1, "release": 2, "launch": 3, "impact": 4}
+const Techniques = preload("techniques.gd")
+const INPUT_WORDS := Techniques.INPUT_WORDS
+const STATE_WORDS := Techniques.STATE_WORDS
+const ACTIONS := {"compact": 1, "release": 2, "launch": 3, "impact": 4, "launch_form": 5, "earth_wave": 6}
+var form_until_tick := -1
+var free_until_tick := -1
+var free_limit := 0
+var last_aim_seq := -1
+var last_free_seq := -1
 
 var device: RenderingDevice
 var dimensions := Vector3i.ZERO
@@ -15,9 +21,11 @@ var water_start := 0
 var water_end := 0
 var column_side := 0
 var column_height := 0
-var shader := RID()
-var pipeline := RID()
-var uniform_set := RID()
+const PROGRAMS := [preload("interactions.glsl"),preload("interaction_actions.glsl"),
+		preload("interaction_forms.glsl"),preload("interaction_free_throw.glsl")]
+var shaders: Array[RID]=[]
+var pipelines: Array[RID]=[]
+var uniform_sets: Array[RID]=[]
 var control := RID()
 var feedback := RID()
 var scratch := RID()
@@ -32,19 +40,10 @@ func prepare(rd: RenderingDevice, shared: Array[RID], size: Vector3i, pitch: flo
 	if shared.size() != 7 or pitch <= 0.0 or maximum <= 0:
 		error = "Interactions require the seven shared world buffers, a positive pitch and capacity."
 		return false
-	var imported: RDShaderFile = preload("interactions.glsl")
-	if imported == null:
-		error = "Could not load the GPU interaction shader."
-		return false
-	var spv := imported.get_spirv()
-	error = spv.get_stage_compile_error(RenderingDevice.SHADER_STAGE_COMPUTE)
-	if not error.is_empty():
-		return false
-	shader = device.shader_create_from_spirv(spv)
-	if not shader.is_valid():
-		error = "Could not create the GPU interaction shader."
-		return false
-	pipeline = device.compute_pipeline_create(shader)
+	last_aim_seq=-1
+	last_free_seq=-1
+	form_until_tick=-1
+	free_until_tick=-1
 	column_side = 2 * (ceili(BODY_RADIUS / pitch) + 1) + 1
 	column_height = ceili(BODY_HEIGHT / pitch) + 3
 	var zero := PackedByteArray()
@@ -52,8 +51,10 @@ func prepare(rd: RenderingDevice, shared: Array[RID], size: Vector3i, pitch: flo
 	zero.fill(0)
 	feedback = device.storage_buffer_create(zero.size(), zero)
 	control = device.storage_buffer_create(INPUT_WORDS * 4)
-	scratch = device.storage_buffer_create((2 * PACK_LIMIT + column_side * column_side * column_height) * 4)
-	if not feedback.is_valid() or not control.is_valid() or not scratch.is_valid() or not pipeline.is_valid():
+	free_limit = mini(maximum, maxi(1, floori(131.22/(1600.0*pitch*pitch*pitch) + 0.000001)))
+	var free_words := free_limit + 32 + 8 * ceili((free_limit + 32)/128.0)
+	scratch = device.storage_buffer_create((2 * PACK_LIMIT + column_side * column_side * column_height + Techniques.SCRATCH_WORDS + free_words) * 4)
+	if not feedback.is_valid() or not control.is_valid() or not scratch.is_valid():
 		error = "Could not allocate GPU interaction state."
 		return false
 	var resources: Array[RID] = shared.duplicate()
@@ -65,10 +66,25 @@ func prepare(rd: RenderingDevice, shared: Array[RID], size: Vector3i, pitch: flo
 		uniform.binding = i
 		uniform.add_id(resources[i])
 		uniforms.append(uniform)
-	uniform_set = device.uniform_set_create(uniforms, shader, 0)
-	if not uniform_set.is_valid():
-		error = "Could not bind the GPU interaction buffers."
-	return uniform_set.is_valid()
+	for imported: RDShaderFile in PROGRAMS:
+		var spv:=imported.get_spirv()
+		error=spv.get_stage_compile_error(RenderingDevice.SHADER_STAGE_COMPUTE)
+		if not error.is_empty(): return false
+		var shader:=device.shader_create_from_spirv(spv)
+		shaders.append(shader)
+		if not shader.is_valid():
+			error="Could not create " + imported.resource_path
+			return false
+		pipelines.append(device.compute_pipeline_create(shader))
+		uniform_sets.append(device.uniform_set_create(uniforms,shader,0))
+		if not pipelines.back().is_valid() or not uniform_sets.back().is_valid():
+			error="Could not bind " + imported.resource_path
+			return false
+	return true
+
+func bind_program(list: int,id: int) -> void:
+	device.compute_list_bind_compute_pipeline(list,pipelines[id])
+	device.compute_list_bind_uniform_set(list,uniform_sets[id],0)
 
 static func put_vector(bytes: PackedByteArray, word: int, value: Vector3) -> void:
 	bytes.encode_float(4 * word, value.x)
@@ -78,7 +94,7 @@ static func put_vector(bytes: PackedByteArray, word: int, value: Vector3) -> voi
 static func get_vector(bytes: PackedByteArray, word: int) -> Vector3:
 	return Vector3(bytes.decode_float(4 * word), bytes.decode_float(4 * (word + 1)), bytes.decode_float(4 * (word + 2)))
 
-func dispatch(commands: Dictionary, tick: int, dt: float) -> void:
+func encode(commands: Dictionary) -> PackedByteArray:
 	var input := PackedByteArray()
 	input.resize(INPUT_WORDS * 4)
 	input.fill(0)
@@ -112,24 +128,78 @@ func dispatch(commands: Dictionary, tick: int, dt: float) -> void:
 	put_vector(input, 19, commands.get("direction", Vector3.ZERO))
 	input.encode_float(88, float(commands.get("radius", 0.35)))
 	input.encode_float(92, float(commands.get("strength", 0.8)))
-	device.buffer_update(control, 0, input.size(), input)
+	Techniques.encode(input, commands)
+	input.encode_s32(89*4, free_limit)
+	return input
+
+func push_constants(tick: int, dt: float) -> PackedByteArray:
 	var constants := PackedInt32Array([dimensions.x, dimensions.y, dimensions.z, 0, tick, water_end, column_side, column_height]).to_byte_array()
 	constants.append_array(PackedFloat32Array([cell_size, dt, 0, 0]).to_byte_array())
 	constants.encode_s32(40, water_start)
+	return constants
+
+func prepare_aim(commands: Dictionary,tick: int,dt: float) -> void:
+	if not commands.get("launch_use_ray",false) or commands.get("action","") not in ["launch","launch_form","earth_wave"]: return
+	var seq := int(commands.get("action_id",0))
+	if seq<=0 or seq==last_aim_seq: return
+	last_aim_seq=seq
+	var input:=encode(commands)
+	var push:=push_constants(tick,dt)
+	push.encode_s32(12,19)
+	device.buffer_update(control,0,input.size(),input)
+	var list:=device.compute_list_begin()
+	bind_program(list,0)
+	device.compute_list_set_push_constant(list,push,push.size())
+	device.compute_list_dispatch(list,1,1,1)
+	device.compute_list_end()
+
+func dispatch(commands: Dictionary, tick: int, dt: float) -> void:
+	prepare_aim(commands,tick,dt)
+	var input := encode(commands)
+	var act := str(commands.get("action",""))
+	var seq := int(commands.get("action_id",0))
+	var free_launch := act=="launch" and seq>0 and seq!=last_free_seq
+	if free_launch:
+		last_free_seq=seq
+		free_until_tick = maxi(free_until_tick, tick + ceili(1.2/dt))
+	if input.decode_s32(67 * 4) > 0 or act == "launch_form":
+		form_until_tick = maxi(form_until_tick, tick + (ceili(1.6 / dt) if act == "launch_form" else 2))
+	device.buffer_update(control, 0, input.size(), input)
+	var constants := push_constants(tick,dt)
 	var list := device.compute_list_begin()
-	device.compute_list_bind_compute_pipeline(list, pipeline)
-	device.compute_list_bind_uniform_set(list, uniform_set, 0)
 	var phases := PackedInt32Array([0])
 	if input.decode_s32(0) < 0:
 		phases.append_array(PackedInt32Array([5, 3]))
 	elif input.decode_s32(0) > 0:
-		phases.append_array(PackedInt32Array([2, 1, 4, 5, 6, 3]))
-	phases.append_array(PackedInt32Array([11, 8, 9, 10, 12]))
+		phases.append_array(PackedInt32Array([2, 1, 4, 16, 5, 6, 3]))
+	phases.append(11)
+	var free_side := 2 * ceili(clampf(float(commands.get("radius",0.55)),cell_size,0.85)/cell_size) + 1
+	if free_launch:
+		for shell in 8: phases.append(20+shell)
+		phases.append_array(PackedInt32Array([28,29,30]))
+	if tick <= free_until_tick: phases.append(31)
+	phases.append_array(PackedInt32Array([8,9,10]))
+	if tick <= form_until_tick:
+		phases.append_array(PackedInt32Array([13, 14, 15]))
+	phases.append(12)
+	var current := -1
 	for phase in phases:
+		var program := 3 if phase>=20 else (1 if phase==11 else (2 if phase>=13 and phase<=15 else 0))
+		if current!=program:
+			bind_program(list,program)
+			current=program
 		constants.encode_s32(12, phase)
 		device.compute_list_set_push_constant(list, constants, constants.size())
 		var work := 1
-		if phase in [2, 4, 5, 6]:
+		if phase == 14:
+			work = Techniques.FORM_LIMIT
+		elif phase >= 20 and phase < 28:
+			work = free_side * free_side * free_side
+		elif phase == 28:
+			work = ceili((free_limit+32)/128.0)
+		elif phase in [30,31]:
+			work = free_limit+32
+		elif phase in [2, 4, 5, 6]:
 			work = column_side * column_side
 		elif phase >= 8 and phase <= 10:
 			work = water_end - water_start
@@ -151,7 +221,7 @@ static func decode(data: PackedByteArray) -> Dictionary:
 	var ranges := PackedFloat32Array()
 	for i in clampi(data.decode_s32(56 * 4), 0, 6):
 		ranges.append(data.decode_float((57+i)*4))
-	return {
+	var result := {
 		"probe_ranges": ranges,
 		"tick": data.decode_s32(0), "body_active": bool(data.decode_s32(4)), "body_position": get_vector(data, 2),
 		"body_accepted": bool(data.decode_s32(20)), "grounded": bool(data.decode_s32(24)),
@@ -167,6 +237,8 @@ static func decode(data: PackedByteArray) -> Dictionary:
 		"sand": data.decode_s32(164), "water": data.decode_s32(168), "stone": data.decode_s32(172),
 		"wood": data.decode_s32(176), "ice": data.decode_s32(180)
 	}
+	result.merge(Techniques.decode(data))
+	return result
 
 func snapshot() -> Dictionary:
 	return decode(device.buffer_get_data(feedback))
@@ -174,7 +246,10 @@ func snapshot() -> Dictionary:
 func release() -> void:
 	if device == null:
 		return
-	for rid: RID in [uniform_set, pipeline, shader, scratch, feedback, control]:
-		if rid.is_valid():
-			device.free_rid(rid)
+	for group: Array in [uniform_sets,pipelines,shaders,[scratch,feedback,control]]:
+		for rid: RID in group:
+			if rid.is_valid(): device.free_rid(rid)
+	uniform_sets.clear()
+	pipelines.clear()
+	shaders.clear()
 	device = null

@@ -12,6 +12,7 @@ layout(rgba16ui,set=0,binding=7) uniform writeonly uimage2D packed_cells;
 layout(push_constant,std430) uniform Params { ivec4 shape; ivec4 draw; } pc;
 #define GRID_SIZE pc.shape.xyz
 #include "storage_pages.glslinc"
+#include "grain_extent.glslinc"
 shared uint n, base;
 void write_slot(uint i,uvec4 value) {
     imageStore(packed_cells,ivec2(i%pc.draw.x,i/pc.draw.x),value);
@@ -52,7 +53,7 @@ void main() {
     if(id<meta[0] && id<uint(pc.draw.z)) {
         p=pos[id]; material=kind[id];
         // A compacted projectile protrudes beyond its single occupancy cell.
-        live=p>=0 && material>0u && (material==6u || exposed(p));
+        live=p>=0 && material>0u && (material==6u || grain_extent(material)>1 || exposed(p));
     }
     if(live) slot=atomicAdd(n,1u);
     barrier();
@@ -60,12 +61,13 @@ void main() {
     barrier();
     if(live) {
         int old=previous[id];
-        uint a=uint(p)|(material<<28u);
-        uint b=uint(old<0 ? p : old)|(shade_key(id)<<28u);
-        if (paged_storage()) {
-            a=uint(p)|((material&3u)<<30u);
-            b=uint(old<0 ? p : old)|((material>>2u)<<30u);
-        }
+        // Full 30-bit world position plus material, shade and local previous
+        // displacement. Teleports span a single frame without interpolation.
+        int row=p/pc.shape.x, prior=max(old,0), oldrow=prior/pc.shape.x;
+        ivec3 delta=ivec3(prior%pc.shape.x-p%pc.shape.x,oldrow/pc.shape.z-row/pc.shape.z,oldrow%pc.shape.z-row%pc.shape.z);
+        if(old<0 || any(greaterThan(abs(delta),ivec3(63))))delta=ivec3(0);
+        uint a=uint(p);
+        uint b=material | (shade_key(id)<<6u) | (uint(delta.x+63)<<10u) | (uint(delta.y+63)<<17u) | (uint(delta.z+63)<<24u);
         write_slot(base+slot,uvec4(a&65535u,a>>16u,b&65535u,b>>16u));
     }
 }

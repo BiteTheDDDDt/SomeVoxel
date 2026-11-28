@@ -53,12 +53,12 @@ Alternative CPU and GPU solvers can be tested independently using the [simulatio
 ## Build the Godot extension
 
 Godot 4.7 projects with a main RenderingDevice can use the GPU material solver in
-`godot/gpu/resident/`. SomeAvatar uses it for free sand in its original canal and stone-wall
-maps at 4.5, 3, 2 and 1 cm. The 1 cm canal covers 1296 × 648 × 1008 logical cells.
-The solver owns the occupancy grid, particle IDs, sand contacts, water exchange, character
-displacement, compacted sand and destructible materials. It draws the exposed particles
-directly from GPU storage. The classic C++ solver and its element simulation remain available
-through `VoxelWorld`.
+`godot/gpu/resident/`. SomeAvatar uses the same resident world for mixed grains, elemental
+reactions and all six spells. The 1 cm canal covers 1296 × 648 × 1008 logical cells.
+Fine grains and multi-cell sand blocks share occupancy with water, destructible stone,
+the character and elemental materials. Connected liquid surfaces exchange water in response
+to head differences. An indirect draw presents visible material directly from GPU storage.
+The native `VoxelWorld` provides a CPU reference and fallback for devices without compute support.
 
 Add an instance of `addons/somevoxel/gpu/resident/solver.gd` to the scene tree and call
 `initialize(grid, cell_size, capacity, seed)`. The seed takes parallel `PackedInt32Array`
@@ -72,12 +72,12 @@ and is intended for tests.
 
 Large original maps can instead initialize the GPU from non-overlapping integer boxes.
 Each box supplies its minimum XYZ, exclusive maximum XYZ, material ID and first particle ID.
-`seed.boxes`, `seed.id_count` and `seed.floor_layers` select the paged grid and an implicit
-solid floor. The feedback flag `occupancy_exhausted` lets the game transfer ownership
-when its reserved page pool fills. A one-time `export_state()` returns the initialized
-positions, materials, velocity and residual travel. A new native world can import these
-arrays with `load_resident_state(fixed_boxes, positions, kinds, velocities, travel)`.
-This is how the demo preserves moved sand and fractured walls when switching spells.
+The solver chooses paged occupancy for large grids. `seed.id_count` separates initialized
+material from spare slots. `seed.floor_layers` describes the basal slab and `seed.editable_floor`
+enables excavation above its bedrock layer. When dynamic tiles fill, moves preserve their
+source cells and an on-device pass recycles empty tiles. A spell change updates commands
+against the same world. `export_state()` explicitly reads back particle positions, material,
+velocity and residual travel for inspection.
 
 Native worlds can also use `godot/presentation/authoritative_sand.gd` to draw the same
 interpolated fine grains and packed blocks with GPU culling and indirect draws.

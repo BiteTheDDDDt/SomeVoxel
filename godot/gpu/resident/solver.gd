@@ -8,6 +8,11 @@ const PagedGrid = preload("resident_grid.gd")
 const PACK = preload("pack.glsl")
 const PARTICLES = preload("particles.gdshader")
 const INTERACTIONS = preload("interactions.gd")
+const MIXED = preload("mixed_grains.gd")
+const ELEMENTS = preload("elements.gd")
+const HYDRAULICS = preload("hydraulic_heads.gd")
+const STONE_SUPPORT = preload("stone_support.gd")
+const FloorSurface = preload("floor_surface.gd")
 const WIDTH := 2048
 const BATCH := 32
 const DT := 1.0/120.0
@@ -23,17 +28,23 @@ var _work: DeviceWork
 var _mesh: ArrayMesh
 var _material: ShaderMaterial
 var _texture: Texture2DRD
+var _floor_texture: Texture2DRD
+var _floor_material: ShaderMaterial
 var _multimesh: RID
 var _instance: RID
 
 # All methods touching the main RenderingDevice execute on Godot's render thread.
 class DeviceWork extends RefCounted:
+	const CONTACT_WORKERS := 512
 	var rd: RenderingDevice
 	var shape: Vector3i
 	var pitch: float
 	var maximum: int
 	var groups: int
 	var contact_groups: int
+	var prefix_groups := 0
+	var schedule_contacts := false
+	var contact_work := RID()
 	var tick_id := 0
 	var error := ""
 	var shared: Array[RID] = []
@@ -44,6 +55,12 @@ class DeviceWork extends RefCounted:
 	var visible_count: RID
 	var draw_command: RID
 	var interaction
+	var mixed := MIXED.new()
+	var elements := ELEMENTS.new()
+	var hydraulics := HYDRAULICS.new()
+	var stone_support := STONE_SUPPORT.new()
+	var floor_surface: RefCounted
+	var floor_layers := 0
 	var feedback: Callable
 	var awaiting_reply := false
 	var previous_request := -4
@@ -104,6 +121,8 @@ class DeviceWork extends RefCounted:
 		contact_groups = groups
 		var initial_velocity: PackedFloat32Array=seed.get("velocities",PackedFloat32Array())
 		var terrain: PackedInt32Array=seed.get("static_cells",PackedInt32Array())
+		floor_layers=int(seed.get("floor_layers",0))
+		var edit_floor:=bool(seed.get("editable_floor",false))
 		shared.append(allocate(maximum*4,pos.to_byte_array()))
 		shared.append(allocate(maximum*12,initial_velocity.to_byte_array(),true))
 		shared.append(allocate(maximum*12,PackedByteArray(),true))
@@ -113,7 +132,9 @@ class DeviceWork extends RefCounted:
 			shared.append(allocate(paged.storage_bytes, paged.directory_prefix.to_byte_array(), true))
 			paged.directory_prefix = PackedInt32Array()
 		else:
-			shared.append(allocate(shape.x*shape.y*shape.z*4, terrain.to_byte_array(), true))
+			var words:=shape.x*shape.y*shape.z
+			if edit_floor: words=PagedGrid.floor_storage_words(words,shape)
+			shared.append(allocate(words*4, terrain.to_byte_array(), true))
 			var floor_count := int(seed.get("floor_layers", 0)) * shape.x * shape.z
 			if floor_count > 0 and shared[3].is_valid():
 				var slab := PackedInt32Array()
@@ -122,7 +143,18 @@ class DeviceWork extends RefCounted:
 				var bytes := slab.to_byte_array()
 				for offset in range(0, floor_count, slab.size()):
 					rd.buffer_update(shared[3], offset*4, mini(slab.size(), floor_count-offset)*4, bytes)
-		shared.append(allocate(32,PackedInt32Array([initialized,0,0,0,0,0,0,0]).to_byte_array()))
+		if edit_floor and shared[3].is_valid():
+			var storage_size:=int(paged.storage_bytes) if paged else PagedGrid.floor_storage_words(shape.x*shape.y*shape.z,shape)*4
+			rd.buffer_update(shared[3],storage_size-4,4,PackedInt32Array([floor_layers]).to_byte_array())
+			floor_surface=FloorSurface.new()
+			if not floor_surface.prepare(rd,shared[3],Vector3i(shape.x,floor_layers,shape.z)):
+				error="Could not prepare the editable stone floor."
+				return
+		var inventory_words := PackedInt32Array()
+		inventory_words.resize(32)
+		inventory_words[0] = initialized
+		inventory_words[28] = maximum
+		shared.append(allocate(inventory_words.size()*4,inventory_words.to_byte_array()))
 		shared.append(allocate(maximum*4))
 		shared.append(allocate(maximum*4,kinds.to_byte_array()))
 		var inputs: Array[RDUniform]=[]
@@ -131,6 +163,15 @@ class DeviceWork extends RefCounted:
 				error="GPU material storage allocation failed at binding %d." % i
 				return
 			inputs.append(binding(i,shared[i]))
+		if paged and not paged.prepare_recycling(rd,shared[3]):
+			error="Could not prepare GPU occupancy page recycling."
+			return
+		schedule_contacts = groups>=4096
+		contact_work = allocate((groups+1)*4, PackedByteArray(),true)
+		if not contact_work.is_valid():
+			error="Could not allocate the resident solid contact worklist."
+			return
+		inputs.append(binding(7,contact_work))
 		sets.append(rd.uniform_set_create(inputs,shaders[0],0))
 		var fmt := RDTextureFormat.new()
 		fmt.format=RenderingDevice.DATA_FORMAT_R16G16B16A16_UINT
@@ -154,6 +195,18 @@ class DeviceWork extends RefCounted:
 		if not interaction.prepare(rd,shared,shape,pitch,maximum):
 			error="GPU material interaction setup failed. " + str(interaction.error)
 			return
+		if not mixed.prepare(rd,shared,interaction.feedback,shape,pitch,seed):
+			error="GPU mixed grain setup failed. "+mixed.error
+			return
+		if not elements.prepare(rd,shared,shape,pitch,maximum,seed):
+			error="GPU element setup failed. "+elements.error
+			return
+		if not hydraulics.prepare(rd,shared,shape,maximum):
+			error="GPU connected water pass setup failed."
+			return
+		if not stone_support.prepare(rd,shared,interaction.feedback,hydraulics.parents,shape,edit_floor):
+			error="GPU structural stone support setup failed."
+			return
 		if not boxes.is_empty():
 			# A stable ID's water membership never changes. Before a shattering
 			# action, only IDs originally seeded as sand can be granular.
@@ -162,7 +215,9 @@ class DeviceWork extends RefCounted:
 			interaction.water_end = 0
 			for i in range(0, boxes.size(), 8):
 				var after := boxes[i+7]+(boxes[i+3]-boxes[i])*(boxes[i+4]-boxes[i+1])*(boxes[i+5]-boxes[i+2])
-				if boxes[i+6] == 1:
+				if boxes[i+6]==1 and boxes[i+7]<=prefix_groups*128:
+					prefix_groups=ceili(after/128.0)
+				if boxes[i+6] == 1 or boxes[i+6] in [18,19,20]:
 					sand_end = after
 				elif boxes[i+6] == 2:
 					interaction.water_start = mini(interaction.water_start, boxes[i+7])
@@ -206,6 +261,7 @@ class DeviceWork extends RefCounted:
 	func contact_push(phase: int, field: Vector3, pull: bool, radius := 2.4, strength := 1.0) -> PackedByteArray:
 		var bytes := PackedInt32Array([shape.x,shape.y,shape.z,phase]).to_byte_array()
 		bytes.append_array(PackedFloat32Array([field.x,field.y,field.z,strength if pull else 0.0,pitch,DT,radius,float(maximum)]).to_byte_array())
+		bytes.append_array(PackedInt32Array([prefix_groups,int(schedule_contacts),CONTACT_WORKERS,0]).to_byte_array())
 		return bytes
 
 	func pack(list: int) -> void:
@@ -217,26 +273,52 @@ class DeviceWork extends RefCounted:
 
 	func advance(steps: int,cmd: Dictionary,field: Vector3,pull: bool) -> void:
 		if closed: return
-		if cmd.get("action", "") in ["impact", "launch"]:
+		# Water freezing and melting in an ordinary reservoir retains its ID.
+		# Authored ice/steam and atmospheric droplets can add different IDs.
+		if elements.seeded_elements:
+			interaction.water_start = 0
+			interaction.water_end = maximum
+		elif elements.extra_water or cmd.get("condense", false):
+			interaction.water_end = maximum
+		# Only native lava/mud or a fracture can create loose solids outside
+		# the original sand span. Ordinary elemental fields preserve it.
+		if elements.sand_contact_expansion:
+			contact_groups=groups
+		if cmd.get("action", "") in ["impact", "launch", "launch_form", "earth_wave"]:
 			contact_groups = groups
+			if floor_surface: floor_surface.may_change=true
 		var constants: Array[PackedByteArray]=[]
 		for phase in 7:
 			constants.append(contact_push(phase,field,pull,cmd.get("field_radius",2.4),cmd.get("field_strength",1.0)))
 		for step_index in steps:
 			tick_id+=1
+			if paged and tick_id%64==0: paged.recycle()
+			mixed.clock=tick_id
+			if cmd.get("launch_use_ray",false): interaction.prepare_aim(cmd,tick_id,DT)
+			mixed.action(cmd,DT)
 			interaction.dispatch(cmd,tick_id,DT)
+			hydraulics.step(tick_id,interaction.water_start,interaction.water_end)
+			stone_support.step(tick_id)
+			elements.dispatch(cmd,tick_id,DT)
+			mixed.automatic_pressure(tick_id,cmd,field,pull,DT)
+			mixed.motion(cmd,field,pull,DT)
 			var list := rd.compute_list_begin()
-			if contact_groups > 0:
+			if schedule_contacts or contact_groups > 0:
 				bind_program(list,0)
-				dispatch(list,constants[0],contact_groups)
+				var solve_groups := prefix_groups+CONTACT_WORKERS if schedule_contacts else contact_groups
+				if schedule_contacts:
+					dispatch(list,contact_push(9,Vector3.ZERO,false),1)
+					rd.compute_list_add_barrier(list)
+				dispatch(list,constants[0],groups if schedule_contacts else contact_groups)
 				for pass_index in 4:
 					for phase in range(1,7):
 						rd.compute_list_add_barrier(list)
-						dispatch(list,constants[phase],contact_groups)
+						dispatch(list,constants[phase],solve_groups)
 			if step_index+1==steps:
 				rd.compute_list_add_barrier(list)
 				pack(list)
 			rd.compute_list_end()
+		if floor_surface: floor_surface.update()
 		if not awaiting_reply and tick_id-previous_request>=4:
 			previous_request=tick_id
 			awaiting_reply=true
@@ -244,18 +326,55 @@ class DeviceWork extends RefCounted:
 			if err!=OK: awaiting_reply=false
 			rd.buffer_get_data_async(shared[4],_on_meta.bind(tick_id))
 			rd.buffer_get_data_async(visible_count,_on_visible.bind(tick_id))
+			elements.readback(_on_elements)
+
+	func _on_elements(bytes: PackedByteArray) -> void:
+		if not closed: feedback.call_deferred(elements.decode(bytes))
 
 	func _on_reply(bytes: PackedByteArray, stamp: int) -> void:
 		awaiting_reply=false
 		if closed: return
 		var data: Dictionary=interaction.decode(bytes)
+		decode_body(bytes,data)
 		data["request_tick"]=stamp
 		data["gpu_tick"]=data.get("tick",0)
 		feedback.call_deferred(data)
 
+	func decode_body(bytes: PackedByteArray, data: Dictionary) -> void:
+		if bytes.size()<169*4: return
+		var id:=bytes.decode_s32(160*4)-1
+		data["coarse_packed_id"]=id
+		if bytes.size()>=174*4:
+			data["coarse_hit_kind"]=bytes.decode_s32(169*4)
+			data["coarse_hit_cell"]=bytes.decode_s32(170*4)
+			data["coarse_launch_origin"]=INTERACTIONS.get_vector(bytes,171)
+		if id>=0:
+			data["packed_id"]=id
+			data["packed_mass"]=bytes.decode_s32(161*4)
+			data["flying"]=bytes.decode_s32(162*4)!=0
+			data["packed_position"]=INTERACTIONS.get_vector(bytes,163)
+			data["packed_velocity"]=INTERACTIONS.get_vector(bytes,166)
+
 	func inventory(bytes: PackedByteArray) -> Dictionary:
 		var a := bytes.to_int32_array()
-		return {"allocated":a[0],"sand":a[1],"water":a[2],"stone":a[3],"wood":a[4],"ice":a[5],"packed_sand":a[6]}
+		var data := {"allocated":a[0],"sand":a[1],"water":a[2],"stone":a[3],"wood":a[4],"ice":a[5],"packed_sand":a[6]}
+		var names := ["grass","ash","steam","lava","vine","mud","char_cells"]
+		for n in names.size(): data[names[n]]=a[11+n]
+		data.blocks_9=a[18]+a[22]
+		data.blocks_18=a[19]+a[23]
+		data.blocks_36=a[20]+a[24]
+		data.gravel=data.blocks_9+data.blocks_18+data.blocks_36
+		data.sand_volume=a[1]+a[6]+a[16]+8*data.blocks_9+64*data.blocks_18+512*data.blocks_36
+		data.sand_mass=data.sand_volume+a[21]
+		data.water_volume=a[2]+a[5]+a[13]+a[16]
+		data.sand_mass_units=data.sand_mass
+		data.packed_sand_blocks=a[22]+a[23]+a[24]
+		data.coarse_moved=a[25]
+		data.coarse_split=a[26]
+		data.coarse_launched=a[27]
+		data.floor_detached=a[31]
+		if floor_surface: data.stone_with_base=a[3]+shape.x*shape.z*(floor_layers-1)-a[31]
+		return data
 
 	func _on_meta(bytes: PackedByteArray,stamp: int) -> void:
 		if closed or bytes.size()<32: return
@@ -273,7 +392,7 @@ class DeviceWork extends RefCounted:
 		snapshot["tick"]=tick_id
 		snapshot["capacity"]=maximum
 		snapshot["drawn"]=rd.buffer_get_data(visible_count).decode_u32(0)
-		snapshot["occupancy_bytes"] = paged.storage_bytes if paged else shape.x*shape.y*shape.z*4
+		snapshot["occupancy_bytes"] = paged.storage_bytes if paged else (PagedGrid.floor_storage_words(shape.x*shape.y*shape.z,shape) if floor_surface else shape.x*shape.y*shape.z)*4
 		if paged:
 			snapshot["initial_pages"] = paged.initial_pages
 			snapshot["reserve_pages"] = paged.reserve_pages
@@ -287,15 +406,21 @@ class DeviceWork extends RefCounted:
 			materials.append(rd.buffer_get_data(shared[6],(token-1)*4,4).decode_u32(0) if token>0 else -token)
 		snapshot["probe_cells"]=contents
 		snapshot["probe_kinds"]=materials
-		if interaction.has_method("snapshot"):
-			snapshot.merge(interaction.snapshot(),true)
-			snapshot["gpu_tick"]=snapshot["tick"]
+		var bytes:=rd.buffer_get_data(interaction.feedback)
+		snapshot.merge(interaction.decode(bytes),true)
+		decode_body(bytes,snapshot)
+		snapshot["gpu_tick"]=snapshot["tick"]
+		snapshot.merge(elements.snapshot(),true)
+		snapshot["contact_groups_used"]=prefix_groups+rd.buffer_get_data(contact_work,0,4).decode_u32(0) if schedule_contacts else contact_groups
+		snapshot["contact_group_capacity"]=groups
 		if paged:
 			snapshot["occupancy_exhausted"] = rd.buffer_get_data(shared[3],28,4).decode_u32(0) != 0
 		snapshot.merge(actual_inventory, true)
 
 	func read_export() -> void:
-		var state: Dictionary = interaction.snapshot()
+		var bytes:=rd.buffer_get_data(interaction.feedback)
+		var state: Dictionary = interaction.decode(bytes)
+		decode_body(bytes,state)
 		state.merge(inventory(rd.buffer_get_data(shared[4])), true)
 		if paged:
 			state["occupancy_exhausted"] = rd.buffer_get_data(shared[3],28,4).decode_u32(0) != 0
@@ -308,6 +433,7 @@ class DeviceWork extends RefCounted:
 				for axis in 3: velocity[root*3+axis] = speed[axis]
 		export_data = state
 		export_data["initialized"] = count
+		export_data["coarse_members"] = mixed.export_members()
 		export_data["positions"] = rd.buffer_get_data(shared[0],0,count*4).to_int32_array() if count else PackedInt32Array()
 		export_data["kinds"] = rd.buffer_get_data(shared[6],0,count*4).to_int32_array() if count else PackedInt32Array()
 		export_data["velocities"] = velocity
@@ -315,17 +441,25 @@ class DeviceWork extends RefCounted:
 
 	func inspect_particles(ids: PackedInt32Array) -> void:
 		particle_snapshot.clear()
+		var initialized:=rd.buffer_get_data(shared[4],0,4).decode_u32(0)
 		for id in ids:
-			if id<0 or id>=maximum: continue
+			if id<0 or id>=initialized: continue
 			var p := rd.buffer_get_data(shared[0],id*4,4).decode_s32(0)
 			var k := rd.buffer_get_data(shared[6],id*4,4).decode_u32(0)
 			var v := rd.buffer_get_data(shared[1],id*12,12).to_float32_array()
-			var center := (Vector3(p%shape.x,p/(shape.x*shape.z),p/shape.x%shape.z)+Vector3.ONE*0.5)*pitch
-			particle_snapshot.append({"id":id,"cell":p,"kind":k,"position":center,"velocity":Vector3(v[0],v[1],v[2])})
+			var e:=2<<(k-18) if k in [18,19,20] else (2<<(k-22) if k in [22,23,24] else 1)
+			var center := (Vector3(p%shape.x,p/(shape.x*shape.z),p/shape.x%shape.z)+Vector3.ONE*.5*e)*pitch if p>=0 else Vector3.INF
+			particle_snapshot.append({"id":id,"cell":p,"kind":k,"extent":e,"position":center,"velocity":Vector3(v[0],v[1],v[2])})
 
 	func release() -> void:
 		closed=true
 		if not rd: return
+		if paged: paged.release()
+		if floor_surface: floor_surface.release()
+		mixed.release()
+		elements.release()
+		stone_support.release()
+		hydraulics.release()
 		if interaction: interaction.release()
 		# 4.7.2 clears the indirect command handle during MultiMesh destruction.
 		# A live dependent set after destruction proves this particular buffer survived.
@@ -333,7 +467,7 @@ class DeviceWork extends RefCounted:
 			rd.free_rid(draw_command)
 		for rid: RID in sets:
 			if rid.is_valid() and rd.uniform_set_is_valid(rid): rd.free_rid(rid)
-		for group: Array in [pipelines,shaders,[texture,visible_count],shared]:
+		for group: Array in [pipelines,shaders,[texture,visible_count,contact_work],shared]:
 			for rid: RID in group:
 				if rid.is_valid(): rd.free_rid(rid)
 
@@ -351,7 +485,7 @@ func initialize(grid: Vector3i, pitch: float, count: int, seed: Dictionary) -> b
 	var boxes: PackedInt32Array = seed.get("boxes", PackedInt32Array())
 	var initialized := int(seed.get("id_count", pos.size()))
 	var floor_layers := int(seed.get("floor_layers", 0))
-	if initialized > count or floor_layers < 0 or floor_layers > grid.y or boxes.size() % 8 != 0 or (volume >= PagedGrid.PAGE_THRESHOLD and not terrain.is_empty()):
+	if initialized > count or floor_layers < 0 or floor_layers > grid.y or boxes.size() % 8 != 0 or (volume >= PagedGrid.PAGE_THRESHOLD and not terrain.is_empty()) or (seed.get("editable_floor",false) and (floor_layers<1 or floor_layers>32)):
 		last_error = "Invalid GPU occupancy seed."
 		return false
 	if not boxes.is_empty():
@@ -360,7 +494,9 @@ func initialize(grid: Vector3i, pitch: float, count: int, seed: Dictionary) -> b
 			var lo := Vector3i(boxes[i],boxes[i+1],boxes[i+2])
 			var hi := Vector3i(boxes[i+3],boxes[i+4],boxes[i+5])
 			var d := hi-lo
-			if lo.x<0 or lo.y<floor_layers or lo.z<0 or hi.x>grid.x or hi.y>grid.y or hi.z>grid.z or d.x<=0 or d.y<=0 or d.z<=0 or boxes[i+6]<1 or boxes[i+6]>5 or boxes[i+7]!=next:
+			var material := boxes[i+6]
+			var e := 2<<(material-18) if material in [18,19,20] else 1
+			if lo.x<0 or lo.y<floor_layers or lo.z<0 or hi.x>grid.x or hi.y>grid.y or hi.z>grid.z or d.x<=0 or d.y<=0 or d.z<=0 or (material not in [1,2,3,4,5,11,12,13,14,15,16,17,18,19,20]) or ((lo.x|lo.y|lo.z|hi.x|hi.y|hi.z)&(e-1))!=0 or boxes[i+7]!=next:
 				last_error = "Invalid material rectangle or stable ID range."
 				return false
 			next += d.x*d.y*d.z
@@ -404,6 +540,14 @@ func initialize(grid: Vector3i, pitch: float, count: int, seed: Dictionary) -> b
 		return false
 	_texture.texture_rd_rid=_work.texture
 	_material.set_shader_parameter("cells",_texture)
+	if _work.floor_surface:
+		_floor_texture=Texture2DRD.new()
+		_floor_texture.texture_rd_rid=_work.floor_surface.texture
+		_floor_material=ShaderMaterial.new()
+		_floor_material.shader=FloorSurface.MATERIAL
+		_floor_material.set_shader_parameter("cuts",_floor_texture)
+		_floor_material.set_shader_parameter("dimensions",Vector3i(grid.x,floor_layers,grid.z))
+		_floor_material.set_shader_parameter("pitch",pitch)
 	_instance=RenderingServer.instance_create2(_multimesh,get_world_3d().scenario)
 	RenderingServer.instance_set_transform(_instance,global_transform)
 	RenderingServer.instance_geometry_set_cast_shadows_setting(_instance,RenderingServer.SHADOW_CASTING_SETTING_OFF)
@@ -416,6 +560,9 @@ func step(steps: int, commands: Dictionary, field: Vector3, pull: bool) -> void:
 	if not operational or steps<=0: return
 	tick+=steps
 	RenderingServer.call_on_render_thread(_work.advance.bind(steps,commands.duplicate(true),field,pull))
+
+func floor_material() -> ShaderMaterial:
+	return _floor_material
 
 func _accept_state(data: Dictionary,epoch: int) -> void:
 	if not operational or epoch!=_epoch: return
@@ -453,6 +600,11 @@ func shutdown() -> void:
 	if _texture:
 		_material.set_shader_parameter("cells",null)
 		_texture.texture_rd_rid=RID()
+	if _floor_texture:
+		_floor_material.set_shader_parameter("cuts",null)
+		_floor_texture.texture_rd_rid=RID()
+		_floor_texture=null
+		_floor_material=null
 	if _multimesh.is_valid():
 		RenderingServer.free_rid(_multimesh)
 		_multimesh=RID()

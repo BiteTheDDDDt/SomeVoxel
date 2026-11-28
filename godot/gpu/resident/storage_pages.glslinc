@@ -6,6 +6,17 @@
 bool paged_storage() {
     return GRID_SIZE.x * GRID_SIZE.y * GRID_SIZE.z >= 0x10000000;
 }
+const int FLOOR_QUEUE_SIZE=4096;
+bool editable_floor(){
+    return paged_storage()?cell[2]<0:cell.length()>=GRID_SIZE.x*GRID_SIZE.y*GRID_SIZE.z+GRID_SIZE.x*GRID_SIZE.z+FLOOR_QUEUE_SIZE+2;
+}
+int floor_mask_start(){return cell.length()-2-FLOOR_QUEUE_SIZE-GRID_SIZE.x*GRID_SIZE.z;}
+bool intact_virtual_floor(int index){
+    if(cell[2]>=0)return index<cell[2];
+    if(index>=-cell[2])return false;
+    int layer=GRID_SIZE.x*GRID_SIZE.z;
+    return (uint(cell[floor_mask_start()+index%layer])&(1u<<uint(index/layer)))==0u;
+}
 ivec2 tile_and_offset(int index) {
     int row = index / GRID_SIZE.x;
     ivec3 p = ivec3(index % GRID_SIZE.x, row / GRID_SIZE.z, row % GRID_SIZE.z);
@@ -16,15 +27,14 @@ ivec2 tile_and_offset(int index) {
 }
 int read_cell(int index) {
     if (!paged_storage()) return cell[index];
-    if (index < cell[2]) return -3;
+    if (intact_virtual_floor(index)) return -3;
     ivec2 tile = tile_and_offset(index);
     int page = cell[8 + tile.x];
     return page == 0 ? 0 : cell[cell[4] + (page-1)*512 + tile.y];
 }
 #ifdef STORAGE_WRITE
-int reserve_cell(int index) {
+int physical_cell(int index) {
     if (!paged_storage()) return index;
-    if (index < cell[2]) return -1;
     ivec2 tile = tile_and_offset(index);
     int page = atomicAdd(cell[8 + tile.x], 0);
     if (page == 0) {
@@ -46,6 +56,10 @@ int reserve_cell(int index) {
         if (page == 0) { atomicOr(cell[7], 1); return -1; }
     }
     return cell[4] + (page-1)*512 + tile.y;
+}
+int reserve_cell(int index) {
+    if(paged_storage() && intact_virtual_floor(index))return -1;
+    return physical_cell(index);
 }
 void write_cell(int index, int value) {
     int slot = reserve_cell(index);

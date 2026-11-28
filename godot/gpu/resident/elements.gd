@@ -1,0 +1,285 @@
+extends RefCounted
+
+# All persistent material, water and thermal decisions are made by the compute
+# shader. The CPU only schedules phases and decodes bounded display feedback.
+const FEEDBACK_WORDS := 32 + 64 * 3 + 128 * 3
+const STAT_NAMES := [
+	"burning", "jet_count", "air_water", "air_collected", "steam_collected",
+	"air_recharged", "mud_formed", "mud_dried", "frozen", "melted", "boiled",
+	"lava_solidified", "charred", "ashed", "element_field_moves", "support_falls",
+	"humidity", "nearby_steam", "jet_contacts", "element_allocation_failures",
+	"wind_moves", "water_field_moves", "vine_moves", "element_tick"
+]
+var error := ""
+var device: RenderingDevice
+var dimensions := Vector3i.ZERO
+var climate_dimensions := Vector3i.ZERO
+var cell_size := 0.0
+var capacity := 0
+var climate_width := 1
+var shader := RID()
+var pipeline := RID()
+var uniform_set := RID()
+var buffers: Array[RID] = []
+var weather_ready := false
+var element_world := false
+var seeded_elements := false
+var water_motion := false
+var sand_contact_expansion := false
+var extra_water := false
+var inspect_external_motion := false
+var sand_water := false
+var page_count := 0
+var use_schedule := false
+var storage_bytes := 0
+var jet_deadline := -1
+var next_pulse := 0
+
+func prepare(rd: RenderingDevice, shared: Array[RID], dims: Vector3i, pitch: float, maximum: int, seed: Dictionary = {}) -> bool:
+	device = rd
+	dimensions = dims
+	cell_size = pitch
+	capacity = maximum
+	if pitch <= 0.0 or maximum <= 0 or shared.size() != 7:
+		error = "Invalid resident element dimensions or shared buffers."
+		return false
+	var counts: Dictionary = seed.get("counts", {})
+	element_world = bool(seed.get("has_elements", false))
+	for k in [5, 11, 12, 13, 14, 15, 16, 17]:
+		element_world = element_world or int(counts.get(k, 0)) > 0
+	seeded_elements = element_world
+	inspect_external_motion = not seed.get("velocities",PackedFloat32Array()).is_empty()
+	sand_contact_expansion = int(counts.get(14,0)) > 0 or int(counts.get(16,0)) > 0
+	sand_water = int(counts.get(1, 0)) > 0 and int(counts.get(2, 0)) > 0
+	climate_width = maxi(1, roundi(0.72 / pitch))
+	for a in 3:
+		climate_dimensions[a] = ceili(dims[a] / float(climate_width))
+	var spv: RDShaderSPIRV = preload("elements.glsl").get_spirv()
+	error = spv.get_stage_compile_error(RenderingDevice.SHADER_STAGE_COMPUTE)
+	if not error.is_empty():
+		return false
+	shader = device.shader_create_from_spirv(spv)
+	if not shader.is_valid():
+		error = "Failed to create resident material shader."
+		return false
+	pipeline = device.compute_pipeline_create(shader)
+	if not pipeline.is_valid():
+		error = "Failed to create resident material pipeline."
+		return false
+	var tiles := climate_dimensions.x * climate_dimensions.y * climate_dimensions.z
+	page_count = ceili(maximum / 1024.0)
+	var limits := device.limit_get(RenderingDevice.LIMIT_MAX_COMPUTE_WORKGROUP_COUNT_X)
+	use_schedule = page_count >= 384 and page_count <= limits
+	var pages := PackedInt32Array()
+	pages.resize(page_count * 2)
+	var ranges: Dictionary = seed.get("kind_ranges", {})
+	if ranges.is_empty():
+		for i in page_count: pages[2*i]=(1<<21)-1
+	else:
+		for k: int in ranges:
+			var span: Vector2i = ranges[k]
+			var mask := 1<<k
+			# Other resident operators may split coarse sand and fracture these
+			# materials without calling the thermal conversion kernel.
+			if k in [18,19,20]: mask |= 1<<1
+			if k in [3,4,5]: mask |= 1<<(8 if k==3 else (7 if k==4 else 9))
+			for i in range(span.x>>10, ((span.y-1)>>10)+1): pages[2*i] |= mask
+	var structure_mask := (1<<2)|(1<<4)|(1<<5)|(1<<7)|(1<<13)|(1<<15)|(1<<17)
+	var support_size := 0
+	var initialized := int(seed.get("id_count", maximum))
+	for i in page_count:
+		if (i+1)*1024 > initialized:
+			# The floor fracture pass also allocates new moving rock here.
+			pages[2*i] |= (1<<8)
+		if (pages[2*i] & structure_mask) != 0 or (i+1)*1024 > initialized:
+			pages[2*i+1] = support_size
+			support_size += 1024
+	for bytes: int in [maximum * 8, tiles * 16, FEEDBACK_WORDS * 4, 64 * 32, maxi(4,support_size*4)]:
+		var buffer := device.storage_buffer_create(bytes)
+		if not buffer.is_valid():
+			error = "Failed to allocate %d bytes for resident element state." % bytes
+			return false
+		buffers.append(buffer)
+		device.buffer_clear(buffer, 0, bytes)
+		storage_bytes += bytes
+	var directory := device.storage_buffer_create(pages.size()*4, pages.to_byte_array())
+	if not directory.is_valid():
+		error = "Failed to allocate resident material page metadata."
+		return false
+	buffers.append(directory)
+	var schedule := device.storage_buffer_create((page_count+3)*4)
+	if not schedule.is_valid():
+		error = "Failed to allocate the resident material dispatch schedule."
+		return false
+	buffers.append(schedule)
+	storage_bytes += (page_count*3+3)*4
+	var resources: Array[RID] = shared.duplicate()
+	resources.append_array(buffers)
+	var uniforms: Array[RDUniform] = []
+	for binding in resources.size():
+		var uniform := RDUniform.new()
+		uniform.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
+		uniform.binding = binding
+		uniform.add_id(resources[binding])
+		uniforms.append(uniform)
+	uniform_set = device.uniform_set_create(uniforms, shader, 0)
+	if not uniform_set.is_valid():
+		error = "Failed to bind resident element state."
+	return uniform_set.is_valid()
+
+func run_phase(list: int, constants: PackedByteArray, phase: int, items: int) -> void:
+	if use_schedule and phase in [5,6,7,9,10,13,14,15,16,17,18,19,22]:
+		dispatch_items(list, constants, 40, 1)
+		dispatch_items(list, constants, 100+phase, page_count)
+		constants.encode_s32(12, -phase)
+		device.compute_list_set_push_constant(list, constants, constants.size())
+		device.compute_list_dispatch(list,mini(192,page_count),8,1)
+		device.compute_list_add_barrier(list)
+		return
+	dispatch_items(list,constants,phase,items)
+
+func dispatch_items(list: int, constants: PackedByteArray, phase: int, items: int) -> void:
+	constants.encode_s32(12, phase)
+	device.compute_list_set_push_constant(list, constants, constants.size())
+	var groups := ceili(items / 128.0)
+	var rows := maxi(1, ceili(groups / 65535.0))
+	device.compute_list_dispatch(list, ceili(groups / float(rows)), rows, 1)
+	device.compute_list_add_barrier(list)
+
+static func vector(commands: Dictionary, key: String, fallback: Vector3) -> Vector3:
+	var value: Variant = commands.get(key, fallback)
+	return value if value is Vector3 and value.is_finite() else fallback
+
+func dispatch(commands: Dictionary, tick: int, dt: float) -> void:
+	var focus := vector(commands, "field_point", Vector3.INF)
+	var cast := bool(commands.get("cast_active", false)) and focus.is_finite()
+	var spell := int(commands.get("spell", 0))
+	var condense := cast and bool(commands.get("condense", false))
+	var jet := cast and bool(commands.get("fire_jet", false))
+	var heat := float(commands.get("heat_delta", 0.0))
+	if not is_finite(heat):
+		heat = 0.0
+	var strength := clampf(float(commands.get("field_strength", 1.0)), 0.05, 24.0)
+	var radius := clampf(float(commands.get("field_radius", 0.58)), cell_size, 12.0)
+	if cast and spell in [2, 3] and not jet and not commands.has("heat_delta"):
+		if tick >= next_pulse:
+			heat = strength * (-85.0 if spell == 2 else 175.0)
+			next_pulse = tick + maxi(1, roundi(0.12 / (dt * sqrt(maxf(1.0, strength)))))
+	else:
+		next_pulse = tick
+	if heat != 0.0 and focus.is_finite():
+		cast = true
+	if jet:
+		jet_deadline = tick + ceili(0.6 / dt)
+	var jets_in_flight := tick <= jet_deadline
+	water_motion = water_motion or (cast and spell in [1, 4])
+	element_world = element_world or heat != 0.0 or jet
+	extra_water = extra_water or condense
+	var chemistry := tick % 12 == 0
+	if weather_ready and not element_world and not water_motion and not (sand_water and chemistry):
+		return
+	if not focus.is_finite():
+		focus = Vector3(-100000.0, -100000.0, -100000.0)
+	var wind := vector(commands, "wind_direction", Vector3.UP).normalized()
+	var nozzle := vector(commands, "jet_origin", focus)
+	var stream := vector(commands, "jet_direction", Vector3.ZERO).normalized()
+	var normal := vector(commands, "heat_incident", Vector3.ZERO).normalized()
+	var flags := int(cast) | (int(condense) << 1) | (int(jet) << 2) | (int(int(commands.get("form_style",0)) != 0) << 3)
+	if inspect_external_motion or not str(commands.get("action","")).is_empty():
+		flags |= 32
+		inspect_external_motion = false
+	var c := PackedInt32Array([dimensions.x, dimensions.y, dimensions.z, 0, tick, spell, flags, capacity]).to_byte_array()
+	c.append_array(PackedFloat32Array([
+		focus.x, focus.y, focus.z, radius, wind.x, wind.y, wind.z, strength,
+		nozzle.x, nozzle.y, nozzle.z, cell_size, stream.x, stream.y, stream.z, dt
+	]).to_byte_array())
+	c.append_array(PackedInt32Array([climate_dimensions.x, climate_dimensions.y, climate_dimensions.z, climate_width]).to_byte_array())
+	c.append_array(PackedFloat32Array([clampf(heat, -1200.0, 1200.0), normal.x, normal.y, normal.z]).to_byte_array())
+	var list := device.compute_list_begin()
+	device.compute_list_bind_compute_pipeline(list, pipeline)
+	device.compute_list_bind_uniform_set(list, uniform_set, 0)
+	var climate_count := climate_dimensions.x * climate_dimensions.y * climate_dimensions.z
+	run_phase(list, c, 0, 1)
+	if not weather_ready:
+		run_phase(list, c, 1, capacity)
+		run_phase(list, c, 2, climate_count)
+		weather_ready = true
+	if tick % 120 == 0:
+		run_phase(list, c, 11, climate_count)
+	if jets_in_flight:
+		run_phase(list, c, 3, 64)
+	if heat != 0.0 or (condense and chemistry):
+		var low := Vector3i(((focus-Vector3.ONE*radius)/cell_size).floor().clamp(Vector3.ZERO,Vector3(dimensions)))
+		var high := Vector3i((((focus+Vector3.ONE*radius)/cell_size).floor()+Vector3.ONE).clamp(Vector3.ZERO,Vector3(dimensions)))
+		var size := high-low
+		var cells := size.x*size.y*size.z
+		if cells > 0 and cells < capacity:
+			# The CPU supplies a conservative bound. The shader fetches each
+			# real occupant, tests radius and line of sight, then applies heat.
+			run_phase(list, c, 24, (size.x+2)*(size.y+2)*(size.z+2))
+		elif cells > 0:
+			run_phase(list, c, 4, capacity)
+	if element_world:
+		if use_schedule:
+			run_phase(list, c, 22, capacity)
+		run_phase(list, c, 5, capacity)
+		if chemistry or heat != 0.0 or jets_in_flight:
+			run_phase(list, c, 6, capacity)
+	if chemistry and (sand_water or element_world):
+		run_phase(list, c, 7, capacity)
+	if condense:
+		run_phase(list, c, 8, 1)
+	if element_world:
+		run_phase(list, c, 9, capacity)
+		run_phase(list, c, 18, capacity)
+		run_phase(list, c, 19, capacity)
+		if tick == 1 or chemistry or heat != 0.0 or not str(commands.get("action", "")).is_empty():
+			for phase in [14, 15, 16, 17]:
+				run_phase(list, c, phase, capacity)
+	if element_world or water_motion:
+		run_phase(list, c, 10, capacity)
+	if element_world:
+		if chemistry or heat != 0.0 or jets_in_flight:
+			run_phase(list, c, 12, 1)
+			run_phase(list, c, 13, capacity)
+	device.compute_list_end()
+
+static func points(data: PackedByteArray, first: int, count: int) -> PackedVector3Array:
+	var result := PackedVector3Array()
+	result.resize(count)
+	for i in count:
+		var offset := 4 * (first + i * 3)
+		result[i] = Vector3(data.decode_float(offset), data.decode_float(offset + 4), data.decode_float(offset + 8))
+	return result
+
+static func decode(data: PackedByteArray) -> Dictionary:
+	if data.size() < FEEDBACK_WORDS * 4:
+		return {}
+	var result := {}
+	for i in STAT_NAMES.size():
+		result[STAT_NAMES[i]] = data.decode_s32(i * 4)
+	result["condensed"] = result.air_collected + result.steam_collected
+	result["jet_positions"] = points(data, 32, clampi(result.jet_count, 0, 64))
+	result["burn_positions"] = points(data, 32 + 64 * 3, clampi(result.burning, 0, 128))
+	return result
+
+func readback(callback: Callable) -> Error:
+	return device.buffer_get_data_async(buffers[2], callback)
+
+func snapshot() -> Dictionary:
+	var state := decode(device.buffer_get_data(buffers[2]))
+	state["element_storage_bytes"] = storage_bytes
+	state["element_page_schedule"] = use_schedule
+	return state
+
+func release() -> void:
+	if device == null:
+		return
+	for resource in [uniform_set, pipeline, shader]:
+		if resource.is_valid():
+			device.free_rid(resource)
+	for buffer in buffers:
+		if buffer.is_valid():
+			device.free_rid(buffer)
+	buffers.clear()
+	device = null

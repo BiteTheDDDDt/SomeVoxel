@@ -1,0 +1,91 @@
+// A loose cast acts on existing grain IDs and preserves individual velocities.
+// Eight near-to-far bins enforce the physical 131.22 kg fine budget. Within
+// a partly selected bin, equally eligible grains race for the remaining slots.
+const int FREE_FINE=174, FREE_BLOCK=175, FREE_UNTIL=176, FREE_PREP=177;
+const int FREE_DIR=178, FREE_BASE=184, FREE_MASS=185, FREE_COUNT=186;
+int free_base(){return member_motion(FORM_LIMIT);}
+int fine_limit(){return input_words[89];}
+int free_partials(){return (fine_limit()+32+127)/128;}
+int free_id(int slot){
+    if(slot<fine_limit()){
+        if(slot>=s[FREE_FINE])return -1;
+    }else if(slot>=fine_limit()+min(s[FREE_BLOCK],32))return -1;
+    return scratch_words[free_base()+slot];
+}
+void gather_loose(int index,int shell){
+    if(s[FREE_PREP]==0)return;
+    float radius=clamp(intBitsToFloat(input_words[22]),h(),.85);
+    int r=int(ceil(radius/h())),side=2*r+1;
+    if(index>=side*side*side)return;
+    vec3 focus=input_vec(16);
+    ivec3 p=ivec3(floor(focus/h()))+ivec3(index%side,index/(side*side),(index/side)%side)-ivec3(r);
+    if(!inside(p))return;
+    vec3 delta=(vec3(p)+.5)*h()-focus;delta.y*=1.4;
+    float distance2=dot(delta,delta)/(radius*radius);
+    if(distance2>=1. || int(sqrt(distance2)*8.)!=shell)return;
+    int at=flat_cell(p),raw=read_cell(at);
+    if(raw<=0 || pos[raw-1]!=at || member(raw-1))return;
+    int id=raw-1,slot;
+    if(kind[id]==1u){
+        slot=atomicAdd(s[FREE_FINE],1);
+        if(slot>=fine_limit())return;
+    }else if(loose_block(kind[id])){
+        slot=atomicAdd(s[FREE_BLOCK],1);
+        if(slot>=32)return;
+        slot+=fine_limit();
+    }else return;
+    scratch_words[free_base()+slot]=id;
+}
+void sample_loose(int block_id){
+    if(s[FREE_PREP]==0 || block_id>=free_partials())return;
+    vec3 sum=vec3(0),momentum=vec3(0);float total=0.;
+    for(int i=block_id*128;i<min((block_id+1)*128,fine_limit()+32);i++){
+        int id=free_id(i);if(id<0)continue;
+        float m=1600.*pow(h()*float(head_extent(kind[id])),3.);
+        total+=m;sum+=particle_center(id)*m;
+        momentum+=m*vec3(velocity[3*id],velocity[3*id+1],velocity[3*id+2]);
+    }
+    int at=free_base()+fine_limit()+32+block_id*8;
+    set_node(at,sum);set_node(at+3,momentum);scratch_words[at+6]=floatBitsToInt(total);
+}
+void aim_loose(){
+    if(s[FREE_PREP]==0)return;
+    s[FREE_COUNT]=min(s[FREE_FINE],fine_limit())+min(s[FREE_BLOCK],32);
+    vec3 sum=vec3(0),momentum=vec3(0);float total=0.;
+    for(int b=0;b<free_partials();b++){
+        int at=free_base()+fine_limit()+32+b*8;
+        sum+=whip_node(at);momentum+=whip_node(at+3);total+=intBitsToFloat(scratch_words[at+6]);
+    }
+    s[FREE_MASS]=floatBitsToInt(total);
+    if(total<=0.)return;
+    vec3 drift=momentum/total;
+    float ideal=32.*sqrt(intBitsToFloat(input_words[79])*intBitsToFloat(input_words[85]));
+    float speed=charge_speed(.625*ideal/sqrt(1.+ideal*ideal/(32.4*32.4)),total);
+    vec3 impulse=aimed_velocity(sum/total,drift,input_vec(19),speed,13.)-drift;
+    store_vec(FREE_DIR,normalize(impulse));s[FREE_BASE]=floatBitsToInt(speed);
+    s[FREE_UNTIL]=tick()+int(ceil(1.2/pc.scale_dt.y));s[ACTION_RESULT]=3;
+}
+void move_loose(int slot,bool launching){
+    if(launching?s[FREE_PREP]==0:tick()>s[FREE_UNTIL])return;
+    if(s[FREE_COUNT]==0 || slot>=fine_limit()+32)return;
+    int id=free_id(slot);if(id<0 || pos[id]<0 || (kind[id]!=1u && !loose_block(kind[id])))return;
+    vec3 v=vec3(velocity[3*id],velocity[3*id+1],velocity[3*id+2]);
+    if(launching){
+        float scale=coarse_kind(kind[id])?.95:1.;
+        v+=state_vec(FREE_DIR)*intBitsToFloat(s[FREE_BASE])*scale;
+        set_motion(id,v);return;
+    }
+    if(coarse_kind(kind[id]) || dot(v,v)<2.8*2.8)return;
+    // Collision impulses are committed by the ordinary face solver. Only
+    // fracture the first reachable material in the grain's swept segment.
+    vec3 origin=particle_center(id);
+    int n=max(1,int(ceil(length(v)*pc.scale_dt.y/(.4*h()))));
+    for(int i=1;i<=n;i++){
+        ivec3 q=ivec3(floor((origin+v*(pc.scale_dt.y*float(i)/float(n)))/h()));
+        if(!inside(q))return;
+        int raw=read_cell(flat_cell(q));
+        if(raw==0 || raw==id+1)continue;
+        if(raw>0)fracture_by_form(raw-1,v);
+        return;
+    }
+}

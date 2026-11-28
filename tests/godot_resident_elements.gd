@@ -1,0 +1,276 @@
+extends SceneTree
+
+const ElementRules = preload("res://addons/somevoxel/gpu/resident/elements.gd")
+const SHAPE := Vector3i(48, 28, 28)
+const PITCH := 0.10
+var rd: RenderingDevice
+var rules: RefCounted
+var shared: Array[RID] = []
+var meta := PackedInt32Array()
+var initial := PackedInt32Array()
+var ids := PackedInt32Array()
+var kinds := PackedInt32Array()
+var cells := PackedInt32Array()
+var tick := 0
+var failed := false
+var use_pages := false
+
+func check(value: bool, description: String) -> void:
+	if not value:
+		failed = true
+		push_error(description)
+
+func flat(p: Vector3i) -> int:
+	return p.x + SHAPE.x * (p.z + SHAPE.z * p.y)
+
+func point(p: Vector3i) -> Vector3:
+	return (Vector3(p) + Vector3.ONE * 0.5) * PITCH
+
+func box(start: Vector3i, size: Vector3i, k: int) -> void:
+	for x in range(start.x, start.x + size.x):
+		for z in range(start.z, start.z + size.z):
+			for y in range(start.y, start.y + size.y):
+				var idx := flat(Vector3i(x, y, z))
+				if k < 0:
+					cells[idx] = k
+					continue
+				assert(cells[idx] == 0)
+				ids.append(idx)
+				kinds.append(k)
+				cells[idx] = ids.size()
+				meta[0] += 1
+				meta[k] += 1
+
+func fresh() -> void:
+	for resource in shared:
+		rd.free_rid(resource)
+	shared.clear()
+	rules = ElementRules.new()
+	meta = PackedInt32Array()
+	meta.resize(32)
+	ids = PackedInt32Array()
+	kinds = PackedInt32Array()
+	cells = PackedInt32Array()
+	cells.resize(SHAPE.x * SHAPE.y * SHAPE.z)
+	tick = 0
+	box(Vector3i.ZERO, Vector3i(SHAPE.x, 1, SHAPE.z), -3)
+
+func upload() -> bool:
+	var cap := meta[0] + 96
+	initial = meta.duplicate()
+	var c := {}
+	var spans := {}
+	for k in range(1, meta.size()):
+		c[k] = meta[k]
+	for id in kinds.size():
+		var k := kinds[id]
+		var span: Vector2i = spans.get(k,Vector2i(id,id))
+		spans[k]=Vector2i(span.x,id+1)
+	kinds.resize(cap)
+	ids.resize(cap)
+	var v := PackedFloat32Array()
+	v.resize(cap * 3)
+	for a: PackedByteArray in [ids.to_byte_array(), v.to_byte_array(), v.to_byte_array(), cells.to_byte_array(), meta.to_byte_array(), ids.to_byte_array(), kinds.to_byte_array()]:
+		shared.append(rd.storage_buffer_create(a.size(), a))
+	var ok: bool = rules.prepare(rd, shared, SHAPE, PITCH, cap, {"counts":c, "has_elements":true, "kind_ranges":spans,"id_count":meta[0]})
+	rules.use_schedule = use_pages
+	check(ok, rules.error)
+	return ok
+
+func advance(count: int, command: Dictionary = {}) -> Dictionary:
+	for i in count:
+		tick += 1
+		rules.dispatch(command, tick, 1.0 / 120.0)
+	rd.submit()
+	rd.sync()
+	meta = rd.buffer_get_data(shared[4]).to_int32_array()
+	return rules.snapshot()
+
+func audit() -> void:
+	var occupancy := rd.buffer_get_data(shared[3]).to_int32_array()
+	var positions := rd.buffer_get_data(shared[0]).to_int32_array()
+	var materials := rd.buffer_get_data(shared[6]).to_int32_array()
+	var counted := PackedInt32Array()
+	counted.resize(32)
+	var actual := PackedByteArray()
+	actual.resize(meta[0])
+	for i in occupancy.size():
+		var raw := occupancy[i]
+		if raw <= 0:
+			check(raw in [0, -3], "Temporary ownership left in GPU occupancy")
+			continue
+		var id := raw - 1
+		check(id < meta[0] and positions[id] == i and actual[id] == 0, "Occupancy and particle ID must agree")
+		actual[id] = 1
+	for id in meta[0]:
+		if materials[id] == 0:
+			check(actual[id] == 0 and positions[id] == -1, "Retained mud donor must be dormant")
+			continue
+		check(actual[id] == 1, "A live material disappeared")
+		var k := materials[id]
+		counted[3 if k == 8 else k] += 1
+	for k in range(1, 21):
+		check(counted[k] == meta[k], "Material %d inventory differs from actual occupancy" % k)
+	rules.release()
+
+func field(spell: int, location: Vector3i, radius: float = 0.6) -> Dictionary:
+	return {"spell":spell, "cast_active":true, "field_point":point(location), "field_radius":radius, "field_strength":1.0}
+
+func phases() -> void:
+	fresh()
+	box(Vector3i(10, 1, 10), Vector3i(3, 2, 3), 2)
+	if not upload(): return
+	var cmd := field(2, Vector3i(11, 2, 11))
+	cmd.heat_delta = -100.0
+	var cold := advance(1, cmd)
+	check(meta[5] == 18 and cold.frozen == 18, "Cooling must freeze actual resident water")
+	cmd.heat_delta = 85.0
+	advance(1, cmd)
+	check(meta[2] == 18 and meta[5] == 0, "Frozen matter must remelt in place")
+	cmd.heat_delta = 290.0
+	advance(1, cmd)
+	check(meta[13] == 18, "Boiling must populate the steam material")
+	cmd = field(1, Vector3i(11, 2, 11))
+	cmd.condense = true
+	var recovered := advance(9, cmd)
+	check(recovered.steam_collected > 0 and recovered.air_collected == 0 and meta[2]+meta[13]==18, "Visible steam takes precedence over the climate reserve")
+	audit()
+
+func wetting() -> void:
+	fresh()
+	box(Vector3i(12, 1, 12), Vector3i(2, 1, 1), 1)
+	box(Vector3i(12, 1, 13), Vector3i.ONE, 2)
+	box(Vector3i(25, 1, 12), Vector3i.ONE, 14)
+	box(Vector3i(26, 1, 12), Vector3i.ONE, 2)
+	if not upload(): return
+	var wet := advance(72)
+	check(meta[16]==1 and meta[1]==1 and wet.mud_formed==1, "One supported grain must absorb exactly one adjacent donor")
+	check(wet.boiled > 0, "Molten rock exchanges heat with adjacent water")
+	var cmd := field(3, Vector3i(12, 1, 12), .20)
+	cmd.heat_delta = 200
+	var dry := advance(1, cmd)
+	check(dry.mud_dried==1 and meta[1]==2 and meta[2]+meta[5]+meta[13]+meta[16]==2, "Drying returns retained sand and water mass")
+	cmd = field(2, Vector3i(25, 1, 12), .6)
+	cmd.heat_delta = -1000
+	advance(1, cmd)
+	check(meta[14]==0 and meta[3]>0, "Cooling molten rock yields a real solid")
+	audit()
+
+func jet_and_wind() -> void:
+	fresh()
+	box(Vector3i(17,1,6),Vector3i(2,12,6),4)
+	box(Vector3i(17,1,15),Vector3i(2,12,6),4)
+	box(Vector3i(13,1,15),Vector3i(1,12,6),-3)
+	box(Vector3i(4,1,7),Vector3i(1,1,2),12)
+	if not upload(): return
+	var cmd := field(3,Vector3i(17,4,8),.4)
+	cmd.fire_jet=true
+	cmd.jet_direction=Vector3.RIGHT
+	cmd.jet_origin=point(Vector3i(5,3,8))
+	var jet := advance(12,cmd)
+	check(jet.jet_count>0 and jet.jet_positions.size()==jet.jet_count, "In-flight real packet positions must be available")
+	var burned := advance(130,cmd)
+	check(burned.jet_contacts>0 and (burned.charred>0 or burned.burning>0), "The transported jet must reach and ignite timber")
+	cmd.jet_origin=point(Vector3i(5,3,17))
+	advance(90,cmd)
+	var wood_at := rd.buffer_get_data(shared[3]).to_int32_array()
+	var kind_at := rd.buffer_get_data(shared[6]).to_int32_array()
+	for x in range(17,19):
+		for y in range(1,13):
+			for z in range(15,21):
+				var raw := wood_at[flat(Vector3i(x,y,z))]
+				check(raw>0 and kind_at[raw-1]==4, "The stone wall must stop a jet before it reaches covered wood")
+	var wind := field(4,Vector3i(5,1,7),1.5)
+	wind.wind_direction=Vector3.RIGHT
+	var off := advance(75,wind)
+	check(off.jet_count==0 and off.wind_moves>0 and meta[12]>=2, "Released jets expire, and wind moves live ash")
+	audit()
+
+func climate_and_support() -> void:
+	fresh()
+	box(Vector3i(12,9,9),Vector3i(2,1,1),4)
+	box(Vector3i(25,9,9),Vector3i(1,1,3),15)
+	box(Vector3i(24,1,9),Vector3i(1,9,3),-3)
+	box(Vector3i(34,1,11),Vector3i(2,1,2),2)
+	box(Vector3i(2,1,23),Vector3i(1,14,1),-3)
+	box(Vector3i(3,14,23),Vector3i(38,1,1),4)
+	if not upload(): return
+	var before := advance(1)
+	var cmd := field(1,Vector3i(5,6,6),.21)
+	cmd.condense=true
+	var gathered := advance(60,cmd)
+	check(gathered.air_collected>0 and gathered.air_water+gathered.air_collected==before.air_water, "Condensed droplets debit the coarse atmosphere")
+	check(gathered.support_falls>0, "Unsupported timber falls")
+	var vine := field(5,Vector3i(31,12,9),1.3)
+	var pulled := advance(60,vine)
+	check(pulled.vine_moves>0 and meta[15]==3, "Vine manipulation moves actual segments")
+	var water := field(1,Vector3i(35,8,11),1.2)
+	var liquid := advance(40,water)
+	check(liquid.water_field_moves>0 and meta[2]==4+liquid.air_collected, "Water manipulation lifts real liquid")
+	var occ := rd.buffer_get_data(shared[3]).to_int32_array()
+	for x in range(3,41):
+		check(occ[flat(Vector3i(x,14,23))]>0, "The whole connected timber span must remain anchored")
+	audit()
+
+func fire_and_shield() -> void:
+	fresh()
+	box(Vector3i(9,1,6),Vector3i(7,1,2),11)
+	box(Vector3i(9,1,15),Vector3i(7,1,2),11)
+	box(Vector3i(9,1,11),Vector3i(7,2,4),2)
+	box(Vector3i(28,1,6),Vector3i(1,6,4),-3)
+	box(Vector3i(29,1,6),Vector3i(1,3,4),4)
+	if not upload(): return
+	var heat := field(3,Vector3i(10,1,6),.40)
+	heat.heat_delta=118.0
+	advance(1,heat)
+	heat.field_point=point(Vector3i(10,1,15))
+	advance(1,heat)
+	heat.field_point=point(Vector3i(28,2,8))
+	heat.heat_incident=Vector3.RIGHT
+	heat.heat_delta=320
+	var ignition := advance(1,heat)
+	check(ignition.burning>0 and ignition.burn_positions.size()>0, "GPU burning fuel must expose current flame positions")
+	var cooled := advance(168)
+	var locations := rd.buffer_get_data(shared[0]).to_int32_array()
+	var mats := rd.buffer_get_data(shared[6]).to_int32_array()
+	var dry_survivors:=0
+	var wet_survivors:=0
+	for id in meta[0]:
+		if mats[id]==11:
+			var z:=int(locations[id]/SHAPE.x)%SHAPE.z
+			if z<10: dry_survivors+=1
+			if z>=15: wet_survivors+=1
+	check(dry_survivors<wet_survivors and cooled.ashed>0, "Adjacent water protects grass while dry fuel burns to ash")
+	check(meta[4]==12 and cooled.charred==0, "A directional brush cannot ignite wood behind an opaque wall")
+	audit()
+
+func across_id_pages() -> void:
+	fresh()
+	box(Vector3i(11,1,11),Vector3i.ONE,2)
+	# Separate touching water and lava by more than one page of stable IDs.
+	box(Vector3i(25,1,1),Vector3i(12,8,13),3)
+	box(Vector3i(12,1,11),Vector3i.ONE,14)
+	if not upload():return
+	var heated := advance(24)
+	check(heated.boiled>0, "A cold ID page must receive heat through its neighboring hot page")
+	check(meta[2]+meta[13]+meta[5]==1, "Inter-page heat transfer must conserve water")
+	audit()
+
+func _initialize() -> void:
+	rd=RenderingServer.create_local_rendering_device()
+	if rd==null:
+		push_error("Resident element checks require Vulkan")
+		quit(1)
+		return
+	for paged in [false,true]:
+		use_pages=paged
+		phases()
+		wetting()
+		jet_and_wind()
+		climate_and_support()
+		fire_and_shield()
+		across_id_pages()
+	for resource in shared: rd.free_rid(resource)
+	rd.free()
+	print("Resident GPU element regressions ", "FAILED" if failed else "passed", " (phases, sand/water mass, jet shielding, wet/dry fuel, climate, support, wind/vine/water fields).")
+	quit(int(failed))

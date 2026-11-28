@@ -1,0 +1,15 @@
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) buffer Positions { int pos[]; };
+layout(set=0,binding=1,std430) buffer Velocities { float velocity[]; };
+layout(set=0,binding=2,std430) buffer Travels { float travel[]; };
+layout(set=0,binding=3,std430) buffer Occupancy { int cell[]; };
+layout(set=0,binding=4,std430) buffer Inventory { uint meta[]; };
+layout(set=0,binding=5,std430) buffer Previous { int previous[]; };
+layout(set=0,binding=6,std430) buffer Materials { uint kind[]; };
+layout(set=0,binding=7,std430) readonly buffer Input { int input_words[]; };
+layout(set=0,binding=8,std430) buffer State { int s[]; };
+layout(set=0,binding=9,std430) buffer Scratch { int scratch_words[]; };
+layout(push_constant,std430) uniform Params { ivec4 size_phase; ivec4 clock_span; vec4 scale_dt; } pc;
+
+#define GRID_SIZE pc.size_phase.xyz
+#define STORAGE_WRITE

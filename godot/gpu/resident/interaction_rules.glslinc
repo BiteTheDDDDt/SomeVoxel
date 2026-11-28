@@ -1,0 +1,131 @@
+void action() {
+    int seq=input_words[15], act=input_words[14];
+    if(seq<=0 || seq==s[LAST_ACTION] || act==0)return;
+    s[LAST_ACTION]=seq;s[ACTION_RESULT]=0;
+    if(meta.length()>30 && meta[30]==uint(seq))return;
+    vec3 point=input_vec(16),dir=input_vec(19);
+    float radius=clamp(intBitsToFloat(input_words[22]),h(),.85);
+    float power=clamp(intBitsToFloat(input_words[23]),0.,1.);
+    // The standalone legacy protocol stores its hidden donors in a point
+    // payload. Full worlds have a rigid-volume solver and must respect its
+    // rejected pressure casts (insufficient mass or an obstructed footprint).
+    if(act==1 && meta.length()<=8)compact(point,radius);
+    if(act==2) unpack(vec3(0));
+    if(act==3 && s[PACK_MASS]==0 && length(dir)>.001){
+        s[FREE_FINE]=0;s[FREE_BLOCK]=0;s[FREE_COUNT]=0;s[FREE_PREP]=1;s[FREE_UNTIL]=0;
+    }
+    if(act==3 && s[PACK_MASS]>0 && length(dir)>.001) {
+        float base=17.5*sqrt(intBitsToFloat(input_words[85])*intBitsToFloat(input_words[79]));
+        float speed=charge_speed(base/(1.25*sqrt(1.+base*base/(32.4*32.4))),float(s[PACK_MASS])*1600.*h()*h()*h());
+        store_vec(IMPULSE,aimed_velocity(center(pos[s[PACK_ID]-1]),state_vec(IMPULSE),dir,speed,3.));
+        int root=s[PACK_ID]-1;set_motion(root,vec3(0));s[FLYING]=1;s[ACTION_RESULT]=3;
+    }
+    if(act==4){fracture(point,min(radius,.45),length(dir)>.001?normalize(dir)*(1.+power*3.):vec3(0,1,0));s[ACTION_RESULT]=4;}
+    if(act==5)launch_form(dir,power);
+    if(act==6){
+        if(fresh_aim()){if(s[190]==0)return;dir=state_vec(191)-point;}
+        start_wave(point,dir,radius,intBitsToFloat(input_words[23]));
+    }
+}
+void advance_projectile() {
+    if(s[FLYING]==0 || s[PACK_MASS]==0)return;
+    int root=s[PACK_ID]-1,start=pos[root];vec3 v=state_vec(IMPULSE);
+    v.y-=3.*pc.scale_dt.y;store_vec(IMPULSE,v);
+    vec3 offset=vec3(travel[3*root],travel[3*root+1],travel[3*root+2]);
+    vec3 step_v=v*pc.scale_dt.y;
+    int parts=max(1,int(ceil(length(step_v)/(h()*.4))));
+    for(int j=0;j<parts;++j) {
+        offset+=step_v/float(parts);
+        for(int axis=0;axis<3;++axis) {
+            if(abs(offset[axis])<.5*h())continue;
+            int direction=offset[axis]>0.?1:-1;
+            ivec3 next=xyz(pos[root]);next[axis]+=direction;
+            int raw=inside(next)?read_cell(flat_cell(next)):-3;
+            uint k=material(raw);
+            if(raw<0 || (k>=3u && k!=11u && k!=13u)) {
+                s[CONTACTS]++;s[FLYING]=0;
+                if(inside(next) && (raw>0 || raw==-3))fracture(center(flat_cell(next)),.26,normalize(v)*2.4);
+                unpack(v*.12);return;
+            }
+            if(!swap_with_target(root,flat_cell(next))){
+                previous[root]=start;
+                for(int a=0;a<3;++a)travel[3*root+a]=offset[a];
+                return;
+            }
+            offset[axis]-=float(direction)*h();
+        }
+    }
+    previous[root]=start;
+    for(int a=0;a<3;++a)travel[3*root+a]=offset[a];
+}
+void flow(int id,int phase) {
+    if(id>=min(pc.clock_span.y,int(meta[0])))return;
+    if(kind[id]!=2u || pos[id]<0)return;
+    if(member(id) || velocity[3*id+1]>.12 || abs(velocity[3*id])+abs(velocity[3*id+2])>.25)return;
+    int at=pos[id];ivec3 p=xyz(at);
+    if(phase==8)previous[id]=at;
+    if(phase==8 || phase==9) {
+        int parity=(phase-8+(tick()&1))&1;
+        int dy=(p.y&1)==parity?1:-1;
+        ivec3 next=p+ivec3(0,dy,0);if(!inside(next))return;
+        int dest=flat_cell(next),raw=read_cell(dest);
+        if(dy==-1 && raw==0 && swap_with_target(id,dest))atomicAdd(s[WATER_MOVES],1);
+        if(dy==1 && raw>0 && kind[raw-1]==1u && !member(raw-1) && swap_with_target(id,dest))atomicAdd(s[SWAPS],1);
+        return;
+    }
+    if((p.y&1)!=(tick()&1))return;
+    int group=(tick()/2)%8, axis=(group&1)==0?0:2;
+    int parity=(group>>1)&1, dir=(group&4)==0?1:-1;
+    if((p[axis]&1)!=parity)return;
+    ivec3 next=p;next[axis]+=dir;if(!inside(next))return;
+    int dst=flat_cell(next);if(read_cell(dst)!=0)return;
+    ivec3 below=p-ivec3(0,1,0), drop=next-ivec3(0,1,0),above=p+ivec3(0,1,0);
+    bool supported=!inside(below) || read_cell(flat_cell(below))!=0;
+    bool drain=inside(drop) && read_cell(flat_cell(drop))==0;
+    bool head=inside(above) && water(read_cell(flat_cell(above)));
+    if(supported && (drain || head) && swap_with_target(id,dst))atomicAdd(s[WATER_MOVES],1);
+}
+int trace(vec3 o,vec3 d,float extent,bool liquids,bool launch_ray,out vec3 point,out vec3 normal) {
+    point=o;normal=vec3(0);
+    if(length(d)<.00001 || extent<=0.)return 0;
+    d=normalize(d);
+    vec3 safe=vec3(abs(d.x)<1e-8?1e-8:d.x,abs(d.y)<1e-8?1e-8:d.y,abs(d.z)<1e-8?1e-8:d.z);
+    vec3 lo=(vec3(0)-o)/safe,hi=(vec3(dims())*h()-o)/safe;
+    vec3 near_v=min(lo,hi), far_v=max(lo,hi);
+    float start=max(0.,max(near_v.x,max(near_v.y,near_v.z)));
+    float end=min(extent,min(far_v.x,min(far_v.y,far_v.z)));
+    if(end<start)return 0;
+    float time=start+.00001;
+    ivec3 p=clamp(ivec3(floor((o+d*time)/h())),ivec3(0),dims()-1),dir=ivec3(sign(d));
+    vec3 step_time=vec3(h())/abs(safe);
+    vec3 next=(vec3(p)+max(vec3(dir),vec3(0)))*h();
+    next=(next-o)/safe;
+    for(int a=0;a<3;++a)if(dir[a]==0)next[a]=1e20;
+    for(int it=0;it<dims().x+dims().y+dims().z+3 && inside(p) && time<=end;++it) {
+        int raw=read_cell(flat_cell(p));
+        bool self=launch_ray && raw>0 && (raw==s[PACK_ID] || raw==s[160]);
+        if(raw!=0 && raw!=BODY && !self && (liquids || !water(raw)) && ((!launch_ray && input_words[80]==0) || raw<=0 || !member(raw-1))) {
+            point=o+d*(time+.0001);return int(material(raw));
+        }
+        int a=next.x<=next.y && next.x<=next.z?0:(next.y<=next.z?1:2);
+        time=next[a];next[a]+=step_time[a];p[a]+=dir[a];normal=vec3(0);normal[a]=-float(dir[a]);
+    }
+    point=o+d*extent;return 0;
+}
+void raycast() {
+    vec3 point,normal;
+    int k=0;
+    if(input_words[5]!=0) {
+        k=trace(input_vec(6),input_vec(9),intBitsToFloat(input_words[12]),input_words[13]==0,false,point,normal);
+        store_vec(RAY_POS,point);store_vec(RAY_NORMAL,normal);
+    }
+    s[RAY_HIT]=k!=0?1:0;s[RAY_KIND]=k;
+    int count=clamp(input_words[24],0,6);
+    s[56]=count;
+    for(int i=0;i<count;i++) {
+        int a=25+i*7;
+        k=trace(input_vec(a),input_vec(a+3),intBitsToFloat(input_words[a+6]),false,false,point,normal);
+        s[57+i]=floatBitsToInt(k!=0?distance(point,input_vec(a)):-1.);
+    }
+}
+int invocation(){return int(gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*gl_WorkGroupSize.x);}
