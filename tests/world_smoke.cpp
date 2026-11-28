@@ -148,8 +148,9 @@ static bool loaded_sand_fractures(somevoxel::World &world) {
     if (!world.load_boxes(layout, std::size(layout))) return false;
     const float pitch = world.status().cell_size;
     const float mass = World::packed_particle_mass(2);
+    // A two-cell projectile needs more than 22.7 m/s to break against stone at 1 cm.
     const auto id = world.spawn_packed_particle({52.f * pitch, 15.f * pitch, 60.f * pitch},
-        2, {mass * 22.f, 0.f, 0.f});
+        2, {mass * 24.f, 0.f, 0.f});
     if (!id) return false;
     const auto before = world.status();
     for (int i = 0; i < 24; ++i) world.step();
@@ -173,7 +174,8 @@ static bool loaded_sand_compacts(somevoxel::World &world) {
     for (const bool strong : {false, true}) {
         if (!world.load_boxes(layout, std::size(layout))) return false;
         const float speed = strong ? 22.f : 2.f;
-        if (!world.spawn_packed_particle({58.5f * pitch, 5.f * pitch, 61.f * pitch},
+        // Launch one cell above the floor so the first impact tests the stated speeds.
+        if (!world.spawn_packed_particle({58.5f * pitch, 6.f * pitch, 61.f * pitch},
                 2, {mass * speed, 0.f, 0.f})) return false;
         const auto before = world.status();
         world.step();
@@ -388,7 +390,8 @@ static bool sand_cast_strength(somevoxel::World &world) {
     const int32_t layout[] = {60, 35, 60, 61, 36, 61, World::Sand};
     const float pitch = world.status().cell_size;
     const Vec3 source = Vec3(60.5f, 35.5f, 60.5f) * pitch;
-    const Vec3 focus = source + Vec3(0.4f, 0, 0);
+    // Measure the approach before the strongest formed grain has settled at its target.
+    const Vec3 focus = source + Vec3(0.2f, 0, 0);
     for (const bool shaped : {false, true}) {
         float previous_travel = 0.f;
         for (const float strength : {1.f, 5.f, 10.f}) {
@@ -396,7 +399,7 @@ static bool sand_cast_strength(somevoxel::World &world) {
             world.set_cast_profile(1.f, strength);
             if (shaped) world.set_particle_form(focus, {0, 0, 1}, World::Sand, 1, 2.4f, strength);
             else world.set_field(focus, true);
-            for (int tick = 0; tick < 6; ++tick) world.step();
+            for (int tick = 0; tick < 3; ++tick) world.step();
             const auto state = shaped ? world.particle_form_throw() : world.free_sand_throw(focus);
             if (state.count != 1) return false;
             const float travel = state.position.x - source.x;
