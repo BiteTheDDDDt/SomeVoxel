@@ -4,6 +4,8 @@ The scale, rate and SomeAvatar replays exercise the production solver. The CPU t
 
 [Follow-up experiments on rate, CPU reconstruction and numeric precision](performance_precision.md)
 
+[SomeAvatar 0.21.29 architecture experiments on two five-million-grain maps](architecture_selection.md)
+
 ### Single-world scale and contact replay
 
 Build `somevoxel_scale_bench` in Release with `SOMEVOXEL_BUILD_EXPERIMENTS=ON`. Each invocation runs a one-sand-worker reference followed by the requested number of fresh-world replays at the selected worker limit. Water uses the same build setting throughout.
