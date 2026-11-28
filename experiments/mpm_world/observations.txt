@@ -1,0 +1,22 @@
+2cm 1sub, ticks 25-32, 16 samples; synchronized wall P50/P95 ms [22.88, 34.17]; CUDA P50/P95 ms [22.76, 33.91]; mean wall by pass [28.47, 22.55]
+  stage medians ms {'clear': 0.385, 'p2g': 19.506, 'grid': 0.171, 'g2p_with_copy': 1.744, 'terrain': 0.95}
+  active nodes 434,475; unique cells 1,801,048; occupied IoU 0.334460; same ID cell 0.000749; center error 280.39mm; paired error mean/P95 mm [428.77, 705.97]; velocity mean/P95 m/s [0.871, 1.641]
+  tick 48: active nodes 164,255, IoU 0.060623, same ID 0.000020, center error 1197.46 mm, paired mean/P95 [1357.41, 2009.5] mm
+  tick 64: active nodes 130,067, IoU 0.019192, same ID 0.000002, center error 2107.54 mm, paired mean/P95 [2216.5, 3119.7] mm
+  max mass error 2.64e-05; array payload 694.2 MiB
+2cm 2sub, ticks 25-32, 16 samples; synchronized wall P50/P95 ms [44.89, 46.69]; CUDA P50/P95 ms [44.77, 46.06]; mean wall by pass [44.64, 44.84]
+  stage medians ms {'clear': 0.691, 'p2g': 38.479, 'grid': 0.331, 'g2p_with_copy': 3.46, 'terrain': 1.72}
+  active nodes 416,177; unique cells 1,797,237; occupied IoU 0.333532; same ID cell 0.000770; center error 275.82mm; paired error mean/P95 mm [425.26, 701.85]; velocity mean/P95 m/s [0.903, 1.653]
+  max mass error 7.986e-08; array payload 694.2 MiB
+2cm 8sub, ticks 25-32, 8 samples; synchronized wall P50/P95 ms [173.66, 178.45]; CUDA P50/P95 ms [173.54, 178.17]; mean wall by pass [173.86]
+  stage medians ms {'clear': 2.155, 'p2g': 151.614, 'grid': 1.287, 'g2p_with_copy': 12.917, 'terrain': 5.586}
+  active nodes 403,394; unique cells 1,810,610; occupied IoU 0.335818; same ID cell 0.000777; center error 272.70mm; paired error mean/P95 mm [422.88, 698.93]; velocity mean/P95 m/s [0.929, 1.667]
+  max mass error 7.799e-08; array payload 694.2 MiB
+4cm 1sub, ticks 25-32, 16 samples; synchronized wall P50/P95 ms [22.34, 69.96]; CUDA P50/P95 ms [22.27, 69.73]; mean wall by pass [38.31, 36.67]
+  stage medians ms {'clear': 0.065, 'p2g': 20.369, 'grid': 0.025, 'g2p_with_copy': 1.217, 'terrain': 0.641}
+  active nodes 65,747; unique cells 1,800,855; occupied IoU 0.334408; same ID cell 0.000658; center error 280.35mm; paired error mean/P95 mm [428.51, 704.98]; velocity mean/P95 m/s [0.871, 1.627]
+  max mass error 8.986e-07; array payload 559.2 MiB
+4cm 2sub, ticks 25-32, 16 samples; synchronized wall P50/P95 ms [44.4, 45.56]; CUDA P50/P95 ms [44.23, 45.47]; mean wall by pass [44.8, 43.44]
+  stage medians ms {'clear': 0.092, 'p2g': 39.486, 'grid': 0.049, 'g2p_with_copy': 2.474, 'terrain': 1.261}
+  active nodes 64,091; unique cells 1,794,385; occupied IoU 0.333002; same ID cell 0.000653; center error 275.87mm; paired error mean/P95 mm [425.09, 701.0]; velocity mean/P95 m/s [0.903, 1.639]
+  max mass error 9.365e-07; array payload 559.2 MiB
