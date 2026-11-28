@@ -18,17 +18,16 @@ uint shade_key(uint id) {
     id^=id>>16u; id*=0x7feb352du; id^=id>>15u; id*=0x846ca68bu;
     return (id^(id>>16u))&15u;
 }
-bool exposed(int p,int old) {
-    if (old!=p) return true;
+bool exposed(int p) {
     int nx=pc.shape.x,nz=pc.shape.z,layer=nx*nz,row=p/nx;
     ivec3 q=ivec3(p%nx,row/nz,row%nz);
     if (any(equal(q,ivec3(0))) || any(equal(q,pc.shape.xyz-1))) return true;
     int steps[6]=int[6](1,-1,nx,-nx,layer,-layer);
     for (int k=0;k<6;k++) {
         int peer=cell[p+steps[k]];
-        // The body proxy has no voxel mesh. Moving neighbours can uncover a face
-        // during interpolation even if the end-of-step cell is already occupied.
-        if (peer==0 || peer == -7 || (peer>0 && previous[peer-1]!=p+steps[k])) return true;
+        // The renderer draws current cell centres. Positive IDs are opaque cubes;
+        // -3 is the static scenery mesh. Air and undrawn proxies expose a face.
+        if (peer<=0 && peer!=-3) return true;
     }
     return false;
 }
@@ -47,16 +46,18 @@ void main() {
     }
     if(lane==0u) n=0u;
     barrier();
-    bool live=false; int p=-1,old=-1; uint material=0u, slot=0u;
+    bool live=false; int p=-1; uint material=0u, slot=0u;
     if(id<meta[0] && id<uint(pc.draw.z)) {
-        p=pos[id]; old=previous[id]; material=kind[id];
-        live=p>=0 && material>0u && exposed(p,old);
+        p=pos[id]; material=kind[id];
+        // A compacted projectile protrudes beyond its single occupancy cell.
+        live=p>=0 && material>0u && (material==6u || exposed(p));
     }
     if(live) slot=atomicAdd(n,1u);
     barrier();
     if(lane==0u && n>0u) base=atomicAdd(visible_count,n);
     barrier();
     if(live) {
+        int old=previous[id];
         uint a=uint(p)|(material<<28u);
         uint b=uint(old<0 ? p : old)|(shade_key(id)<<28u);
         write_slot(base+slot,uvec4(a&65535u,a>>16u,b&65535u,b>>16u));
