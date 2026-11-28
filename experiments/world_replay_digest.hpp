@@ -30,6 +30,20 @@ class WorldReplayDigest {
     }
 
 public:
+    // Supplies stable IDs and cell occupancy to offline model comparisons.
+    // Alternative solvers can compare occupied cells even when their IDs differ.
+    template <typename Visit>
+    static void visit_loose_sand(const World &w, Visit visit) {
+        constexpr std::array<Cell, 6> faces{{{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}}};
+        for (const auto &grain : w.grains) {
+            const auto cell = w.decode(grain.position);
+            const bool touches_water = std::any_of(faces.begin(), faces.end(), [&](Cell face) {
+                return w.kind_at(cell + face) == World::Water;
+            });
+            visit(grain.position, grain.velocity, touches_water);
+        }
+    }
+
     uint64_t checkpoint(const World &w) {
         add(w.tick);
         const auto add_records = [&](const auto &particles) {
