@@ -8,9 +8,9 @@
 namespace somevoxel {
 
 // Zero-filled pages for fields that only touch a subset of the lattice.
-template <typename Value, size_t Length, bool ReclaimEmpty = false>
+template <typename Value, size_t Length, bool ReclaimEmpty = false, size_t PageSize = 4096 / sizeof(Value)>
 class PagedField {
-    static constexpr size_t page_size = 4096 / sizeof(Value);
+    static constexpr size_t page_size = PageSize;
     static constexpr size_t page_count = (Length + page_size - 1) / page_size;
 
     struct Page {
@@ -32,9 +32,15 @@ public:
     }
 
     Value get(size_t index) const {
-        if (pages.empty()) return {};
+        const Value *data = page_data(index);
+        return data ? *data : Value{};
+    }
+
+    // Contiguous through the end of this page. Absent pages read as zero.
+    const Value *page_data(size_t index) const {
+        if (pages.empty()) return nullptr;
         const auto &page = pages[index / page_size];
-        return page ? page->values[index % page_size] : Value{};
+        return page ? page->values.data() + index % page_size : nullptr;
     }
 
     void set(size_t index, Value value) {

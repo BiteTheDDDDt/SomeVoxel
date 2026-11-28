@@ -159,7 +159,7 @@ private:
     }
 
     void set_form_voxel(int i, bool formed) {
-        Voxel &cell = voxels[i];
+        Voxel &cell = voxels.edit(i);
         cell.formed = formed;
         if (formed && cell.kind == Sand) settled_sand_chunks[chunk_at(decode(i))] = false;
         if (cell.kind != Water) return;

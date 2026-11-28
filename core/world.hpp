@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -17,6 +18,8 @@
 #include <optional>
 #include "types.hpp"
 #include "detail/paged_field.hpp"
+#include "detail/row_masks.hpp"
+#include "detail/voxel_grid.hpp"
 // Direct engine builds can reuse the simulation worker configuration.
 #ifndef SOMEVOXEL_PARALLEL_SAND_WORKERS
 #ifdef SOMEVOXEL_PARALLEL_WATER_WORKERS
@@ -32,24 +35,24 @@
 namespace somevoxel {
 
 namespace detail {
-// Use successive required rebuilds to compare backends. The first run on
-// each side warms allocations and device pipelines before measuring costs.
-class WaterHeadSelection {
+// Compare two implementations on successive jobs. Discard each first run
+// so thread creation, allocations and device warmup do not choose a backend.
+class BackendTiming {
     static constexpr int probes = 8, reuse = 96;
     int probe = 0, remaining = 0;
     int64_t initial_cells = 0, initial_height = 0, initial_topology = 0;
     std::array<std::array<int64_t, 3>, 2> samples{};
-    bool prefer_gpu = false;
+    bool prefer_alternative = false;
 
 public:
-    bool choose_gpu(int64_t cells, int height, int64_t topology) {
+    bool use_alternative(int64_t cells, int height, int64_t topology) {
         if (probe == probes) {
             const bool changed = std::abs(cells - initial_cells) * 2 > initial_cells ||
                 std::abs(height - initial_height) * 2 > initial_height ||
                 topology - initial_topology > initial_cells;
             if (remaining > 0 && (remaining > reuse - 16 || !changed)) {
                 --remaining;
-                return prefer_gpu;
+                return prefer_alternative;
             }
             probe = 0;
         }
@@ -61,18 +64,20 @@ public:
         return (probe & 1) != 0;
     }
 
-    void measured(int64_t microseconds) {
+    bool sampling() const { return probe < probes; }
+
+    void measured(int64_t duration) {
         if (probe == probes) return;
-        if (probe >= 2) samples[probe % 2][(probe - 2) / 2] = microseconds;
+        if (probe >= 2) samples[probe % 2][(probe - 2) / 2] = duration;
         if (++probe == probes) {
             for (auto &costs : samples) std::sort(costs.begin(), costs.end());
-            prefer_gpu = samples[1][1] < samples[0][1];
+            prefer_alternative = samples[1][1] < samples[0][1];
             remaining = reuse;
         }
     }
 
-    void gpu_failed() {
-        prefer_gpu = false;
+    void reject_alternative() {
+        prefer_alternative = false;
         probe = probes;
         remaining = reuse;
     }
@@ -81,6 +86,7 @@ public:
 
 class World {
     friend class WorldPresentation;
+    friend class WorldReplayDigest;
 #ifdef SOMEVOXEL_EXPERIMENTAL_SWEEP_REPLAY
     friend class SweepReplay;
     struct SweepCandidate {
@@ -110,13 +116,30 @@ class World {
 #ifndef SOMEVOXEL_REFINEMENT
 #define SOMEVOXEL_REFINEMENT 4
 #endif
+#ifndef SOMEVOXEL_LAYOUT_X
+#define SOMEVOXEL_LAYOUT_X 72
+#endif
+#ifndef SOMEVOXEL_LAYOUT_Y
+#define SOMEVOXEL_LAYOUT_Y 36
+#endif
+#ifndef SOMEVOXEL_LAYOUT_Z
+#define SOMEVOXEL_LAYOUT_Z 56
+#endif
     static constexpr int refinement = SOMEVOXEL_REFINEMENT;
     static constexpr int block = 8;
-    static constexpr int nx = 72 * refinement, ny = 36 * refinement, nz = 56 * refinement;
+    static_assert(refinement > 0 && SOMEVOXEL_LAYOUT_X > 0 && SOMEVOXEL_LAYOUT_Y > 0 && SOMEVOXEL_LAYOUT_Z > 0,
+        "Layout dimensions and refinement must be positive");
+    static constexpr int64_t wide_x = int64_t(SOMEVOXEL_LAYOUT_X) * refinement;
+    static constexpr int64_t wide_y = int64_t(SOMEVOXEL_LAYOUT_Y) * refinement;
+    static constexpr int64_t wide_z = int64_t(SOMEVOXEL_LAYOUT_Z) * refinement;
+    static_assert(wide_x <= std::numeric_limits<int>::max() / wide_y / wide_z,
+        "World exceeds the signed flat cell-index limit");
+    static_assert(wide_y <= 65535, "World height exceeds the liquid head representation");
+    static_assert(wide_x % block == 0 && wide_z % block == 0, "World X and Z dimensions must align to 8 cells");
+    static constexpr int nx = int(wide_x), ny = int(wide_y), nz = int(wide_z);
     static constexpr int slice = nx * nz;
     static constexpr int bx = nx / block, by = (ny + block - 1) / block, bz = nz / block;
     static constexpr int chunk_count = bx * by * bz;
-    static_assert(nx % block == 0 && nz % block == 0);
     static constexpr double layout_cell_size = 0.18;
     static constexpr float scale = float(layout_cell_size) / refinement;
     static constexpr int reference_hz = 30 * refinement;
@@ -163,30 +186,33 @@ private:
 #ifdef SOMEVOXEL_WIDE_GRID
     static constexpr uint32_t voxel_stamp_max = std::numeric_limits<uint32_t>::max();
     using SupportStamp = uint32_t;
-    struct Voxel {
-        Kind kind = Empty;
-        bool formed = false;
-        bool liquid_moving = false;
-        uint32_t stamp = 0;
-        int occupant = -1;
-
-        Voxel() = default;
-        Voxel(Kind material, uint32_t updated, int id) : kind(material), stamp(updated), occupant(id) {}
-    };
-    static_assert(sizeof(Voxel) == 12);
 #else
     static constexpr int voxel_stamp_bits = 25;
     static constexpr uint32_t voxel_stamp_max = (1u << voxel_stamp_bits) - 1;
     using SupportStamp = uint16_t;
+#endif
     struct Voxel {
+#ifdef SOMEVOXEL_WIDE_GRID
+        Kind kind;
+        bool formed, liquid_moving;
+        uint32_t stamp;
+#else
         Kind kind : 5;
         uint32_t formed : 1, liquid_moving : 1, stamp : voxel_stamp_bits;
+#endif
         int occupant;
 
         Voxel() : Voxel(Empty, 0, -1) {}
         Voxel(Kind material, uint32_t updated, int id) :
             kind(material), formed(false), liquid_moving(false), stamp(updated), occupant(id) {}
+        bool operator==(const Voxel &v) const {
+            return kind == v.kind && formed == v.formed && liquid_moving == v.liquid_moving &&
+                stamp == v.stamp && occupant == v.occupant;
+        }
     };
+#ifdef SOMEVOXEL_WIDE_GRID
+    static_assert(sizeof(Voxel) == 12);
+#else
     static_assert(sizeof(Voxel) == 8);
 #endif
     struct Grain {
@@ -230,17 +256,23 @@ private:
         float ground_retention;
         bool granular_repose = true;
     };
-    std::vector<Voxel> voxels = std::vector<Voxel>(nx * ny * nz);
+    // Large physical extents need paging at coarse cell sizes too. Keep the
+    // original small-map layout below the standard two-centimetre world volume.
+    static constexpr bool paged_voxels = refinement >= 9 || size_t(nx) * ny * nz >= 105815808;
+    detail::VoxelGrid<Voxel, size_t(nx) * ny * nz, paged_voxels> voxels;
     // One bit per moving material. Each byte describes an eight-cell X row.
-    std::vector<uint8_t> mobile_rows = std::vector<uint8_t>(nx * ny * nz / block);
+    static constexpr size_t row_count = size_t(nx) * ny * nz / block;
+    static constexpr bool paged_row_masks = paged_voxels;
+    using MaterialRows = RowMasks<row_count, block * bx, paged_row_masks>;
+    MaterialRows mobile_rows;
     // Eight adjacent X rows in Z share one summary byte at each Y layer.
-    std::vector<uint8_t> mobile_row_groups = std::vector<uint8_t>(size_t(ny) * bx * bz);
-    std::vector<uint8_t> bulk_water_rows = std::vector<uint8_t>(nx * ny * nz / block);
+    RowMasks<size_t(ny) * bx * bz, block * bx, paged_row_masks> mobile_row_groups;
+    MaterialRows bulk_water_rows;
     // Includes moving and formed water. One count covers an 8-cubed chunk.
     std::vector<uint16_t> water_chunk_counts = std::vector<uint16_t>(chunk_count);
     std::vector<uint16_t> sand_chunk_counts = std::vector<uint16_t>(chunk_count);
-    // One bit per loose-sand cell. Allocate eight Y layers at a time as sand rises.
-    std::vector<uint8_t> sand_rows;
+    // Dense sand masks grow by eight Y layers. Fine grids allocate occupied bands.
+    RowMasks<row_count, block * bx, paged_row_masks, slice> sand_rows;
     uint32_t sand_occupancy_revision = 0;
     std::vector<uint8_t> settled_sand_chunks = std::vector<uint8_t>(chunk_count);
     std::vector<Grain> grains;
@@ -282,15 +314,28 @@ private:
     // update the same word, even when the world width is not a multiple of 32.
     class ChunkActivity {
         static constexpr int words_per_row = (bx + 31) / 32;
+        static constexpr int z_words = (bz + 31) / 32, y_words = (by + 31) / 32;
         std::vector<uint32_t> rows = std::vector<uint32_t>(size_t(by) * bz * words_per_row);
+        // Head workers own disjoint Z rows but can publish into the same directory word.
+        std::vector<std::atomic<uint32_t>> directory = std::vector<std::atomic<uint32_t>>(y_words + by * z_words);
 
     public:
-        static constexpr int row_words = words_per_row;
-        static constexpr size_t bytes = size_t(by) * bz * words_per_row * sizeof(uint32_t);
+        static constexpr size_t bytes = size_t(by) * bz * words_per_row * sizeof(uint32_t) +
+            (y_words + by * z_words) * sizeof(std::atomic<uint32_t>);
+        ChunkActivity() {
+            for (auto &word : directory) word.store(0, std::memory_order_relaxed);
+        }
 
         void set(I3 chunk) {
             auto &row = rows[(chunk.y * bz + chunk.z) * words_per_row + chunk.x / 32];
             const uint32_t flag = uint32_t(1) << (chunk.x % 32);
+            if (!row) {
+                auto &z = directory[y_words + chunk.y * z_words + chunk.z / 32];
+                const uint32_t z_bit = uint32_t(1) << (chunk.z % 32);
+                if (!(z.load(std::memory_order_relaxed) & z_bit) && !z.fetch_or(z_bit, std::memory_order_relaxed)) {
+                    directory[chunk.y / 32].fetch_or(uint32_t(1) << (chunk.y % 32), std::memory_order_relaxed);
+                }
+            }
             if (!(row & flag)) row |= flag;
         }
 
@@ -304,21 +349,18 @@ private:
             return rows[(y * bz + z) * words_per_row + index];
         }
 
-        void clear() { std::fill(rows.begin(), rows.end(), 0); }
+        int next_slab(int first) const;
+        void collect(int y, bool reverse_x, bool reverse_z, std::vector<I3> &out) const;
+        void clear();
 
-        void set_all() {
-            std::fill(rows.begin(), rows.end(), ~uint32_t(0));
-            if constexpr (bx % 32 != 0) {
-                for (size_t i = words_per_row - 1; i < rows.size(); i += words_per_row)
-                    rows[i] = (uint32_t(1) << (bx % 32)) - 1;
-            }
-        }
-
-        void swap(ChunkActivity &other) { rows.swap(other.rows); }
+        void swap(ChunkActivity &other) { rows.swap(other.rows); directory.swap(other.directory); }
     };
     ChunkActivity awake, next_awake;
-    std::array<bool, patch_x * patch_z> water_dirty{};
-    std::array<bool, stone_patch_x * stone_patch_z> stone_dirty{};
+    std::vector<I3> slab_chunks;
+    std::vector<uint8_t> water_dirty = std::vector<uint8_t>(size_t(patch_x) * patch_z);
+    std::vector<uint8_t> stone_dirty = std::vector<uint8_t>(size_t(stone_patch_x) * stone_patch_z);
+    // The Godot presenter enables these exclusive height bounds on map load.
+    std::vector<uint16_t> stone_patch_heights;
     bool track_water_patches = true;
     uint32_t tick = 0;
     uint32_t voxel_stamp = 0;
@@ -326,6 +368,8 @@ private:
     bool pulling = false;
     float cast_radius_scale = 1.f;
     float cast_strength = 1.f;
+    float unit_sand_spring = free_pull_stiffness;
+    float unit_sand_damping = free_pull_damping;
     float charge_gather = 0.f;
     bool water_tick = true;
     int stone_version = 0;
@@ -368,11 +412,7 @@ private:
 
     void set_sand_occupancy(int index, bool occupied) {
         const int row = index / block;
-        if (size_t(row) >= sand_rows.size())
-            sand_rows.resize(std::min((row / slice + 1) * slice, slice * ny / block));
-        const unsigned bit = 1u << (index % block);
-        if (occupied) sand_rows[row] |= uint8_t(bit);
-        else sand_rows[row] &= uint8_t(~bit);
+        sand_rows.set_bit(row, uint8_t(1u << (index % block)), occupied);
         ++sand_occupancy_revision;
     }
 
@@ -380,13 +420,13 @@ private:
         constexpr int layer = slice / block;
         if (!origin.y || origin.y + 1 == ny || !origin.z || origin.z + 1 == nz ||
                 size_t(row + layer) >= sand_rows.size()) return 0;
-        const uint8_t *bits = sand_rows.data() + row;
-        const unsigned center = bits[0];
+        const unsigned center = sand_rows[row];
         if (!center) return 0;
-        const unsigned shared = center & bits[-layer] & bits[layer] & bits[-bx] & bits[bx];
+        const unsigned shared = center & sand_rows[row - layer] & sand_rows[row + layer] &
+            sand_rows[row - bx] & sand_rows[row + bx];
         if (!shared) return 0;
-        const unsigned left = (center << 1) | (origin.x ? bits[-1] >> (block - 1) : 0);
-        const unsigned right = (center >> 1) | (origin.x + block < nx ? bits[1] << (block - 1) : 0);
+        const unsigned left = (center << 1) | (origin.x ? sand_rows[row - 1] >> (block - 1) : 0);
+        const unsigned right = (center >> 1) | (origin.x + block < nx ? sand_rows[row + 1] << (block - 1) : 0);
         return shared & left & right;
     }
 
@@ -475,19 +515,14 @@ private:
         ++elements_version;
     }
     bool mobile_at(int i) const { return (mobile_rows[i / block] & (1u << (i % block))) != 0; }
-    void set_mobile(int i, bool mobile) {
-        const auto bit = uint8_t(1u << (i % block));
-        const int row = i / block;
-        auto &cells = mobile_rows[row];
-        const bool was_empty = cells == 0;
-        if (mobile) cells |= bit;
-        else cells &= uint8_t(~bit);
-        if (was_empty == (cells == 0)) return;
+    void set_mobile_mask(int row, uint8_t bits, bool mobile) {
+        if (!mobile_rows.set_bit(row, bits, mobile)) return;
         const int line = row / bx;
-        auto &group = mobile_row_groups[line / block * bx + row % bx];
         const auto lane = uint8_t(1u << (line % block));
-        if (was_empty) group |= lane;
-        else group &= uint8_t(~lane);
+        mobile_row_groups.set_bit(line / block * bx + row % bx, lane, mobile);
+    }
+    void set_mobile(int i, bool mobile) {
+        set_mobile_mask(i / block, uint8_t(1u << (i % block)), mobile);
     }
 
     void sync_bulk_water(int i) {
@@ -496,14 +531,13 @@ private:
 #ifdef SOMEVOXEL_PARALLEL_WATER_WORKERS
         if (cell.kind == Water && i >= water_scan_end) water_scan_end = (i / slice + 1) * slice;
 #endif
-        if (cell.kind == Water && !cell.liquid_moving) bulk_water_rows[i / block] |= bit;
-        else bulk_water_rows[i / block] &= uint8_t(~bit);
+        bulk_water_rows.set_bit(i / block, bit, cell.kind == Water && !cell.liquid_moving);
     }
 
     static int patch_id(I3 p) { return p.x / patch_width + (p.z / patch_width) * patch_x; }
 
-    template <int Width, int Columns, size_t Count>
-    static void dirty_surface(I3 p, std::array<bool, Count> &dirty) {
+    template <int Width, int Columns>
+    static void dirty_surface(I3 p, std::vector<uint8_t> &dirty) {
         const int id = p.x / Width + (p.z / Width) * Columns;
         dirty[id] = true;
         if (p.x > 0 && p.x % Width == 0) dirty[id - 1] = true;
@@ -568,8 +602,20 @@ private:
 
     void move(I3 from, I3 to) {
         const int a = flat(from), b = flat(to);
+#if SOMEVOXEL_PARALLEL_SAND_WORKERS > 1
+        if (sand_band_end) {
+            if (voxels[a].kind == Sand) restore_sand_prediction(from);
+            if (voxels[b].kind == Sand) restore_sand_prediction(to);
+            // Stamped water and other moving solids can become a new
+            // support under a grain whose unconstrained flight was prepared.
+            if (voxels[a].kind != Sand || voxels[b].kind != Empty) {
+                restore_sand_prediction(from + I3(0, 1, 0));
+                restore_sand_prediction(to + I3(0, 1, 0));
+            }
+        }
+#endif
         move_earth_ejecta(a, b);
-        Voxel &source = voxels[a], &destination = voxels[b];
+        Voxel &source = voxels.edit(a), &destination = voxels.edit(b);
         if (source.kind == Water) {
             water_positions[source.occupant] = b;
         }
@@ -715,7 +761,7 @@ private:
         const I3 p = decode(i);
         invalidate_vine_support_around(p);
         dirty_surface<stone_patch_width, stone_patch_x>(p, stone_dirty);
-        voxels[i] = {Rock, voxel_stamp, int(rock_fragments.size())};
+        voxels.edit(i) = {Rock, voxel_stamp, int(rock_fragments.size())};
         rock_fragments.push_back({i, i, tick});
         set_mobile(i, true);
         wake_near(p, awake);
@@ -767,29 +813,7 @@ private:
         }
     }
 
-    void settle_unanchored_layout(int layout_end) {
-        const SupportStamp visited = next_support_search();
-        std::vector<int> anchored;
-        for (int i = slice; i < std::min(2 * slice, layout_end); ++i) {
-            if (voxels[i].kind != Stone || voxels[i - slice].kind != Bedrock) continue;
-            support_seen.set(i, visited);
-            anchored.push_back(i);
-        }
-        const std::array<I3, 6> dirs = {{{0,1,0}, {0,-1,0}, {1,0,0}, {-1,0,0}, {0,0,1}, {0,0,-1}}};
-        for (size_t cursor = 0; cursor < anchored.size(); ++cursor) {
-            const I3 p = decode(anchored[cursor]);
-            for (I3 direction : dirs) {
-                const I3 target = p + direction;
-                if (!inside(target)) continue;
-                const int i = flat(target);
-                if (voxels[i].kind != Stone || support_seen.get(i) == visited) continue;
-                support_seen.set(i, visited);
-                anchored.push_back(i);
-            }
-        }
-        for (int i = slice; i < layout_end; ++i)
-            if (voxels[i].kind == Stone && support_seen.get(i) != visited) set_rock(i);
-    }
+    void settle_unanchored_layout(int layout_end);
 
     void erase_sand(int id) {
         set_sand_occupancy(grains[id].position, false);
@@ -801,7 +825,7 @@ private:
         const int last = int(grains.size()) - 1;
         if (id != last) {
             grains[id] = grains[last];
-            voxels[grains[id].position].occupant = id;
+            voxels.edit(grains[id].position).occupant = id;
             if (!sand_tile_dirty.empty()) mark_sand_tile(sand_tile_id(decode(grains[id].position)));
         }
         grains.pop_back();
@@ -809,7 +833,7 @@ private:
 
     void attach_element(int i, Kind kind) {
         auto &positions = element_positions[kind - Ice];
-        voxels[i] = {kind, voxel_stamp, int(positions.size())};
+        voxels.edit(i) = {kind, voxel_stamp, int(positions.size())};
         positions.push_back(i);
         if (kind == Vine) {
             detached_vines.push_back(0);
@@ -825,7 +849,7 @@ private:
         const int last = int(positions.size()) - 1;
         if (id != last) {
             positions[id] = positions[last];
-            voxels[positions[id]].occupant = id;
+            voxels.edit(positions[id]).occupant = id;
         }
         positions.pop_back();
         if (cell.kind == Vine) {
@@ -886,7 +910,7 @@ private:
             if (before.liquid_moving) remove_liquid_motion(i);
             const int tail = water_positions.back();
             water_positions[before.occupant] = tail;
-            voxels[tail].occupant = before.occupant;
+            voxels.edit(tail).occupant = before.occupant;
             water_positions.pop_back();
         } else if (before.kind == Sand) {
             erase_sand(before.occupant);
@@ -894,13 +918,13 @@ private:
             erase_element(before);
         }
 
-        voxels[i] = {next, voxel_stamp, -1};
+        voxels.edit(i) = {next, voxel_stamp, -1};
         if (next == Water) {
-            voxels[i].occupant = int(water_positions.size());
+            voxels.edit(i).occupant = int(water_positions.size());
             water_positions.push_back(i);
             if (handoff_motion) ensure_liquid_motion(i) = prior_motion;
         } else if (next == Sand) {
-            voxels[i].occupant = int(grains.size());
+            voxels.edit(i).occupant = int(grains.size());
             add_sand_grain({i, i, tick});
             mark_sand_tiles(p);
         } else if (element_kind(next)) {
@@ -925,7 +949,13 @@ private:
         if (before.kind == Stone || next == Stone) {
             ++stone_version;
             dirty_surface<stone_patch_width, stone_patch_x>(p, stone_dirty);
-            if (next == Stone) stone_support_pending.push_back(i);
+            if (next == Stone) {
+                stone_support_pending.push_back(i);
+                if (!stone_patch_heights.empty()) {
+                    auto &height = stone_patch_heights[p.x / stone_patch_width + stone_patch_x * (p.z / stone_patch_width)];
+                    height = std::max(height, uint16_t(p.y + 1));
+                }
+            }
             if (before.kind == Stone) {
                 for (I3 d : structural_neighbors()) {
                     const I3 q = p + d;
@@ -1115,7 +1145,7 @@ private:
         }
         if (id != last) {
             gravel[id] = gravel[last];
-            each_cube(gravel[id].position, gravel[id].extent, [&](int i) { voxels[i].occupant = id; });
+            each_cube(gravel[id].position, gravel[id].extent, [&](int i) { voxels.edit(i).occupant = id; });
             if (!sand_tile_dirty.empty()) mark_gravel_tile(decode(gravel[id].position));
         }
         gravel.pop_back();
@@ -1165,13 +1195,13 @@ private:
         const int destination = flat(target);
         move_earth_ejecta(grain.position, destination);
         invalidate_support_above(from, grain.extent);
-        each_cube(grain.position, grain.extent, [&](int i) { voxels[i] = {}; });
+        each_cube(grain.position, grain.extent, [&](int i) { voxels.edit(i) = {}; });
         if (liquid) commit_gravel_liquid_move(grain, *liquid);
-        each_cube(destination, grain.extent, [&](int i) { voxels[i] = {Gravel, voxel_stamp, id}; });
+        each_cube(destination, grain.extent, [&](int i) { voxels.edit(i) = {Gravel, voxel_stamp, id}; });
         if (form) {
             form.key() = destination;
             form_motion.insert(std::move(form));
-            voxels[destination].formed = true;
+            voxels.edit(destination).formed = true;
         }
         record_grain_move(grain, destination, moved_gravel);
         mark_gravel_tile(from);
@@ -1185,16 +1215,28 @@ private:
     bool can_enter(I3 target, Kind moving, int *blocking_voxel = nullptr, bool rising_steam = false) const {
         if (!inside(target)) return false;
         const int index = flat(target);
+        if (moving == Sand) return sand_can_enter_cell(index, blocking_voxel);
         const Voxel &candidate = voxels[index];
         // Body occupancy can only coexist with materials it admits.
         if (passable_body(candidate.kind) && body_at(index)) return false;
         if (candidate.kind == Empty ||
                 (candidate.stamp != voxel_stamp && (
-                    ((moving == Sand || moving == Rock || moving == Mud) && candidate.kind == Water) ||
+                    ((moving == Rock || moving == Mud) && candidate.kind == Water) ||
                     (moving == Water && (candidate.kind == Ash || candidate.kind == Steam)) ||
                     (rising_steam && candidate.kind == Water))))
             return true;
         if (blocking_voxel) *blocking_voxel = index;
+        return false;
+    }
+
+    bool sand_can_enter_cell(int i, int *blocking) const {
+        const Voxel &cell = voxels[i];
+        if (cell.kind == Empty) return !body_at(i);
+        if (cell.kind == Water) {
+            if (body_at(i)) return false;
+            if (cell.stamp != voxel_stamp) return true;
+        } else if ((cell.kind == Steam || cell.kind == Grass) && body_at(i)) return false;
+        if (blocking) *blocking = i;
         return false;
     }
 
@@ -1268,14 +1310,28 @@ private:
         return pull_coefficients(offset, offset.length_squared(), radius, mass_response, stiffness, damping).acceleration(velocity);
     }
 
+    SandPull loose_sand_pull(const Grain &grain, I3 from, bool elastic_only) const {
+        const V3 offset = field - center(from) - (elastic_only ? V3() : grain.travel);
+        const float distance_squared = offset.length_squared();
+        const float reach = granular_material(Sand).attraction_range * cast_radius_scale;
+        const float radius_squared = reach * reach;
+        if (!(distance_squared < radius_squared)) return {};
+        // Throughout this inner sphere the radial falloff clamps to exactly one.
+        if (charge_gather <= 0.f && distance_squared <= 0.625f * radius_squared)
+            return {offset, unit_sand_spring, unit_sand_damping};
+        return pull_coefficients(offset, distance_squared, reach, free_sand_pull_response(distance_squared),
+            free_pull_stiffness, free_pull_damping);
+    }
+
     SandPull free_particle_pull(const Grain &grain, I3 from, Kind kind, bool elastic_only) const {
+        if (kind == Sand) return loose_sand_pull(grain, from, elastic_only);
         const GranularMaterial material = granular_material(kind);
         const V3 offset = field - particle_center(from, grain.extent) - (elastic_only ? V3() : grain.travel);
         const float reach = material.attraction_range * cast_radius_scale;
         const float distance_squared = offset.length_squared();
         if (!(distance_squared < reach * reach)) return {};
         float response = sand_density / (material.density * gravel_density_ratio(grain) * (1.f + 0.065f * (grain.extent - 1)));
-        if (kind == Sand || kind == Gravel) response *= free_sand_pull_response(distance_squared);
+        if (kind == Gravel) response *= free_sand_pull_response(distance_squared);
         return pull_coefficients(offset, distance_squared, reach, response, free_pull_stiffness, free_pull_damping);
     }
 
@@ -1283,7 +1339,11 @@ private:
         if (i < 0) return nullptr;
         const Voxel &cell = voxels[i];
         switch (cell.kind) {
-            case Sand: return &grains[cell.occupant];
+            case Sand:
+#if SOMEVOXEL_PARALLEL_SAND_WORKERS > 1
+                if (sand_band_end) restore_sand_prediction(decode(i));
+#endif
+                return &grains[cell.occupant];
             case Rock: return &rock_fragments[cell.occupant];
             case Gravel: return &gravel[cell.occupant];
             case Water: return cell.liquid_moving ? &liquid_particle(i) : nullptr;
@@ -1296,14 +1356,24 @@ private:
         }
     }
 
-    void share_sand_contact(Grain &grain, int axis, int direction, int obstacle, I3 attempted) {
+    static float shared_sand_speed(float speed, float other_speed) {
+        constexpr float mass = particle_mass(Sand, 1);
+        return (speed * mass + other_speed * mass) / (mass + mass);
+    }
+
+    template <int known_axis = -1>
+    void share_sand_contact(Grain &grain, int input_axis, int direction, int obstacle, I3 attempted) {
+        const int axis = known_axis >= 0 ? known_axis : input_axis;
+#if SOMEVOXEL_PARALLEL_SAND_WORKERS > 1
+        if (sand_band_end) restore_sand_prediction(attempted);
+#endif
         Grain &other = grains[voxels[obstacle].occupant];
         const float relative_speed = (grain.velocity[axis] - other.velocity[axis]) * direction;
         if (relative_speed > 0.f) {
             constexpr float mass = particle_mass(Sand, 1);
             if (relative_speed >= minimum_sand_compaction_speed)
                 record_compaction_load(attempted, {0.125f * mass * relative_speed * relative_speed, {}});
-            const float shared = (grain.velocity[axis] * mass + other.velocity[axis] * mass) / (mass + mass);
+            const float shared = shared_sand_speed(grain.velocity[axis], other.velocity[axis]);
             grain.velocity[axis] = other.velocity[axis] = shared;
             const int chunk = chunk_at(attempted);
             next_awake.set_for_cell(attempted);
@@ -1426,14 +1496,14 @@ private:
         return acceleration == 0.f && std::abs(speed) < 0.03f ? 0.f : speed;
     }
 
-    template <bool contact_only>
+    template <bool contact_only, bool need_interval = true>
     static float first_face_time(Grain &grain, int axis, float previous, float distance, int &direction, float &interval) {
         if (distance == 0.f) return std::numeric_limits<float>::infinity();
         direction = distance > 0.f ? 1 : -1;
         const bool resting_face = (grain.blocked_faces & grain_face_bit(axis, direction)) != 0;
         grain.blocked_faces &= uint8_t(~grain_axis_faces(axis));
         if (!resting_face && std::abs(grain.travel[axis]) < scale) return std::numeric_limits<float>::infinity();
-        if constexpr (!contact_only) interval = scale / std::abs(distance);
+        if constexpr (!contact_only && need_interval) interval = scale / std::abs(distance);
         if (resting_face) return 0.f;
         const float remaining = direction * scale - previous;
         if constexpr (contact_only) {
@@ -1445,26 +1515,67 @@ private:
         return remaining / distance;
     }
 
+    template <bool need_interval = true>
     static float integrate_axis(Grain &grain, int axis, float acceleration, int &direction, float &interval) {
         grain.velocity[axis] = integrated_speed(grain.velocity[axis], acceleration);
         const float distance = grain.velocity[axis] * dt;
         const float previous = grain.travel[axis];
         grain.travel[axis] += distance;
-        return first_face_time<false>(grain, axis, previous, distance, direction, interval);
+        return first_face_time<false, need_interval>(grain, axis, previous, distance, direction, interval);
     }
 
 #if SOMEVOXEL_PARALLEL_SAND_WORKERS > 1
+    struct SandPrediction {
+        SandPull pull;
+        V3 old_velocity, old_travel;
+        uint8_t old_blocked = 0;
+    };
     std::unique_ptr<HeadWorkers> sand_workers;
+    int requested_sand_workers = -1;
     HeadWorkers &sand_worker_pool();
-    std::vector<SandPull> sand_pull_cache;
+    std::vector<SandPrediction> sand_pull_cache;
     std::vector<I3> sand_pull_chunks;
     std::vector<int> sand_pull_offsets;
-    bool prepare_sand_pull();
+    std::vector<int> sand_band_columns;
+    // Each class has a different mix of field, contact and liquid work.
+    std::array<detail::BackendTiming, 4> sand_sweep_timings{};
+    std::vector<uint8_t> sand_ready_rows;
+    int sand_band_first = 0, sand_band_end = 0;
+    bool sand_support_permits_flight(I3 p) const;
+    void restore_sand_prediction(I3 p);
+    int select_sand_chunks();
+    void prepare_sand_band(int first_y, int layers);
+    static bool integrate_within_cell(Grain &grain, SandPrediction &saved);
+    static constexpr int dry_max_drop = 4;
+    struct DryLane {
+        float velocity, travel;
+        uint8_t drop, blocked;
+        bool integrated_axes;
+    };
+    struct DryRow {
+        std::array<DryLane, block> lanes;
+        std::array<uint8_t, dry_max_drop + 1> arrivals;
+        uint8_t particles, departures, shared_impulses;
+    };
+    struct DryChunk {
+        std::array<DryRow, block> rows;
+        int integrated, faces, moved, empty_rows, contacts, impulses;
+        bool valid, wake;
+    };
+    std::vector<DryChunk> dry_layer;
+    std::vector<std::pair<int, int>> dry_ranges;
+    bool plan_dry_support(I3 from, int index, const Grain &grain, DryChunk &plan, DryRow &row, int x,
+            bool closed_diagonals) const;
+    bool plan_dry_chunk(I3 chunk, int y, DryChunk &plan) const;
+    void plan_dry_range(int y, int first, int end);
+    bool publish_dry_range(int y, int first, int end, bool reverse_x, bool reverse_z);
+    bool step_dry_layer(int y, bool reverse_x, bool reverse_z);
 #endif
 
-    template <typename Fits>
-    ParticlePath sweep_particle(Grain &grain, I3 origin, Kind kind, V3 acceleration, Fits fits, FormMotion *form,
+    template <Kind fixed_kind, typename Fits>
+    ParticlePath sweep_particle(Grain &grain, I3 origin, Kind material_kind, V3 acceleration, Fits fits, FormMotion *form,
             GravelLiquidMove *liquid) {
+        const Kind kind = fixed_kind == Empty ? material_kind : fixed_kind;
         const float infinity = std::numeric_limits<float>::infinity();
         const V3 previous_velocity = grain.velocity;
         const V3 previous_travel = grain.travel;
@@ -1477,10 +1588,12 @@ private:
         I3 direction;
         uint8_t previous_faces = grain.blocked_faces;
         for (int axis = 0; axis < 3; ++axis)
-            crossing[axis] = integrate_axis(grain, axis, acceleration[axis], direction[axis], interval[axis]);
+            crossing[axis] = integrate_axis<fixed_kind != Sand>(grain, axis, acceleration[axis], direction[axis], interval[axis]);
         if (crossing == V3(infinity, infinity, infinity)) return {origin, origin};
 
         I3 position = origin;
+        int at = grain.position;
+        constexpr int lengths[] = {nx, ny, nz}, strides[] = {1, slice, nx};
         // The bound covers every face reached at the supported maximum
         // speed, plus a retained face at the start of the step.
         for (int face = 0; face < 3 * (max_faces_per_axis + 1); ++face) {
@@ -1494,7 +1607,16 @@ private:
             I3 next = position;
             next[axis] += direction[axis];
             int obstacle = -1;
-            const bool open = fits(next, &obstacle);
+            bool open;
+            int next_cell = -1;
+            if constexpr (fixed_kind == Sand) {
+                // The other two coordinates already lie inside the world.
+                if (unsigned(next[axis]) < unsigned(lengths[axis])) {
+                    next_cell = at + direction[axis] * strides[axis];
+                    open = sand_can_enter_cell(next_cell, &obstacle);
+                } else open = false;
+                if (open) interval[axis] = scale / std::abs(grain.velocity[axis] * dt);
+            } else open = fits(next, &obstacle);
             const bool wet = !open && liquid && gravel_can_enter_water(grain, obstacle);
             const uint8_t face_bit = grain_face_bit(axis, direction[axis]);
             const bool resting_face = crossing[axis] == 0.f && (previous_faces & face_bit) != 0;
@@ -1505,6 +1627,15 @@ private:
                 continue;
             }
             if (!open) {
+                if constexpr (fixed_kind == Sand) {
+                    if (obstacle >= 0 && voxels[obstacle].kind == Sand) {
+                        if (profile) ++sand_sweep.contacts;
+                        share_sand_contact(grain, axis, direction[axis], obstacle, next);
+                        grain.travel[axis] = 0.f;
+                        crossing[axis] = infinity;
+                        continue;
+                    }
+                }
                 if (wet && plan_gravel_liquid_move(grain, position, next, axis, direction[axis], obstacle, *liquid)) {
                     grain.travel = {};
                     grain.blocked_faces = 0;
@@ -1521,8 +1652,8 @@ private:
                         record_earth_contact(grain, position, next, *earth_peaks))) {
                 grain.velocity[axis] = 0.f;
             } else {
-                if (kind != Gravel && kind_at(next) != Empty) {
-                    const int displaced = flat(next);
+                if (kind != Gravel && (fixed_kind == Sand ? voxels[next_cell].kind : kind_at(next)) != Empty) {
+                    const int displaced = fixed_kind == Sand ? next_cell : flat(next);
                     resolve_granular_contact(grain, kind, axis, direction[axis], displaced, grain.velocity[axis], true, next);
                     // Commit the last empty cell first. The density exchange
                     // transfers the displaced material across this face only.
@@ -1533,6 +1664,7 @@ private:
                 }
                 if (profile) ++sand_sweep.crossed_faces;
                 position = next;
+                if constexpr (fixed_kind == Sand) at = next_cell;
                 grain.travel[axis] -= direction[axis] * scale;
                 crossing[axis] += interval[axis];
                 continue;
@@ -1555,7 +1687,7 @@ private:
             ++sand_sweep.contacts;
         }
         constexpr int stride = axis == 0 ? 1 : (axis == 1 ? slice : nx);
-        share_sand_contact(grain, axis, direction, grain.position + stride * direction, attempted);
+        share_sand_contact<axis>(grain, axis, direction, grain.position + stride * direction, attempted);
         grain.travel[axis] = 0.f;
     }
 
@@ -1634,19 +1766,27 @@ private:
         return (wind_direction * 30.f - grain.velocity) * (2.f * drag * pressure);
     }
 
-    // Integrate forces at a fixed rate. Sub-cell displacement accumulates
-    // until a face crossing can be committed to the shared occupancy grid.
-    template <typename Fits>
-    ParticlePath advance_particle(Grain &grain, I3 from, Kind kind, Fits fits,
+    // The Sand specialization handles free, unit-sized grains. Form-bound
+    // grains use the general force and contact path alongside other materials.
+    template <Kind fixed_kind = Empty, typename Fits>
+    ParticlePath advance_particle(Grain &grain, I3 from, Kind material_kind, Fits fits,
             FormMotion *form = nullptr, V3 external_acceleration = V3(), GravelLiquidMove *liquid = nullptr,
             bool enclosed = false, const SandPull *prepared_pull = nullptr) {
+        const Kind kind = fixed_kind == Empty ? material_kind : fixed_kind;
         const I3 down(0, -1, 0);
         const GranularMaterial material = granular_material(kind);
         V3 acceleration = V3(0, -gravity, 0) + external_acceleration;
         bool attracted = false;
-        acceleration += field_drive(grain, from, kind, form, attracted, false, prepared_pull);
-        acceleration += wind_drive(grain, from, kind);
-        if (kind != Sand || !attracted)
+        if constexpr (fixed_kind == Sand) {
+            if (pulling) {
+                const auto pull = prepared_pull ? *prepared_pull : loose_sand_pull(grain, from, false);
+                attracted = pull.active();
+                if (attracted) acceleration += pull.acceleration(grain.velocity);
+            }
+        } else acceleration += field_drive(grain, from, kind, form, attracted, false, prepared_pull);
+        if (winding) acceleration += wind_drive(grain, from, kind);
+        if ((kind != Sand || !attracted) && (fixed_kind != Sand || winding ||
+                sand_density * 0.12f * gravity > sand_yield_pressure))
             sample_bearing_contact(grain, from, kind, acceleration, fits);
         if (kind == Sand && enclosed && airborne_earth_ejecta.empty()) {
             step_enclosed_sand(grain, from, acceleration, attracted);
@@ -1691,7 +1831,7 @@ private:
                 (kind == Sand || kind == Gravel || kind == Rock))
             airborne_earth_ejecta.erase(grain.position);
         if (grain.velocity == V3() && acceleration == V3()) return {from, from};
-        const ParticlePath path = sweep_particle(grain, from, kind, acceleration, fits, form, liquid);
+        const ParticlePath path = sweep_particle<fixed_kind>(grain, from, kind, acceleration, fits, form, liquid);
         if (grain.velocity.length_squared() > 0.0009f || (acceleration.length_squared() > 0.01f && attracted))
             next_awake.set_for_cell(path.target);
         return path;
@@ -1767,14 +1907,14 @@ private:
             commit_particle_path(p, path);
             return;
         }
-        if (kind == Sand || kind == Rock) {
-            Grain &grain = kind == Sand ? grains[voxel.occupant] : rock_fragments[voxel.occupant];
+        if (kind == Sand) {
+            Grain &grain = grains[voxel.occupant];
             // In a closed neighborhood a radial field only needs live face
             // contact. Its bearing pressure was already sampled before the sweep.
             SandPull local_pull;
             if (enclosed && pulling && !winding && airborne_earth_ejecta.empty()) {
                 if (!prepared) {
-                    local_pull = free_particle_pull(grain, p, Sand, false);
+                    local_pull = loose_sand_pull(grain, p, false);
                     prepared = &local_pull;
                 }
                 if (prepared->active()) {
@@ -1783,11 +1923,19 @@ private:
                     return;
                 }
             }
-            if (kind == Sand && resting_sand(p, index, grain, enclosed, prepared)) return;
-            if (profile_sand_sweep && kind == Sand) ++sand_sweep.integrated;
-            const ParticlePath path = advance_particle(grain, p, kind, [&](I3 candidate, int *contact = nullptr) {
-                return can_enter(candidate, kind, contact);
+            if (resting_sand(p, index, grain, enclosed, prepared)) return;
+            if (profile_sand_sweep) ++sand_sweep.integrated;
+            const ParticlePath path = advance_particle<Sand>(grain, p, Sand, [&](I3 candidate, int *contact = nullptr) {
+                return can_enter(candidate, Sand, contact);
             }, nullptr, V3(), nullptr, enclosed, prepared);
+            commit_particle_path(p, path);
+            return;
+        }
+        if (kind == Rock) {
+            Grain &grain = rock_fragments[voxel.occupant];
+            const ParticlePath path = advance_particle(grain, p, Rock, [&](I3 candidate, int *contact = nullptr) {
+                return can_enter(candidate, Rock, contact);
+            });
             commit_particle_path(p, path);
             return;
         }
@@ -1799,6 +1947,7 @@ private:
     }
 
 public:
+    static constexpr Cell dimensions() { return {nx, ny, nz}; }
     float gravity_acceleration() const { return gravity; }
     int64_t element_version(int kind) const { return element_kind(kind) ? element_versions[kind - Ice] : 0; }
 
@@ -1814,6 +1963,32 @@ public:
         sand_sweep = {};
     }
     const SandSweepStats &sand_sweep_stats() const { return sand_sweep; }
+
+    // A single worker selects the ordered reference sweep. Zero uses the
+    // available processors, and -1 restores the configured default.
+    void set_sand_workers(int limit) {
+#if SOMEVOXEL_PARALLEL_SAND_WORKERS > 1
+        limit = std::max(-1, limit);
+        if (requested_sand_workers != limit) {
+            requested_sand_workers = limit;
+            sand_workers.reset();
+            sand_sweep_timings = {};
+        }
+#else
+        (void)limit;
+#endif
+    }
+
+    int sand_worker_count() const {
+#if SOMEVOXEL_PARALLEL_SAND_WORKERS > 1
+        const int detected = int(std::thread::hardware_concurrency());
+        const int available = detected > 0 ? detected : SOMEVOXEL_PARALLEL_SAND_WORKERS;
+        if (requested_sand_workers == 0) return available;
+        return std::min(available, requested_sand_workers < 0 ? SOMEVOXEL_PARALLEL_SAND_WORKERS : requested_sand_workers);
+#else
+        return 1;
+#endif
+    }
 
     // -1 uses the build setting and 0 uses all available logical processors.
     void set_water_workers(int limit) {
@@ -1932,6 +2107,8 @@ public:
         }
         cast_radius_scale = next_radius;
         cast_strength = next_strength;
+        unit_sand_spring = free_pull_stiffness * cast_strength;
+        unit_sand_damping = free_pull_damping * std::sqrt(cast_strength);
     }
 
     V3 wind_acceleration_at(V3 point) const {
@@ -2379,7 +2556,7 @@ private:
         mark_gravel_tile(p);
         each_cube(cell, extent, [&](int i) {
             if (voxels[i].kind == Sand) erase_sand(voxels[i].occupant);
-            voxels[i] = {Gravel, voxel_stamp, id};
+            voxels.edit(i) = {Gravel, voxel_stamp, id};
             set_mobile(i, false);
         });
         if (held_motion && held_cells * 2 >= cube_cells(extent)) {
@@ -2530,8 +2707,24 @@ public:
         data.bulk_water_hz = bulk_water_hz;
         data.voxel_bytes = sizeof(Voxel);
         data.grain_bytes = sizeof(Grain);
-        data.dense_grid_bytes = voxels.size() * sizeof(Voxel) + mobile_rows.size() + mobile_row_groups.size() + bulk_water_rows.size() +
-            (water_chunk_counts.size() + sand_chunk_counts.size()) * sizeof(uint16_t) + sand_rows.capacity() + settled_sand_chunks.size() + 2 * ChunkActivity::bytes +
+        data.particle_record_bytes = (grains.capacity() + gravel.capacity() + rock_fragments.capacity()) * sizeof(Grain);
+        for (const auto &particles : element_grains)
+            data.particle_record_bytes += particles.capacity() * sizeof(Grain);
+        data.particle_record_bytes += water_positions.capacity() * sizeof(int) +
+            liquid_motion.size() * sizeof(decltype(liquid_motion)::value_type);
+        for (const auto &positions : element_positions)
+            data.particle_record_bytes += positions.capacity() * sizeof(int);
+#if SOMEVOXEL_PARALLEL_SAND_WORKERS > 1
+        data.sand_workspace_bytes = sand_pull_cache.capacity() * sizeof(SandPrediction) +
+            sand_pull_chunks.capacity() * sizeof(I3) + (sand_pull_offsets.capacity() + sand_band_columns.capacity()) * sizeof(int) +
+            sand_ready_rows.capacity() +
+            dry_layer.capacity() * sizeof(DryChunk) + dry_ranges.capacity() * sizeof(std::pair<int, int>);
+        data.sand_workspace_bytes += sand_pressure_bands.capacity() * sizeof(decltype(sand_pressure_bands)::value_type);
+        for (const auto &band : sand_pressure_bands) data.sand_workspace_bytes += band.capacity() * sizeof(std::pair<I3, float>);
+#endif
+        data.dense_grid_bytes = voxels.bytes() + mobile_rows.bytes() + mobile_row_groups.bytes() + bulk_water_rows.bytes() +
+            (water_chunk_counts.size() + sand_chunk_counts.size()) * sizeof(uint16_t) + sand_rows.bytes() + settled_sand_chunks.size() +
+            2 * ChunkActivity::bytes + slab_chunks.capacity() * sizeof(I3) + water_dirty.capacity() + stone_dirty.capacity() +
             liquid_head.bytes() + previous_water_heads.capacity() * sizeof(LiquidHead) +
             body_mask.bytes() + support_seen.bytes();
 #ifdef SOMEVOXEL_PARALLEL_WATER_WORKERS
@@ -2539,9 +2732,8 @@ public:
 #endif
         data.sand = grains.size();
         data.gravel = gravel.size();
-        const int loose_and_mud = int(grains.size() + element_cells(Mud).size());
-        int solid_volume = loose_and_mud;
-        int solid_mass = loose_and_mud;
+        int64_t solid_volume = int64_t(grains.size()) + int64_t(element_cells(Mud).size());
+        int64_t solid_mass = solid_volume;
         int packed_blocks = 0;
         int coarse_9 = 0, coarse_18 = 0, coarse_36 = 0;
         for (const Grain &g : gravel) {

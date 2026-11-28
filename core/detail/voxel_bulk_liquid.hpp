@@ -16,6 +16,24 @@ private:
     static constexpr BulkLiquidMaterial lava_flow{
         10, LiquidHeadModel::Column, LiquidMotionStorage::Resident, 1, 8.f, 0.0025f};
 
+    bool skip_bulk_water_layer(I3 chunk, int id, int y, bool deferred) {
+        constexpr int full = block * block * block;
+        if (water_chunk_counts[id] != full || !liquid_motion.empty()) return false;
+        if (deferred) {
+            next_awake.set(chunk);
+            return true;
+        }
+        // Counts are live. No cell in this layer can reach a free face until
+        // an earlier move opens this chunk or one of its immediate neighbors.
+        return (chunk.x == 0 || water_chunk_counts[id - 1] == full) &&
+            (chunk.x + 1 == bx || water_chunk_counts[id + 1] == full) &&
+            (chunk.z == 0 || water_chunk_counts[id - bx] == full) &&
+            (chunk.z + 1 == bz || water_chunk_counts[id + bx] == full) &&
+            (y == 0 || y % block != 0 || water_chunk_counts[id - bx * bz] == full);
+    }
+
+    void sweep_bulk_water_row(I3 row, int row_id, unsigned pending, bool reverse_x);
+
     static constexpr const BulkLiquidMaterial *bulk_liquid_material(Kind kind) {
         switch (kind) {
             case Water: return &water_flow;

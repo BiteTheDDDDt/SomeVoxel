@@ -41,6 +41,7 @@ protected:
         ClassDB::bind_method(D_METHOD("set_sand_sweep_profiling", "enabled"), &VoxelWorld::set_sand_sweep_profiling);
         ClassDB::bind_method(D_METHOD("sand_sweep_stats"), &VoxelWorld::sand_sweep_stats);
         ClassDB::bind_method(D_METHOD("set_water_workers", "limit"), &VoxelWorld::set_water_workers);
+        ClassDB::bind_method(D_METHOD("set_sand_workers", "limit"), &VoxelWorld::set_sand_workers);
         ClassDB::bind_method(D_METHOD("set_water_head_accelerator", "solve", "auto_select"),
                 &VoxelWorld::set_water_head_accelerator, DEFVAL(false));
         ClassDB::bind_method(D_METHOD("packed_particle_mass", "extent"), &VoxelWorld::packed_particle_mass);
@@ -85,6 +86,8 @@ protected:
         ClassDB::bind_method(D_METHOD("surface", "material"), &VoxelWorld::surface);
         ClassDB::bind_method(D_METHOD("take_stone_patches"), &VoxelWorld::take_stone_patches);
         ClassDB::bind_method(D_METHOD("take_water_patches"), &VoxelWorld::take_water_patches);
+        ClassDB::bind_method(D_METHOD("take_water_face_patches"), &VoxelWorld::take_water_face_patches);
+        ClassDB::bind_method(D_METHOD("water_face_snapshot"), &VoxelWorld::water_face_snapshot);
         ClassDB::bind_method(D_METHOD("set_water_patch_tracking", "enabled"), &VoxelWorld::set_water_patch_tracking);
         ClassDB::bind_method(D_METHOD("sand_buffer", "interpolation"), &VoxelWorld::sand_buffer);
         ClassDB::bind_method(D_METHOD("visible_sand_buffer", "interpolation", "previous_capacity"),
@@ -137,14 +140,18 @@ public:
         result["form_scanned"] = stats.form_scanned;
         result["water_form_scanned"] = stats.water_form_scanned;
         result["integrated"] = stats.integrated;
+        result["parallel_integrated"] = stats.parallel_integrated;
         result["tested_faces"] = stats.tested_faces;
         result["crossed_faces"] = stats.crossed_faces;
         result["contacts"] = stats.contacts;
+        result["parallel_contacts"] = stats.parallel_contacts;
+        result["parallel_sand_impulses"] = stats.parallel_sand_impulses;
         result["time_us"] = stats.time_us;
         result["collect_us"] = stats.collect_us;
         return result;
     }
     void set_water_workers(int limit) { world.set_water_workers(limit); }
+    void set_sand_workers(int limit) { world.set_sand_workers(limit); }
 
     void set_water_head_accelerator(const godot::Callable &solve, bool auto_select = false) {
         if (!solve.is_valid()) {
@@ -193,10 +200,13 @@ public:
         const auto state = world.status();
         godot::Dictionary result;
         result["refinement"] = state.refinement;
+        const auto dims = World::dimensions();
+        result["dimensions"] = godot::Vector3i(dims.x, dims.y, dims.z);
         result["cell_size"] = state.cell_size;
         result["step_seconds"] = state.step_seconds;
         result["bulk_water_hz"] = state.bulk_water_hz;
         result["water_workers"] = world.water_worker_count();
+        result["sand_workers"] = world.sand_worker_count();
         result["water_head_accelerated_rebuilds"] = world.water_head_accelerated_rebuilds();
         result["water_head_accelerator_attempts"] = world.water_head_accelerator_attempts();
         result["water_head_accelerator_time_us"] = world.water_head_accelerator_time_us();
@@ -210,6 +220,8 @@ public:
         result["voxel_bytes"] = state.voxel_bytes;
         result["grain_bytes"] = state.grain_bytes;
         result["dense_grid_bytes"] = state.dense_grid_bytes;
+        result["particle_record_bytes"] = state.particle_record_bytes;
+        result["sand_workspace_bytes"] = state.sand_workspace_bytes;
         result["sand"] = state.sand;
         result["gravel"] = state.gravel;
         result["sand_volume"] = state.sand_volume;
@@ -419,6 +431,10 @@ public:
     godot::Array take_water_patches() {
         return world.take_water_patches();
     }
+
+    godot::Array take_water_face_patches() { return world.take_water_patches(true); }
+
+    godot::Array water_face_snapshot() const { return world.water_face_snapshot(); }
 
     void set_water_patch_tracking(bool enabled) {
         world.set_water_patch_tracking(enabled);

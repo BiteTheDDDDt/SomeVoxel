@@ -9,6 +9,11 @@ uniform float interpolation;
 
 varying vec3 albedo;
 
+ivec3 decode_flat_cell(int index, int nx, int nz) {
+	int line = index / nx;
+	return ivec3(index % nx, line / nz, line % nz);
+}
+
 void vertex() {
 	int width = textureSize(grain_state, 0).x;
 	vec4 grain = texelFetch(grain_state, ivec2(INSTANCE_ID % width, INSTANCE_ID / width), 0);
@@ -16,8 +21,16 @@ void vertex() {
 	int color_index = int(grain.w);
 	int style = color_index >> 8;
 	int extent = 1 << (style & 3);
-	vec3 previous = vec3(encoded >> grid_shift);
-	vec3 current = vec3(encoded & ((ivec3(1) << grid_shift) - ivec3(1)));
+	vec3 previous, current;
+	if (grid_shift.x < 0) {
+		int to_cell = (encoded.x << 8) | (encoded.z & 255);
+		int from_cell = (encoded.y << 8) | (encoded.z >> 8);
+		current = vec3(decode_flat_cell(to_cell, -grid_shift.x, grid_shift.z));
+		previous = vec3(decode_flat_cell(from_cell, -grid_shift.x, grid_shift.z));
+	} else {
+		previous = vec3(encoded >> grid_shift);
+		current = vec3(encoded & ((ivec3(1) << grid_shift) - ivec3(1)));
+	}
 	vec3 center = (mix(previous, current, interpolation) + vec3(float(extent) * 0.5)) * cell_size;
 	float size = float(extent) * cell_size * (extent == 1 ? 0.974 : 0.98);
 	// The batch is anchored at the voxel world's origin. Its instance slots

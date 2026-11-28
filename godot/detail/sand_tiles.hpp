@@ -1,5 +1,11 @@
 private:
     static constexpr int sand_texture_width = 256;
+    static constexpr bool flat_sand_indices = nx > 4096 || ny > 4096 || nz > 4096;
+
+    static constexpr I3 sand_texture_layout() {
+        if constexpr (flat_sand_indices) return {-nx, ny, nz};
+        return {coordinate_bits(nx), coordinate_bits(ny), coordinate_bits(nz)};
+    }
 
     struct SandTile {
         std::vector<float> texels;
@@ -15,9 +21,18 @@ private:
     std::vector<SandTile> sand_tile_updates;
 
     static void write_sand_texel(float *out, I3 current, I3 previous, I3 bits, int index, int style) {
-        out[0] = float(current.x | (previous.x << bits.x));
-        out[1] = float(current.y | (previous.y << bits.y));
-        out[2] = float(current.z | (previous.z << bits.z));
+        if constexpr (flat_sand_indices) {
+            // Each flat index fits in 31 bits. Store the high 23 bits in
+            // separate exact floats and combine the two low bytes in a third.
+            const int to = flat(current), from = flat(previous);
+            out[0] = float(to >> 8);
+            out[1] = float(from >> 8);
+            out[2] = float((to & 255) | ((from & 255) << 8));
+        } else {
+            out[0] = float(current.x | (previous.x << bits.x));
+            out[1] = float(current.y | (previous.y << bits.y));
+            out[2] = float(current.z | (previous.z << bits.z));
+        }
         out[3] = float((hash(uint32_t(index)) & 255u) | (uint32_t(style) << 8));
     }
 
@@ -63,7 +78,6 @@ private:
 
 public:
     godot::Array take_sand_tiles(bool cull) {
-        if constexpr (nx > 4096 || ny > 4096 || nz > 4096) return {};
         const bool reset = presented_sand.empty() || sand_tile_generation != presented_sand_generation ||
             cull != presented_sand_cull;
         if (reset) {
@@ -82,7 +96,7 @@ public:
             for (int id : moving_sand_tiles) mark_sand_tile(id);
         }
         moving_sand_tiles.clear();
-        constexpr I3 shifts(coordinate_bits(nx), coordinate_bits(ny), coordinate_bits(nz));
+        constexpr I3 shifts = sand_texture_layout();
         const int count = int(sand_tile_changes.size());
         std::sort(sand_tile_changes.begin(), sand_tile_changes.end());
         sand_tile_updates.resize(count);

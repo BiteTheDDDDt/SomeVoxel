@@ -63,7 +63,7 @@ private:
         }
     };
 
-    std::array<std::vector<int>, ny> water_by_height;
+    std::vector<std::vector<int>> water_by_height;
     LiquidHeadPages liquid_head;
     std::vector<LiquidHead> previous_water_heads;
 #ifdef SOMEVOXEL_PARALLEL_WATER_WORKERS
@@ -76,7 +76,7 @@ private:
     int64_t accelerated_head_rebuilds = 0;
     int64_t accelerator_attempts = 0;
     int64_t accelerator_time_us = 0;
-    detail::WaterHeadSelection head_selection;
+    detail::BackendTiming head_selection;
 
     PackedWaterSpans &water_solver() const {
         if (!water_spans) water_spans = std::make_unique<PackedWaterSpans>(water_worker_count());
@@ -276,7 +276,7 @@ private:
             } else {
                 const bool eligible = water_head_accelerator && water_positions.size() >= 1000000;
                 const bool compare = eligible && head_times.automatic;
-                const bool gpu = eligible && (!compare || head_selection.choose_gpu(
+                const bool gpu = eligible && (!compare || head_selection.use_alternative(
                         int64_t(water_positions.size()), water_scan_end / slice, water_topology_version));
                 if (gpu) {
                     const bool solved = solver.try_accelerated_rows(bulk_water_rows, liquid_motion,
@@ -289,7 +289,7 @@ private:
                         if (compare) head_selection.measured(elapsed);
                         return;
                     }
-                    if (compare) head_selection.gpu_failed();
+                    if (compare) head_selection.reject_alternative();
                     head_start = std::chrono::steady_clock::now();
                 }
                 // Sparse scenes benefit from visiting just their parcel list.
@@ -306,6 +306,7 @@ private:
         // Only occupied water cells participate in the wake comparison. Keep
         // the snapshot by parcel ID for the duration of this rebuild.
         previous_water_heads.resize(water_positions.size());
+        if (water_by_height.empty()) water_by_height.resize(ny);
         for (auto &height : water_by_height) height.clear();
         for (size_t id = 0; id < water_positions.size(); ++id) {
             const int i = water_positions[id];

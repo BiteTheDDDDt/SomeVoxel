@@ -40,7 +40,7 @@ private:
     std::unordered_map<PackingKey, CompressionHistory> contact_compression;
     std::vector<PackingKey> sampled_compression_sites;
 #if SOMEVOXEL_PARALLEL_SAND_WORKERS > 1
-    std::array<std::vector<std::pair<I3, float>>, SOMEVOXEL_PARALLEL_SAND_WORKERS> sand_pressure_bands;
+    std::vector<std::vector<std::pair<I3, float>>> sand_pressure_bands;
 #endif
     std::array<int, Char + 1> terrain_contact_breaks{};
     std::array<TerrainImpactPeak, Char + 1> terrain_impact_peaks{};
@@ -330,7 +330,7 @@ private:
         if (inner != contact && transmitted > sand_yield_pressure) record_contact_pressure(inner, transmitted);
     }
 
-    void sample_sand_field_pressure() {
+    void sample_sand_field_pressure(bool parallel_sand) {
         // The same physical neighborhood and sampling phase apply to
         // every elastic force source. Dispatch only locates driven cells.
         const float span = 0.32f * cast_radius_scale;
@@ -369,10 +369,11 @@ private:
             const size_t per_layer = size_t(sample_count(begin.x, end.x)) * sample_count(begin.z, end.z);
             constexpr size_t minimum_parallel_samples = 4096;
             const size_t possible_samples = std::min(grains.size(), per_layer * layers);
-            if (layers >= 2 && possible_samples >= minimum_parallel_samples && sand_worker_pool().count > 1) {
+            if (parallel_sand && layers >= 2 && possible_samples >= minimum_parallel_samples) {
                 auto &pool = sand_worker_pool();
                 const auto layer = [&](int worker) { return layers * worker / pool.count; };
                 // Preallocate on the caller. Each band emits at most once per sampled grain.
+                sand_pressure_bands.resize(pool.count);
                 for (int worker = 0; worker < pool.count; ++worker) {
                     auto &band = sand_pressure_bands[worker];
                     band.clear();
@@ -565,7 +566,7 @@ private:
         if (extent == 2) {
             invalidate_support_above(start, extent);
             const auto release = [&](int i) {
-                voxels[i] = {Sand, voxel_stamp, int(grains.size())};
+                voxels.edit(i) = {Sand, voxel_stamp, int(grains.size())};
                 add_sand_grain({i, i, tick, 1, grain.velocity});
                 if (!sand_tile_dirty.empty()) mark_sand_tiles(decode(i));
                 queue_sand_contact(i);
@@ -586,7 +587,7 @@ private:
 #endif
                 if (grain.sand_units) gravel.back().sand_units = uint16_t(mass_units / 8);
                 if (!sand_tile_dirty.empty()) mark_gravel_tile(decode(child));
-                each_cube(child, half, [&](int i) { voxels[i] = {Gravel, voxel_stamp, child_id}; });
+                each_cube(child, half, [&](int i) { voxels.edit(i) = {Gravel, voxel_stamp, child_id}; });
                 if (motion) attach_form_motion(child, *motion);
             }
         }

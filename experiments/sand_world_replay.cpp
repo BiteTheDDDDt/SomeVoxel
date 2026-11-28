@@ -47,10 +47,10 @@ bool load_layouts(const char *path, std::array<std::vector<int32_t>, 2> &layouts
 void checkpoint(const World &world, int map, int tick) {
     const auto state = world.status();
     uint64_t occupancy = 14695981039346656037ull;
-    const int refinement = int(state.refinement);
-    for (int y = 0; y < 36 * refinement; ++y)
-        for (int z = 0; z < 56 * refinement; ++z)
-            for (int x = 0; x < 72 * refinement; ++x) {
+    const auto dims = World::dimensions();
+    for (int y = 0; y < dims.y; ++y)
+        for (int z = 0; z < dims.z; ++z)
+            for (int x = 0; x < dims.x; ++x) {
                 const Vec3 position = Vec3(x + 0.5f, y + 0.5f, z + 0.5f) * state.cell_size;
                 occupancy = (occupancy ^ uint64_t(world.sample(position))) * 1099511628211ull;
             }
@@ -96,6 +96,7 @@ bool replay(World &world, int map, const std::vector<int32_t> &layout, bool chec
         std::sort(samples.begin(), samples.end());
         const auto percentile = [&](int percent) { return samples[(samples.size() * percent + 99) / 100 - 1]; };
         std::cout << "map=" << map << " steps_per_batch=2 samples=" << samples.size()
+            << " sand_workers=" << world.sand_worker_count()
             << " p50_ms=" << percentile(50) << " p95_ms=" << percentile(95) << '\n';
     }
     return true;
@@ -104,15 +105,16 @@ bool replay(World &world, int map, const std::vector<int32_t> &layout, bool chec
 
 int main(int argc, char **argv) {
     const std::string_view mode = argc > 2 ? argv[2] : "";
-    int count = batches;
-    if (argc == 4) {
-        const std::string_view limit(argv[3]);
-        const auto parsed = std::from_chars(limit.data(), limit.data() + limit.size(), count);
-        if (parsed.ec != std::errc{} || parsed.ptr != limit.data() + limit.size()) count = 0;
-    }
-    if ((argc != 3 && argc != 4) || (mode != "check" && mode != "timing")
+    const auto number = [](std::string_view value) {
+        int n;
+        const auto parsed = std::from_chars(value.data(), value.data() + value.size(), n);
+        return parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() ? n : -1;
+    };
+    const int count = argc >= 4 ? number(argv[3]) : batches;
+    const int workers = argc == 5 ? number(argv[4]) : -1;
+    if (argc < 3 || argc > 5 || (mode != "check" && mode != "timing") || (argc == 5 && workers < 0)
             || count < 1 || count > batches || (mode == "timing" && count <= warmup)) {
-        std::cerr << "Usage: somevoxel_sand_world_bench sand_world_3cm.txt check|timing [batches, 1..240; timing >45]\n";
+        std::cerr << "Usage: somevoxel_sand_world_bench sand_world_3cm.txt check|timing [batches [sand_workers]]\n";
         return 2;
     }
     std::array<std::vector<int32_t>, 2> layouts;
@@ -121,6 +123,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     auto world = std::make_unique<World>();
+    world->set_sand_workers(workers);
     const auto config = world->status();
     if (config.refinement != 6 || std::abs(120.f * config.step_seconds - 1.f) > 1e-6f || config.bulk_water_hz != 90) {
         std::cerr << "Use the 3 cm, 120 Hz physics, 90 Hz water configuration.\n";

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iterator>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <type_traits>
@@ -95,6 +96,54 @@ template <int X, int Y, int Z> class WaterSpans {
         int end() const { return begin + count; }
     };
 
+    // A high isolated reservoir can span most logical rows while occupying
+    // very few. Its parcel list creates pages before any workers are started.
+    class SparseRows {
+        static constexpr size_t page_width = 256;
+        struct Page {
+            std::array<Row, page_width> cells{};
+            bool touched = false;
+        };
+        std::vector<std::unique_ptr<Page>> pages;
+        std::vector<int> previous, current;
+    public:
+        explicit SparseRows(size_t extent) : pages((extent + page_width - 1) / page_width) {}
+
+        Row &mark(int id) {
+            const int page_id = id / page_width;
+            auto &page = pages[page_id];
+            if (!page) page = std::make_unique<Page>();
+            if (!page->touched) {
+                page->touched = true;
+                current.push_back(page_id);
+            }
+            return page->cells[id % page_width];
+        }
+
+        void finish_marking() {
+            for (int id : previous)
+                if (!pages[id]->touched) pages[id].reset();
+            previous.swap(current);
+            current.clear();
+            for (int id : previous) pages[id]->touched = false;
+        }
+
+        // Writes after marking only visit known occupied rows.
+        Row &stored(int id) { return pages[id / page_width]->cells[id % page_width]; }
+        const Row &operator[](int id) const {
+            static const Row empty{};
+            const auto &page = pages[id / page_width];
+            return page ? page->cells[id % page_width] : empty;
+        }
+        size_t bytes() const {
+            return pages.capacity() * sizeof(std::unique_ptr<Page>) + previous.size() * sizeof(Page) +
+                (previous.capacity() + current.capacity()) * sizeof(int);
+        }
+    };
+
+    static Row &stored(std::vector<Row> &table, int id) { return table[id]; }
+    static Row &stored(SparseRows &table, int id) { return table.stored(id); }
+
 public:
     struct SurfaceRun {
         int component;
@@ -103,30 +152,50 @@ public:
     };
     using Surfaces = std::vector<std::vector<SurfaceRun>>;
 
-    explicit WaterSpans(int count) : workers(count) {}
+    explicit WaterSpans(int count) : workers(count), rows_by_z(z_blocks),
+        occupied_counts(z_blocks), offsets(z_blocks + 1), weights(z_blocks + 1) {}
 
     HeadWorkers &worker_pool() { return workers; }
 
     template <typename Apply> void rebuild(const std::vector<int> &water_positions, Apply apply) {
         if (water_positions.empty()) return;
         const int highest = *std::max_element(water_positions.begin(), water_positions.end());
+        const size_t extent = size_t(highest / (X * Z) + 1) * slice_rows;
+        // Preserve the contiguous hot path for small workspaces and dense water.
+        if (extent >= 4 * 1024 * 1024 && extent > 4 * uint64_t(water_positions.size())) {
+            if (!sparse_rows) {
+                std::vector<Row>().swap(rows);
+                sparse_rows = std::make_unique<SparseRows>(size_t(Y) * slice_rows);
+            }
+            for (int cell : water_positions) {
+                const int id = cell / 8;
+                Row &row = sparse_rows->mark(id);
+                if (!row.occupied) rows_by_z[cell / X % Z / 8].push_back(id);
+                row.occupied |= uint8_t(1u << (cell % 8));
+            }
+            sparse_rows->finish_marking();
+            connect_runs(*sparse_rows);
+            publish_heads(*sparse_rows, apply);
+            return;
+        }
         ensure_rows(highest / (X * Z) + 1);
         for (int i : water_positions) mark_water(i);
-        propagate_heads(apply);
+        connect_runs(rows);
+        publish_heads(rows, apply);
     }
 
-    template <typename LiquidMotion, typename Apply>
-    void rebuild_rows(const std::vector<uint8_t> &bulk, const LiquidMotion &moving, int height, Apply apply) {
+    template <typename Masks, typename LiquidMotion, typename Apply>
+    void rebuild_rows(const Masks &bulk, const LiquidMotion &moving, int height, Apply apply) {
         mark_rows(bulk, moving, height);
-        connect_runs();
-        publish_heads(apply);
+        connect_runs(rows);
+        publish_heads(rows, apply);
     }
 
-    template <typename LiquidMotion, typename Apply, typename Decide>
-    bool try_pressure_rows(const std::vector<uint8_t> &bulk, const LiquidMotion &moving, int height,
+    template <typename Masks, typename LiquidMotion, typename Apply, typename Decide>
+    bool try_pressure_rows(const Masks &bulk, const LiquidMotion &moving, int height,
             Surfaces &surfaces, Apply apply, Decide can_publish) {
         mark_rows(bulk, moving, height);
-        connect_runs();
+        connect_runs(rows);
         surfaces.resize(workers.count);
         const auto visit_surface_runs = [&](int k, auto visit) {
             for (int z = bands[k]; z < bands[k + 1]; ++z) {
@@ -155,7 +224,7 @@ public:
             });
         });
         if (can_publish(surfaces)) {
-            publish_heads(apply);
+            publish_heads(rows, apply);
             return true;
         }
         workers.run([&](int k) {
@@ -168,15 +237,25 @@ public:
     }
 
 private:
+    int worker_cut(int length, int k) const { return int(int64_t(length) * k / workers.count); }
+
+    static const uint8_t *band_data(const std::vector<uint8_t> &bulk, int row) {
+        return bulk.data() + row;
+    }
+
+    template <typename Masks>
+    static const uint8_t *band_data(const Masks &bulk, int row) { return bulk.band_data(row); }
+
     void ensure_rows(int occupied_layers) {
+        sparse_rows.reset();
         // Joining and scanning the highest occupied layer may read an empty
         // row immediately above it. Keep that sentinel when below the ceiling.
         const size_t extent = size_t(std::min(Y, occupied_layers + 1)) * slice_rows;
         if (rows.size() < extent) rows.resize(extent);
     }
 
-    template <typename LiquidMotion>
-    void mark_rows(const std::vector<uint8_t> &bulk, const LiquidMotion &moving, int height) {
+    template <typename Masks, typename LiquidMotion>
+    void mark_rows(const Masks &bulk, const LiquidMotion &moving, int height) {
         int occupied_layers = height;
         for (const auto &entry : moving)
             occupied_layers = std::max(occupied_layers, entry.first / (X * Z) + 1);
@@ -185,16 +264,16 @@ private:
         // already available from the simulation's live occupancy masks.
         const auto run_bands = [&](auto visit) {
             workers.run([&](int k) {
-                const int first = z_blocks * k / workers.count;
-                const int last = z_blocks * (k + 1) / workers.count;
+                const int first = worker_cut(z_blocks, k);
+                const int last = worker_cut(z_blocks, k + 1);
                 for (int z = first; z < last; ++z) visit(z);
             });
         };
-        std::array<int, z_blocks> occupied_counts{};
         run_bands([&](int z) {
             int count = 0;
             for (int y = 0; y < height; ++y) {
-                auto first = bulk.begin() + y * slice_rows + z * 8 * x_rows;
+                const auto *first = band_data(bulk, y * slice_rows + z * 8 * x_rows);
+                if (!first) continue;
                 count += int(std::count_if(first, first + 8 * x_rows, [](uint8_t mask) { return mask != 0; }));
             }
             occupied_counts[z] = count;
@@ -205,14 +284,15 @@ private:
             auto output = rows_by_z[z].begin();
             for (int y = 0; y < height; ++y) {
                 int row = y * slice_rows + z * 8 * x_rows;
-                const int end = row + 8 * x_rows;
+                const auto *band = band_data(bulk, row);
+                if (!band) continue;
                 // Every band contains a multiple of eight bytes.
-                for (; row < end; row += 8) {
+                for (int i = 0; i < 8 * x_rows; i += 8, row += 8) {
                     uint64_t packed;
-                    std::memcpy(&packed, bulk.data() + row, sizeof(packed));
+                    std::memcpy(&packed, band + i, sizeof(packed));
                     if (!packed) continue;
                     for (int offset = 0; offset < 8; ++offset) {
-                        const uint8_t mask = bulk[row + offset];
+                        const uint8_t mask = band[i + offset];
                         if (!mask) continue;
                         rows[row + offset].occupied = mask;
                         *output++ = row + offset;
@@ -226,8 +306,8 @@ private:
     }
 
 public:
-    template <typename LiquidMotion, typename Accelerate, typename Apply>
-    bool try_accelerated_rows(const std::vector<uint8_t> &bulk, const LiquidMotion &moving, int height,
+    template <typename Masks, typename LiquidMotion, typename Accelerate, typename Apply>
+    bool try_accelerated_rows(const Masks &bulk, const LiquidMotion &moving, int height,
             Accelerate accelerate, Apply apply) {
         struct Bounds {
             int x0 = x_rows, y0 = Y, z0 = Z;
@@ -245,8 +325,9 @@ public:
         workers.run([&](int id) {
             Bounds &box = bounds[id];
             for (int y = 0; y < height; ++y) {
-                for (int z = Z * id / workers.count; z < Z * (id + 1) / workers.count; ++z) {
-                    const uint8_t *line = bulk.data() + y * slice_rows + z * x_rows;
+                for (int z = worker_cut(Z, id); z < worker_cut(Z, id + 1); ++z) {
+                    const uint8_t *line = band_data(bulk, y * slice_rows + z * x_rows);
+                    if (!line) continue;
                     const auto wet = [](uint8_t mask) { return mask != 0; };
                     const auto first = std::find_if(line, line + x_rows, wet);
                     if (first == line + x_rows) continue;
@@ -274,11 +355,13 @@ public:
         accelerator_masks.resize((count + 3) & ~size_t(3));
         std::fill(accelerator_masks.begin() + count, accelerator_masks.end(), 0);
         workers.run([&](int id) {
-            for (int y = levels * id / workers.count; y < levels * (id + 1) / workers.count; ++y) {
+            for (int y = worker_cut(levels, id); y < worker_cut(levels, id + 1); ++y) {
                 for (int z = 0; z < depth; ++z) {
                     const size_t dest = size_t(y * depth + z) * width;
                     const int source = (box.y0 + y) * slice_rows + (box.z0 + z) * x_rows + box.x0;
-                    std::memcpy(accelerator_masks.data() + dest, bulk.data() + source, width);
+                    const auto *line = band_data(bulk, source);
+                    if (line) std::memcpy(accelerator_masks.data() + dest, line, width);
+                    else std::memset(accelerator_masks.data() + dest, 0, width);
                 }
             }
         });
@@ -302,7 +385,7 @@ public:
         // Validate every occupied run before touching the live world's heads.
         std::vector<uint8_t> invalid(workers.count);
         workers.run([&](int id) {
-            for (int y = levels * id / workers.count; y < levels * (id + 1) / workers.count; ++y) {
+            for (int y = worker_cut(levels, id); y < worker_cut(levels, id + 1); ++y) {
                 const size_t begin = size_t(y) * depth * width;
                 for (size_t row = begin; row < begin + depth * width; ++row) {
                     unsigned starts = accelerator_masks[row] & ~(unsigned(accelerator_masks[row]) << 1);
@@ -323,8 +406,8 @@ public:
         const int first_band = box.z0 / 8;
         const int bands = (box.z1 + 7) / 8 - first_band;
         workers.run([&](int id) {
-            const int z0 = std::max(box.z0, (first_band + bands * id / workers.count) * 8);
-            const int z1 = std::min(box.z1, (first_band + bands * (id + 1) / workers.count) * 8);
+            const int z0 = std::max(box.z0, (first_band + worker_cut(bands, id)) * 8);
+            const int z1 = std::min(box.z1, (first_band + worker_cut(bands, id + 1)) * 8);
             for (int y = 0; y < levels; ++y) {
                 for (int z = z0; z < z1; ++z) {
                     const int source = (box.y0 + y) * slice_rows + z * x_rows + box.x0;
@@ -348,6 +431,9 @@ public:
 
     size_t scratch_bytes() const {
         size_t bytes = rows.capacity() * sizeof(Row) + spans.capacity() * sizeof(Span);
+        if (sparse_rows) bytes += sparse_rows->bytes();
+        bytes += rows_by_z.capacity() * sizeof(std::vector<int>) + accelerator_masks.capacity() + accelerator_heads.capacity();
+        bytes += (occupied_counts.capacity() + offsets.capacity() + weights.capacity() + bands.capacity()) * sizeof(int);
         for (const auto &rows : rows_by_z) bytes += rows.capacity() * sizeof(int);
         return bytes;
     }
@@ -359,19 +445,12 @@ private:
         row.occupied |= uint8_t(1u << (i % 8));
     }
 
-    template <typename Apply> void propagate_heads(Apply apply) {
-        connect_runs();
-        publish_heads(apply);
-    }
-
-    void connect_runs() {
-        std::array<int, z_blocks + 1> offsets{};
-        std::array<int, z_blocks + 1> weights{};
+    template <typename Table> void connect_runs(Table &table) {
         for (int z = 0; z < z_blocks; ++z) {
             offsets[z + 1] = offsets[z];
             weights[z + 1] = weights[z] + int(rows_by_z[z].size());
             for (int id : rows_by_z[z]) {
-                const unsigned mask = rows[id].occupied;
+                const unsigned mask = table[id].occupied;
                 offsets[z + 1] += popcount(mask & ~(mask << 1));
             }
         }
@@ -380,13 +459,13 @@ private:
         bands.front() = 0;
         bands.back() = z_blocks;
         for (int k = 1; k < workers.count; ++k)
-            bands[k] = int(std::lower_bound(weights.begin(), weights.end(), weights.back() * k / workers.count) - weights.begin());
+            bands[k] = int(std::lower_bound(weights.begin(), weights.end(), worker_cut(weights.back(), k)) - weights.begin());
 
         workers.run([&](int k) {
             for (int z = bands[k]; z < bands[k + 1]; ++z) {
                 int id = offsets[z];
                 for (int row_id : rows_by_z[z]) {
-                    Row &row = rows[row_id];
+                    Row &row = stored(table, row_id);
                     row.begin = id;
                     unsigned mask = row.occupied;
                     while (mask != 0) {
@@ -403,22 +482,22 @@ private:
             // changes can later wake chunks without atomics or copies.
             for (int z = bands[k]; z < bands[k + 1]; ++z)
                 for (int row_id : rows_by_z[z])
-                    join_inside(row_id, bands[k + 1] * 8);
+                    join_inside(table, row_id, bands[k + 1] * 8);
         });
 
         for (int k = 1; k < workers.count; ++k) {
             const int seam = bands[k] * 8;
             if (seam == 0 || seam == Z || (k > 1 && bands[k] == bands[k - 1])) continue;
             for (int row : rows_by_z[bands[k] - 1])
-                if (row / x_rows % Z == seam - 1) pair_rows(row, row + x_rows);
+                if (row / x_rows % Z == seam - 1) pair_rows(table, row, row + x_rows);
         }
     }
 
-    template <typename Apply> void publish_heads(Apply apply) {
+    template <typename Table, typename Apply> void publish_heads(Table &table, Apply apply) {
         workers.run([&](int k) {
             for (int z = bands[k]; z < bands[k + 1]; ++z) {
                 for (int row_id : rows_by_z[z]) {
-                    Row &row = rows[row_id];
+                    Row &row = stored(table, row_id);
                     for (int id = row.begin; id < row.end(); ++id) {
                         const Span &span = spans[id];
                         const int head = spans[root(id)].head;
@@ -442,10 +521,11 @@ private:
 
     HeadWorkers workers;
     std::vector<Row> rows;
+    std::unique_ptr<SparseRows> sparse_rows;
     std::vector<Span> spans;
     std::vector<uint8_t> accelerator_masks, accelerator_heads;
-    std::array<std::vector<int>, z_blocks> rows_by_z;
-    std::vector<int> bands;
+    std::vector<std::vector<int>> rows_by_z;
+    std::vector<int> occupied_counts, offsets, weights, bands;
 
     static int first_bit(unsigned bits) {
 #if defined(__GNUC__) || defined(__clang__)
@@ -488,8 +568,8 @@ private:
         spans[a].head = std::max(spans[a].head, spans[b].head);
     }
 
-    void pair_rows(int a, int b) {
-        const Row &first = rows[a], &second = rows[b];
+    template <typename Table> void pair_rows(const Table &table, int a, int b) {
+        const Row &first = table[a], &second = table[b];
         if (!(first.occupied & second.occupied)) return;
         int ai = first.begin, bi = second.begin;
         while (ai < first.end() && bi < second.end()) {
@@ -502,12 +582,12 @@ private:
         }
     }
 
-    void join_inside(int row_id, int last_z) {
-        const Row &row = rows[row_id];
-        if ((row.occupied & 128) && row_id % x_rows != x_rows - 1 && (rows[row_id + 1].occupied & 1))
-            join(row.end() - 1, rows[row_id + 1].begin);
-        if (row_id / x_rows % Z + 1 < last_z) pair_rows(row_id, row_id + x_rows);
-        if (row_id / slice_rows + 1 < Y) pair_rows(row_id, row_id + slice_rows);
+    template <typename Table> void join_inside(const Table &table, int row_id, int last_z) {
+        const Row &row = table[row_id];
+        if ((row.occupied & 128) && row_id % x_rows != x_rows - 1 && (table[row_id + 1].occupied & 1))
+            join(row.end() - 1, table[row_id + 1].begin);
+        if (row_id / x_rows % Z + 1 < last_z) pair_rows(table, row_id, row_id + x_rows);
+        if (row_id / slice_rows + 1 < Y) pair_rows(table, row_id, row_id + slice_rows);
     }
 };
 

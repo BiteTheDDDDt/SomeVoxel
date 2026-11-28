@@ -2,9 +2,9 @@ private:
     // Air carries a coarse moisture reserve in liquid-voxel equivalents. It
     // stays separate from visible steam and does not occupy material cells.
     static constexpr int humidity_width = 4 * refinement;
-    static constexpr int humidity_nx = nx / humidity_width;
-    static constexpr int humidity_ny = ny / humidity_width;
-    static constexpr int humidity_nz = nz / humidity_width;
+    static constexpr int humidity_nx = 1 + (nx - 1) / humidity_width;
+    static constexpr int humidity_ny = 1 + (ny - 1) / humidity_width;
+    static constexpr int humidity_nz = 1 + (nz - 1) / humidity_width;
     static constexpr int humidity_size = humidity_nx * humidity_ny * humidity_nz;
     static constexpr float humidity_cell = humidity_width * scale;
     static constexpr float reference_volume = refinement * refinement * refinement / 64.f;
@@ -23,7 +23,7 @@ private:
         V3 point;
     };
 
-    std::array<HumidityCell, humidity_size> humidity{};
+    std::vector<HumidityCell> humidity = std::vector<HumidityCell>(humidity_size);
     int depleted_humidity_cells = 0;
     int64_t air_water = 0;
     int64_t air_collected = 0;
@@ -43,7 +43,7 @@ private:
     }
 
     void reset_humidity() {
-        std::array<int, humidity_size> sources{};
+        std::vector<int> sources(humidity_size);
         const auto record = [&](int i, int moisture) {
             const I3 p = decode(i);
             if (kind_at(p + I3(0, 1, 0)) != Empty) return;
@@ -54,8 +54,7 @@ private:
         for (int i : element_cells(Mud)) record(i, 29);
         for (int i : element_cells(Grass)) record(i, 15);
 
-        std::array<int, humidity_size> climate{};
-        climate.fill(5);
+        std::vector<int> climate(humidity_size, 5);
         for (int y = 0; y < humidity_ny; ++y) {
             for (int z = 0; z < humidity_nz; ++z) {
                 for (int x = 0; x < humidity_nx; ++x) {
@@ -149,7 +148,9 @@ private:
     V3 nearest_humidity_point(I3 p) const {
         const V3 edge(scale * 0.2f, scale * 0.2f, scale * 0.2f);
         const V3 low = V3(p) * humidity_cell + edge;
-        return condensation_point.clamp(low, low + V3(humidity_cell, humidity_cell, humidity_cell) - edge * 2.f);
+        const V3 full_high = low + V3(humidity_cell, humidity_cell, humidity_cell) - edge * 2.f;
+        const V3 high = full_high.clamp({}, V3(dimensions()) * scale - edge);
+        return condensation_point.clamp(low, high);
     }
 
     void condense_ambient_water(int budget) {

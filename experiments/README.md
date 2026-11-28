@@ -1,8 +1,52 @@
 # Parallel simulation experiments
 
-These probes run independently of the production solver. Measurements below used a Ryzen 9 8945HX and a GeForce RTX 5070 Ti Laptop GPU.
+The scale, rate and SomeAvatar replays exercise the production solver. The CPU tile and GPU experiments compare alternative solvers. Measurements below used a Ryzen 9 8945HX and a GeForce RTX 5070 Ti Laptop GPU.
 
 [Follow-up experiments on rate, CPU reconstruction and numeric precision](performance_precision.md)
+
+### Single-world scale and contact replay
+
+Build `somevoxel_scale_bench` in Release with `SOMEVOXEL_BUILD_EXPERIMENTS=ON`. Each invocation runs a one-sand-worker reference followed by the requested number of fresh-world replays at the selected worker limit. Water uses the same build setting throughout.
+
+```sh
+somevoxel_scale_bench sparse 4 64 2
+somevoxel_scale_bench dense 4 64 2
+somevoxel_scale_bench mixed 4 96 2
+somevoxel_scale_bench mixed 4 48 2 --profile
+somevoxel_scale_bench contact 4
+somevoxel_scale_bench flight 4 45 2 --profile
+somevoxel_scale_bench distant 4 45 2 --profile
+somevoxel_scale_bench terrain 4 2 1
+```
+
+The arguments after the scene are the sand-worker limit, tick count, and number of comparison runs. A zero tick count uses the scene default. The `sparse` scene suspends two small sand deposits near opposite map corners, one near the top. It also reloads an empty map and checks the old inventory. Use refinement 18 to exercise 846,526,464 logical cells. The `dense` scene suspends 40 horizontal sheets at the default dimensions, giving 1,105,920 loose grains room to fall. The `mixed` scene drops sand into a tank of water while a moving field pulls and releases the grains. The `contact` scene drops a slab onto stationary sand across chunk boundaries and checks the settled layers and shaft walls after 0.65 simulated seconds.
+
+For a larger physical map at the original 4.5 cm pitch, configure with `-DSOMEVOXEL_LAYOUT_X=1024 -DSOMEVOXEL_LAYOUT_Y=33 -DSOMEVOXEL_LAYOUT_Z=384 -DSOMEVOXEL_REFINEMENT=4`. This yields a 184.32 × 5.94 × 69.12 m world with a partial top chunk. The two-map SomeAvatar replay and historical rate experiments use their original authored dimensions to reproduce published figures.
+
+The `terrain` scene fills the bottom half of the map with stone and places a separate nine-cell slab above it. The replay checks the bedrock, the top of the anchored formation and the detached slab.
+
+Rows report construction and load time, tracked storage after the last step, and P50/P95 wall time per production `World::step()` after warmup. The storage columns distinguish grid structures, particle records and sand worker buffers. Whole-process memory also includes other solver state, allocator overhead and rendering when attached. `moved_peak` is the maximum loose-sand move count reported for one tick. Each tick checks sand and water inventories. Midpoint and final checksums cover ordered granular motion records, backing material and occupant IDs, water positions, heads and active liquid motion. A mismatch against the serial reference exits with a failure.
+
+`--profile` enables the sweep counters in every comparison run and reports the number of parallel integrations and contacts. The mixed regression uses 27,648 sand grains and 17,500 water cells and checks that a multi-worker run actually uses the parallel path.
+
+The `flight` regression drops twelve 64 × 64 sand sheets past a narrow stone pier onto a solid floor. Workers must reproduce the serial reference as unsupported grains pass neighboring columns that have already made contact.
+
+The `distant` regression adds a water pocket at the edge of the sheets, a player body beneath them, and a distant packed body above an 18,432-cell reservoir. The water volume and head digest check interaction with the liquid solver. `parallel_contacts` counts supported impacts handled by workers and `parallel_sand_impulses` counts their momentum transfers between two grains.
+
+Windows Release measurements on the Ryzen 9 8945HX used 120 Hz simulation, 60 Hz water and four water workers. Run `dense 4 64 2` at the default dimensions. For the 1 cm replay configure `SOMEVOXEL_REFINEMENT=18`, `SOMEVOXEL_EXPERIMENTAL_SIMULATION_HZ=120`, `SOMEVOXEL_EXPERIMENTAL_WATER_HZ=60` and `SOMEVOXEL_PARALLEL_WATER_WORKERS=4`, then run `dense 4 40 2`. Each dense replay started with 1,105,920 suspended grains. The first eight ticks were excluded from timings. The single-thread and both four-thread runs matched the midpoint and final state checksums. Profiling counters were disabled for timing.
+
+| Dense replay | Measured ticks | P50 per step, 1 worker | P50 per step, 4 workers | P95 per step, 1 worker | P95 per step, 4 workers |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4.5 cm, 288 × 144 × 224 | 56 | 90.0 ms | 16.7–17.0 ms | 112.3 ms | 46.0–46.1 ms |
+| 1 cm, 1296 × 648 × 1008 | 32 | 135.4 ms | 49.9–50.9 ms | 169.2 ms | 88.4–90.1 ms |
+
+The 1 cm run recorded 21,939,400 sand moves in 40 ticks. At the last tick its tracked grid structures occupied 59.55 MiB, its particle records 42.19 MiB and its four-worker sand buffers 0.71 MiB. The four-thread 4.5 cm `distant` replay processed 318,260 support contacts in 45 ticks, including 233,210 transfers of momentum between two sand grains. Its particle and water checksum matched the ordered reference.
+
+On the 4096 × 132 × 1536 map, `terrain 4 2 1` loaded the 415,236,096-cell anchored half and the loose slab in 6.8–9.7 ms. The grid occupied 8.81 MiB. In `sparse 4 64 2`, two distant pockets with a total of 1,728 grains used 14.22 MiB of grid storage after 64 ticks. Both scenes exercised the same production `load_boxes` and `step` entry points.
+
+On the SomeAvatar 3 cm mixed-material route, the released game measured 54.6 ms whole-frame P95 at 1280 × 800 in Vulkan Forward+. An intermediate four-worker build measured 67.2 ms. In the release phase of the two maps, only 3.8% and 0.6% of initially planned chunk layers committed particles. Scheduling those batches consumed 4.5 and 2.3 ms per physics tick. The final scheduler measures the whole sweep and skips planning when the ordered path wins.
+
+Two runs of the adaptive scheduler alone measured 55.8 and 53.4 ms whole-frame P95, and 50.8 and 48.9 ms for the two physics steps, compared with 49.6 ms for physics in the released game. Each run took 390 samples and ended with 126,384 loose grains, 6,337 gravel particles and 311,040 water cells. On this mixed gameplay route the scheduler alone produced frame times overlapping the released game's result. Subsequent changes specialize the ordered sweep and contact response for loose unit sand and provide compact instanced water faces to the game renderer. SomeAvatar 0.21.27 also trains its native builds separately for each grid pitch.
 
 ### Local sand work
 
@@ -56,7 +100,7 @@ Sand starts above a floor and beside an internal wall. A local spring accelerati
 
 At 3 cm and 120 Hz, three runs with 179,712 loose grains measured 47.7–50.1 ms P95 in the merged world and 54.1–61.6, 28.0–29.2 and 15.0–17.3 ms for 1, 2 and 4 workers in the partitioned replay. Partitioned results match across worker counts, including the final occupancy checksum, but differ from the merged world. Both conserve mass and report a 1.332 N·s peak contact impulse. The merged world fractures 180 cells and the partitions fracture 176. A diagnostic run raising the global compaction job limit reduced the discrepancy. Sorting packed bodies by position in the same diagnostic matched final sand volume and fracture counts, while occupancy still differed.
 
-Build Release with `SOMEVOXEL_BUILD_EXPERIMENTS=ON`, `SOMEVOXEL_REFINEMENT=6`, `SOMEVOXEL_EXPERIMENTAL_SIMULATION_HZ=120` and `SOMEVOXEL_EXPERIMENTAL_WATER_HZ=90` for this replay. Use `--require-merged-parity` to make the mismatch fail the benchmark. The experiment duplicates the dense grid and can only schedule isolated worlds.
+Build Release with `SOMEVOXEL_BUILD_EXPERIMENTS=ON`, `SOMEVOXEL_REFINEMENT=6`, `SOMEVOXEL_EXPERIMENTAL_SIMULATION_HZ=120`, `SOMEVOXEL_EXPERIMENTAL_WATER_HZ=90` and `SOMEVOXEL_EXPERIMENTAL_WATER_SWEEP_PHASE=OFF` for this replay. The sweep-phase setting affects admission order even in a dry scene. Use `--require-merged-parity` to make the mismatch fail the benchmark. The experiment duplicates the dense grid and can only schedule isolated worlds.
 
 Run `somevoxel_isolated_sweep_bench --shared-budget` to use the coordinated replay. The workers gather sand-compaction events, a coordinator applies the production limit once in sweep order, and the replay reconstructs the serial gravel order from packed-body additions and swap-erases. Every worker starts with the same static terrain. Final comparison composes all changes to that terrain over the entire grid and rejects overlapping writes.
 
@@ -71,7 +115,7 @@ somevoxel_sand_world_bench experiments/fixtures/sand_world_3cm.txt check
 somevoxel_sand_world_bench experiments/fixtures/sand_world_3cm.txt timing
 ```
 
-Compare the complete `check` output across builds with `SOMEVOXEL_PARALLEL_SAND_WORKERS=1` and `=4`. It reports a full-grid material hash, sand and water inventories, particle movement counts, fractures and peak stone-contact impulse at ticks 2, 70, 240, 360 and 480 in each map. The independent `timing` run reports the wall time of two `World::step()` calls per sample, after the first 45 batches of each map. The default is 240 batches per map. Append a shorter batch count for a smoke check.
+Compare the complete `check` output between revisions or worker limits. It reports a full-grid material hash, sand and water inventories, particle movement counts, fractures and peak stone-contact impulse at ticks 2, 70, 240, 360 and 480 in each map. The independent `timing` run reports the wall time of two `World::step()` calls per sample, after the first 45 batches of each map. The default is 240 batches per map. The optional arguments after the mode are batch count and per-world sand-worker limit. For example, `timing 240 1` and `timing 240 4` use the same binary and water solver.
 
 Two alternating Release runs per build on a Ryzen 9 8945HX measured the following ranges. The baseline was `d185842`, water used four workers, and each map contributed 195 samples per run.
 

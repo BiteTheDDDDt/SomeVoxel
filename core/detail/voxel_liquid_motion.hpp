@@ -7,7 +7,7 @@ private:
     bool liquid_motion_has_room() const { return liquid_motion.size() < liquid_motion_budget; }
 
     Grain &ensure_liquid_motion(int index) {
-        voxels[index].liquid_moving = true;
+        voxels.edit(index).liquid_moving = true;
         sync_bulk_water(index);
         return liquid_motion.try_emplace(index, Grain{index, index, tick}).first->second;
     }
@@ -16,7 +16,7 @@ private:
     const Grain &liquid_particle(int index) const { return liquid_motion.at(index); }
 
     void remove_liquid_motion(int index) {
-        voxels[index].liquid_moving = false;
+        voxels.edit(index).liquid_moving = false;
         sync_bulk_water(index);
         liquid_motion.erase(index);
     }

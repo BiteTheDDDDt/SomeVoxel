@@ -2,33 +2,108 @@
 #include <cmath>
 #include <iostream>
 
+static bool sparse_row_masks() {
+    constexpr int width = 24, height = 4, depth = 24;
+    constexpr int band = 8 * (width / 8), rows = width * height * depth / 8;
+    somevoxel::RowMasks<rows, band, true> masks;
+    if (masks.bytes() || masks[rows - 1] || masks.band_data(rows - 1)) return false;
+    if (!masks.set_bit(band - 1, 1, true) || masks.set_bit(band - 1, 2, true)) return false;
+    const size_t one_band = masks.bytes();
+    if (masks.set_bit(band - 1, 1, false) || masks[band - 1] != 2) return false;
+    if (!masks.set_bit(band, 4, true) || masks.bytes() <= one_band) return false;
+    if (!masks.set_bit(band - 1, 2, false) || masks.band_data(band - 1) || masks.bytes() != one_band) return false;
+    masks.clear();
+    if (masks[band] || masks.band_data(band)) return false;
+
+#ifdef SOMEVOXEL_PARALLEL_WATER_WORKERS
+    const int first = width * 7 + 23; // Last X, immediately before the Z-band boundary.
+    const int across = first + width;
+    const int higher = across + width * depth;
+    const int isolated = width * height * depth - 1;
+    for (int cell : {first, across, higher, isolated}) masks.set_bit(cell / 8, uint8_t(1u << (cell % 8)), true);
+    somevoxel::WaterSpans<width, height, depth> solver(2);
+    std::vector<int> heads(width * height * depth);
+    const std::unordered_map<int, int> moving;
+    solver.rebuild_rows(masks, moving, height, [&](int cell, int head) { heads[cell] = head; });
+    if (heads[first] != 2 || heads[across] != 2 || heads[higher] != 2 || heads[isolated] != height ||
+            std::count_if(heads.begin(), heads.end(), [](int head) { return head != 0; }) != 4) return false;
+    // The cropped box spans absent bands and starts partway through an X line.
+    const auto accelerate = [&](const std::vector<uint8_t> &input, int w, int h, int d,
+                                std::vector<uint8_t> &output) {
+        if (w != 1 || h != height || d != depth - 7) return false;
+        std::vector<uint8_t> expected(input.size(), 0);
+        output.assign(w * h * d, 0);
+        for (int cell : {first, across, higher, isolated}) {
+            const int row = cell / (width * depth) * d + cell / width % depth - 7;
+            expected[row] = uint8_t(1u << (cell % 8));
+            output[row] = uint8_t(heads[cell]);
+        }
+        return expected == input;
+    };
+    std::vector<int> published(heads.size());
+    if (!solver.try_accelerated_rows(masks, moving, height, accelerate,
+            [&](int cell, int head) { published[cell] = head; }) || published != heads) return false;
+#endif
+    return true;
+}
+
 static bool water_head_selection() {
     const auto check = [](bool faster_gpu) {
-        somevoxel::detail::WaterHeadSelection selector;
+        somevoxel::detail::BackendTiming selector;
         const int cpu = faster_gpu ? 400 : 100, gpu = faster_gpu ? 100 : 400;
         for (int run = 0; run < 8; ++run) {
-            const bool device = selector.choose_gpu(1000, 100, 0);
+            const bool device = selector.use_alternative(1000, 100, 0);
             if (device != bool(run & 1)) return false;
             // Cold-start cost and an isolated outlier cannot pick the winner.
             selector.measured(run < 2 || run == 6 || run == 7 ? 5000 : (device ? gpu : cpu));
         }
         for (int run = 0; run < 16; ++run) {
-            if (selector.choose_gpu(1000, 100, 0) != faster_gpu) return false;
+            if (selector.use_alternative(1000, 100, 0) != faster_gpu) return false;
             selector.measured(1);
         }
-        if (selector.choose_gpu(2200, 100, 0)) return false;
+        if (selector.use_alternative(2200, 100, 0)) return false;
         selector.measured(cpu);
-        if (!selector.choose_gpu(2200, 100, 0)) return false;
-        selector.gpu_failed();
+        if (!selector.use_alternative(2200, 100, 0)) return false;
+        selector.reject_alternative();
         for (int run = 0; run < 96; ++run) {
-            if (selector.choose_gpu(2200, 100, 0)) return false;
+            if (selector.use_alternative(2200, 100, 0)) return false;
             selector.measured(cpu);
         }
-        if (selector.choose_gpu(2200, 100, 0)) return false;
+        if (selector.use_alternative(2200, 100, 0)) return false;
         selector.measured(cpu);
-        return selector.choose_gpu(2200, 100, 0);
+        return selector.use_alternative(2200, 100, 0);
     };
     return check(true) && check(false);
+}
+
+static bool passive_water_sweep(somevoxel::World &world) {
+    using somevoxel::Vec3;
+    using somevoxel::World;
+    // The reservoir touches the world floor and two horizontal boundaries.
+    // Draining across x=24 exposes cells within an X row and across chunks.
+    const int32_t layout[] = {0, 0, 0, 24, 16, 24, World::Water,
+        36, 0, 0, 37, 20, 25, World::Stone, 0, 0, 24, 36, 20, 25, World::Stone,
+        12, 16, 8, 16, 18, 12, World::Sand};
+    const float scale = world.status().cell_size;
+    std::vector<uint8_t> expected;
+    for (bool passive : {false, true}) {
+        if (!world.load_boxes(layout, std::size(layout))) return false;
+        // A distant field selects the individual-parcel sweep without exerting
+        // force anywhere in this tank. Replay exactly the same initial state.
+        world.set_water_field(Vec3(10.f, 2.f, 8.f), !passive);
+        size_t index = 0;
+        for (int tick = 0; tick < 16; ++tick) {
+            world.step();
+            for (int y = 0; y < 20; ++y)
+                for (int z = 0; z < 25; ++z)
+                    for (int x = 0; x < 37; ++x, ++index) {
+                        const auto kind = uint8_t(world.sample(Vec3(x + .5f, y + .5f, z + .5f) * scale));
+                        if (!passive) expected.push_back(kind);
+                        else if (kind != expected[index]) return false;
+                    }
+        }
+    }
+    return true;
 }
 
 static bool communicating_vessels(somevoxel::World &world) {
@@ -332,16 +407,52 @@ static bool sand_cast_strength(somevoxel::World &world) {
     return true;
 }
 
+static bool connected_stone_layout(somevoxel::World &world) {
+    using somevoxel::Cell;
+    using somevoxel::Vec3;
+    using somevoxel::World;
+    // The forward Z bridge joins an initially unsupported run to the pier.
+    // The block one diagonal step beyond the bridge stays detached.
+    const int32_t layout[] = {
+        2, 0, 2, 3, 4, 3, World::Stone,
+        8, 3, 2, 13, 4, 3, World::Stone,
+        2, 3, 3, 13, 4, 4, World::Stone,
+        12, 4, 2, 14, 5, 3, World::Stone,
+        14, 4, 3, 16, 5, 4, World::Stone,
+    };
+    if (!world.load_boxes(layout, sizeof(layout) / sizeof(layout[0]))) return false;
+    const float scale = world.status().cell_size;
+    const auto at = [&](Cell p) { return world.sample((Vec3(p) + Vec3(0.5f, 0.5f, 0.5f)) * scale); };
+    return at({2, 0, 2}) == World::Bedrock && at({8, 3, 2}) == World::Stone &&
+        at({13, 4, 2}) == World::Stone && at({14, 4, 3}) == World::Rock;
+}
+
 int main() {
+    if (!sparse_row_masks()) {
+        std::cerr << "Sparse row masks lost occupancy at a band boundary\n";
+        return 1;
+    }
     if (!water_head_selection()) {
         std::cerr << "Water head backend selection or GPU failure recovery failed\n";
         return 1;
     }
     using somevoxel::World;
     World world;
+    if (!connected_stone_layout(world)) {
+        std::cerr << "Layout stone did not follow face connectivity to bedrock\n";
+        return 1;
+    }
+    if (!passive_water_sweep(world)) {
+        std::cerr << "Passive water diverged from the parcel sweep through an opening\n";
+        return 1;
+    }
     const int32_t floor[] = {0, 0, 0, 32, 1, 32, World::Stone};
     if (!world.load_boxes(floor, sizeof(floor) / sizeof(floor[0]))) return 1;
     const auto dry_grid = world.status().dense_grid_bytes;
+    if (world.status().chunks != 0) {
+        std::cerr << "Static floor scheduled empty chunks\n";
+        return 1;
+    }
     world.step();
     world.step();
     if (world.status().dense_grid_bytes != dry_grid) {
@@ -358,6 +469,10 @@ int main() {
         return 1;
     }
     const auto initial = world.status();
+    if (initial.chunks != 2) {
+        std::cerr << "A sparse load should schedule its two occupied mobile chunks\n";
+        return 1;
+    }
     const int ticks = int(1.f / initial.step_seconds);
     for (int tick = 0; tick < ticks; ++tick) world.step();
     const auto current = world.status();

@@ -13,9 +13,12 @@ struct SandSweepStats {
     int64_t form_scanned = 0;
     int64_t water_form_scanned = 0;
     int64_t integrated = 0;
+    int64_t parallel_integrated = 0;
     int64_t tested_faces = 0;
     int64_t crossed_faces = 0;
     int64_t contacts = 0;
+    int64_t parallel_contacts = 0;
+    int64_t parallel_sand_impulses = 0;
     int64_t time_us = 0;
     int64_t collect_us = 0; // Active chunk enumeration, included in time_us.
 };
@@ -28,6 +31,10 @@ struct WorldStats {
     int64_t voxel_bytes = 0;
     int64_t grain_bytes = 0;
     int64_t dense_grid_bytes = 0;
+    // Inventory and motion-vector capacities plus the live active-liquid map entries.
+    int64_t particle_record_bytes = 0;
+    // Retained buffers for parallel sand preparation, pressure samples and dry sweeps.
+    int64_t sand_workspace_bytes = 0;
     int64_t sand = 0;
     int64_t gravel = 0;
     int64_t sand_volume = 0;

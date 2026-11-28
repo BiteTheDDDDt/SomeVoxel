@@ -102,7 +102,7 @@ public:
                 ordered.push_back(grain);
                 identities.push_back(world->replay_gravel_ids[old]);
                 ordered_ranks.push_back(world->replay_gravel_ranks[old]);
-                World::each_cube(grain.position, grain.extent, [&](int i) { world->voxels[i].occupant = next; });
+                World::each_cube(grain.position, grain.extent, [&](int i) { world->voxels.edit(i).occupant = next; });
                 if (auto strain = world->packed_strain.find(old); strain != world->packed_strain.end())
                     strains.emplace(next, strain->second);
             }
@@ -116,7 +116,7 @@ public:
     static std::vector<uint8_t> terrain(const World &world) {
         std::vector<uint8_t> kinds;
         kinds.reserve(world.voxels.size());
-        for (const auto &voxel : world.voxels) kinds.push_back(voxel.kind);
+        for (size_t i = 0; i < world.voxels.size(); ++i) kinds.push_back(world.voxels[i].kind);
         return kinds;
     }
 

@@ -2,6 +2,7 @@
 
 #include "../core/world.hpp"
 #include <godot_cpp/variant/array.hpp>
+#include <godot_cpp/variant/aabb.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/packed_color_array.hpp>
 #include <godot_cpp/variant/packed_float32_array.hpp>
@@ -22,6 +23,12 @@ class WorldPresentation final : public World {
     using I3 = Cell;
     uint32_t sand_visibility_tick = 0;
     bool sand_visibility_moved = false;
+    std::unordered_set<int> published_water_patches, published_stone_patches;
+
+    static void remember_patch(std::unordered_set<int> &published, int id, const godot::Array &mesh) {
+        if (mesh.is_empty()) published.erase(id);
+        else published.insert(id);
+    }
 
 #ifdef SOMEVOXEL_PARALLEL_RENDER_WORKERS
     mutable std::unique_ptr<HeadWorkers> render_workers;
@@ -29,6 +36,32 @@ class WorldPresentation final : public World {
 #endif
 
 public:
+    bool load_boxes(const int32_t *layout, size_t length) {
+        if (!World::load_boxes(layout, length)) return false;
+        // First clear draws that survived the previous map. The input boxes
+        // bound every initially wet patch and every patch containing terrain.
+        std::fill(water_dirty.begin(), water_dirty.end(), 0);
+        std::fill(stone_dirty.begin(), stone_dirty.end(), 0);
+        for (int id : published_water_patches) water_dirty[id] = 1;
+        for (int id : published_stone_patches) stone_dirty[id] = 1;
+        stone_patch_heights.assign(stone_dirty.size(), 0);
+        for (size_t i = 0; i < length; i += 7) {
+            const bool stone = layout[i + 6] == Stone;
+            if (!stone && layout[i + 6] != Water) continue;
+            const int width = stone ? stone_patch_width : patch_width;
+            const int columns = stone ? stone_patch_x : patch_x;
+            auto &dirty = stone ? stone_dirty : water_dirty;
+            for (int z = layout[i + 2] / width; z <= (layout[i + 5] - 1) / width; ++z) {
+                for (int x = layout[i] / width; x <= (layout[i + 3] - 1) / width; ++x) {
+                    const int id = z * columns + x;
+                    dirty[id] = 1;
+                    if (stone) stone_patch_heights[id] = std::max(stone_patch_heights[id], uint16_t(layout[i + 4]));
+                }
+            }
+        }
+        return true;
+    }
+
     godot::PackedFloat32Array sand_buffer(float alpha) const {
         return build_particle_buffer(Sand, alpha, grain_count(), nullptr);
     }
@@ -151,9 +184,6 @@ public:
 #include "detail/sand_tiles.hpp"
 
     godot::Array sand_snapshot(bool cull, int previous_rows) {
-        // RGBA32F stores exact integers through 2^24. The pair of coordinates
-        // per channel therefore fits for dimensions up to 4096 cells.
-        if constexpr (nx > 4096 || ny > 4096 || nz > 4096) return {};
         if (cull) update_sand_visibility();
         const int sand_count = int(cull ? visible_sand.size() : grains.size());
         const int count = sand_count + int(gravel.size());
@@ -165,7 +195,7 @@ public:
         if (count != 0 && previous_rows >= needed && previous_rows <= 16384 &&
                 previous_rows <= padded + std::max(padded / 2, 4))
             rows = previous_rows;
-        constexpr I3 bits(coordinate_bits(nx), coordinate_bits(ny), coordinate_bits(nz));
+        constexpr I3 bits = sand_texture_layout();
         constexpr size_t texel_bytes = 4 * sizeof(float);
         godot::PackedByteArray data;
         if (data.resize(size_t(rows) * width * texel_bytes) != godot::OK) return {};
@@ -283,7 +313,7 @@ public:
         return buffer;
     }
 
-    godot::Array build_surface(int material, const std::vector<int> &water_selection, int stone_patch = -1) const {
+    godot::Array build_surface(int material, const std::vector<int> &water_selection, int stone_patch = -1, bool pack_water = false) const {
         using namespace godot;
         struct Face { I3 normal; I3 origin; I3 u; I3 v; };
         struct VisibleFace { I3 voxel; uint8_t face; uint8_t length; };
@@ -338,16 +368,50 @@ public:
             const int z0 = (stone_patch / stone_patch_x) * stone_patch_width;
             const int x1 = std::min(nx, x0 + stone_patch_width);
             const int z1 = std::min(nz, z0 + stone_patch_width);
-            for (int y = 0; y < ny; ++y)
+            const int height = stone_patch_heights.empty() ? ny : stone_patch_heights[stone_patch];
+            for (int y = 0; y < height; ++y)
                 for (int z = z0; z < z1; ++z)
-                    for (int i = flat({x0, y, z}), end = i + x1 - x0; i < end; ++i)
+                    for (int i = flat({x0, y, z}), end = i + x1 - x0; i < end; ++i) {
                         if (intact_stone(voxels[i].kind)) append_faces(i);
+                        else if constexpr (paged_voxels) i = std::min(end, int(voxels.uniform_end(i))) - 1;
+                    }
         } else {
-            for (int i = 0; i < int(voxels.size()); ++i)
+            for (int i = 0; i < int(voxels.size()); ++i) {
                 if (voxels[i].kind == material || (material == Stone && intact_stone(voxels[i].kind))) append_faces(i);
+                else if constexpr (paged_voxels) i = int(voxels.uniform_end(i)) - 1;
+            }
         }
         if (visible.empty()) return {};
 
+        if (pack_water) {
+            // One RG32F texel per original quad. High and low parts of the flat
+            // index are exact even on maps exceeding a float's integer range.
+            int width = 128;
+            while (visible.size() > size_t(width) * 16384 && width < 16384) width *= 2;
+            if (visible.size() > size_t(width) * 16384) return {};
+            const int rows = (int(visible.size()) + width - 1) / width;
+            const int padded = rows > 4 ? (rows + 3) & ~3 : rows;
+            PackedByteArray bytes;
+            if (bytes.resize(int64_t(padded) * width * 2 * sizeof(float)) != OK) return {};
+            uint8_t *out = bytes.ptrw();
+            I3 low(nx, ny, nz), high(0, 0, 0);
+            for (const VisibleFace &entry : visible) {
+                const int cell = flat(entry.voxel);
+                const bool deep = surface_water_at(entry.voxel + I3(0, -1, 0));
+                const int flags = (cell & 255) | (entry.face << 8) | ((entry.length - 1) << 11) | (int(deep) << 14);
+                const float texel[2] = {float(cell >> 8), float(flags)};
+                std::memcpy(out, texel, sizeof(texel));
+                out += sizeof(texel);
+                const Face &face = faces[entry.face];
+                const I3 from = entry.voxel + face.origin;
+                const I3 to = from + face.u * entry.length + face.v;
+                low = {std::min(low.x, from.x), std::min(low.y, from.y), std::min(low.z, from.z)};
+                high = {std::max(high.x, to.x), std::max(high.y, to.y), std::max(high.z, to.z)};
+            }
+            std::memset(out, 0, (size_t(padded) * width - visible.size()) * 2 * sizeof(float));
+            const auto begin = to_godot(V3(low) * scale);
+            return Array::make(int(visible.size()), width, padded, bytes, AABB(begin, to_godot(V3(high) * scale) - begin));
+        }
         PackedVector3Array vertices, normals;
         PackedColorArray colors;
         PackedInt32Array indices;
@@ -392,40 +456,45 @@ public:
         godot::Array result;
         for (int id = 0; id < int(stone_dirty.size()); ++id) {
             if (!stone_dirty[id]) continue;
+            const auto mesh = build_surface(Stone, water_positions, id);
+            remember_patch(published_stone_patches, id, mesh);
             result.push_back(id);
-            result.push_back(build_surface(Stone, water_positions, id));
+            result.push_back(mesh);
         }
-        stone_dirty.fill(false);
+        std::fill(stone_dirty.begin(), stone_dirty.end(), 0);
         return result;
     }
 
     void set_water_patch_tracking(bool enabled) {
         track_water_patches = enabled;
-        water_dirty.fill(enabled);
+        std::fill(water_dirty.begin(), water_dirty.end(), enabled);
     }
 
-    godot::Array take_water_patches() {
+    godot::Array water_face_snapshot() const { return build_surface(Water, water_positions, -1, true); }
+
+    godot::Array take_water_patches(bool pack_water = false) {
         godot::Array result;
         if (std::none_of(water_dirty.begin(), water_dirty.end(), [](bool dirty) { return dirty; })) return result;
-        std::array<std::vector<int>, patch_x * patch_z> moving;
+        std::unordered_map<int, std::vector<int>> moving;
         for (const auto &entry : liquid_motion) {
             const int index = entry.first;
             if (voxels[index].formed) continue;
             const int id = patch_id(decode(index));
             if (water_dirty[id]) moving[id].push_back(voxels[index].occupant);
         }
-        std::vector<int> selection;
-        static_assert(patch_width % block == 0);
-        constexpr int patch_chunks = patch_width / block;
-        constexpr int plane_rows = slice / block;
-        for (int id = 0; id < int(water_dirty.size()); ++id) {
-            if (!water_dirty[id]) continue;
-            result.push_back(id);
-            if (water_positions.empty()) {
-                result.push_back(godot::Array());
-                continue;
-            }
-            selection.assign(moving[id].begin(), moving[id].end());
+        std::vector<int> dirty;
+        for (int id = 0; id < int(water_dirty.size()); ++id)
+            if (water_dirty[id]) dirty.push_back(id);
+        std::vector<godot::Array> meshes(dirty.size());
+        const auto collect = [&](size_t index, std::vector<int> &selection) {
+            if (water_positions.empty()) return;
+            constexpr int patch_chunks = patch_width / block;
+            static_assert(patch_width % block == 0);
+            constexpr int plane_rows = slice / block;
+            const int id = dirty[index];
+            selection.clear();
+            const auto found = moving.find(id);
+            if (found != moving.end()) selection.assign(found->second.begin(), found->second.end());
             const int first_x = id % patch_x * patch_chunks;
             const int first_z = id / patch_x * patch_chunks;
             const int end_x = std::min(bx, first_x + patch_chunks);
@@ -461,9 +530,26 @@ public:
             // Keep the same face and triangle order as surface(Water).
             std::sort(selection.begin(), selection.end());
             for (int &index : selection) index = water_positions[index];
-            result.push_back(build_surface(Water, selection));
+            meshes[index] = build_surface(Water, selection, -1, pack_water);
+        };
+        const auto collect_band = [&](int worker, int count) {
+            std::vector<int> selection;
+            for (size_t i = worker; i < dirty.size(); i += count) collect(i, selection);
+        };
+#ifdef SOMEVOXEL_PARALLEL_RENDER_WORKERS
+        constexpr int workers = SOMEVOXEL_PARALLEL_RENDER_WORKERS;
+        if (!water_positions.empty() && dirty.size() >= workers * 2 && water_positions.size() >= 4096) {
+            if (!render_workers) render_workers = std::make_unique<HeadWorkers>(workers);
+            render_workers->run([&](int worker) { collect_band(worker, workers); });
+        } else
+#endif
+            collect_band(0, 1);
+        for (size_t i = 0; i < dirty.size(); ++i) {
+            remember_patch(published_water_patches, dirty[i], meshes[i]);
+            result.push_back(dirty[i]);
+            result.push_back(meshes[i]);
         }
-        water_dirty.fill(false);
+        std::fill(water_dirty.begin(), water_dirty.end(), 0);
         return result;
     }
 
