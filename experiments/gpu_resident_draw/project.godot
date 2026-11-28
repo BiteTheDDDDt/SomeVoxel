@@ -1,0 +1,13 @@
+config_version=5
+
+[application]
+config/name="GPU contact draw probe"
+
+[display]
+window/size/viewport_width=960
+window/size/viewport_height=600
+window/vsync/vsync_mode=0
+
+[rendering]
+renderer/rendering_method="forward_plus"
+environment/defaults/default_clear_color=Color(0.045, 0.06, 0.085, 1)

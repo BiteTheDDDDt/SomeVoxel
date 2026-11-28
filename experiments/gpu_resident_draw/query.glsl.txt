@@ -1,0 +1,69 @@
+#version 450
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) readonly buffer Occupancy { int cells[]; };
+struct Request { ivec4 start_type; ivec4 arguments; };
+layout(set=0,binding=1,std430) readonly buffer Requests { Request requests[]; };
+layout(set=0,binding=2,std430) writeonly buffer Answers { ivec4 answers[]; };
+layout(push_constant,std430) uniform Parameters { ivec4 shape_tick; } pc;
+const int outside = -2147483647;
+shared uint first_blocker;
+
+bool inside(ivec3 p) { return all(greaterThanEqual(p,ivec3(0))) && all(lessThan(p,pc.shape_tick.xyz)); }
+int flat_cell(ivec3 p) { return p.x + pc.shape_tick.x*(p.z + pc.shape_tick.z*p.y); }
+void answer(uint id,int raw,int index) { answers[id]=ivec4(int(id),pc.shape_tick.w,raw,index); }
+bool blocks(int value) { return value!=0 && value!=-3 && value!=-11 && value!=-13; }
+
+void main() {
+    uint id=gl_WorkGroupID.x, lane=gl_LocalInvocationIndex;
+    Request q=requests[id];
+    ivec3 p=q.start_type.xyz;
+    int kind=q.start_type.w;
+    if(kind==0) {
+        if(lane==0u) {
+            if(!inside(p)) answer(id,outside,-1);
+            else { int at=flat_cell(p); answer(id,cells[at],at); }
+        }
+        return;
+    }
+    if(kind==1) {
+        if(lane!=0u) return;
+        ivec3 d=q.arguments.xyz;
+        ivec3 magnitude=abs(d), crossings=ivec3(1);
+        for(int step=0;step<q.arguments.w;++step) {
+            if(!inside(p)) { answer(id,outside,-1); return; }
+            int at=flat_cell(p);
+            if(cells[at]!=0) { answer(id,cells[at],at); return; }
+            int axis=-1;
+            // Exact voxel DDA from a cell center, x/y/z priority on ties.
+            for(int a=0;a<3;++a) {
+                if(magnitude[a]==0) continue;
+                if(axis<0) axis=a;
+                else if(crossings[a]*magnitude[axis]<crossings[axis]*magnitude[a]) axis=a;
+            }
+            if(axis<0) break;
+            p[axis]+=sign(d[axis]);
+            crossings[axis]+=2;
+        }
+        answer(id,0,-1);
+        return;
+    }
+    int radius=q.arguments.x, height=q.arguments.y, side=2*radius+1;
+    if(!inside(p-ivec3(radius,0,radius)) || !inside(p+ivec3(radius,height-1,radius))) {
+        if(lane==0u) answer(id,outside,-1);
+        return;
+    }
+    if(lane==0u) first_blocker=0xffffffffu;
+    barrier();
+    for(int i=int(lane); i<side*side*height; i+=int(gl_WorkGroupSize.x)) {
+        int dx=i%side-radius, dz=(i/side)%side-radius;
+        ivec2 nearest=max(2*abs(ivec2(dx,dz))-ivec2(1),ivec2(0));
+        if(nearest.x*nearest.x+nearest.y*nearest.y>=4*radius*radius) continue;
+        int at=flat_cell(p+ivec3(dx,i/(side*side),dz));
+        if(blocks(cells[at])) atomicMin(first_blocker,uint(at));
+    }
+    barrier();
+    if(lane==0u) {
+        if(first_blocker==0xffffffffu) answer(id,0,-1);
+        else answer(id,cells[first_blocker],int(first_blocker));
+    }
+}

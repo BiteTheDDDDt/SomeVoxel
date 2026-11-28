@@ -1,0 +1,8 @@
+config_version=5
+
+[application]
+config/name="Resident sand contact schedule"
+
+[display]
+window/size/viewport_width=64
+window/size/viewport_height=64

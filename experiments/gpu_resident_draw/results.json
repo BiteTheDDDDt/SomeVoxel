@@ -1,0 +1,213 @@
+{
+  "runs": [
+    {
+      "mode": "resident",
+      "metrics_p50_p95_ms": {
+        "cpu_encode_ms": [
+          0.046,
+          0.058
+        ],
+        "cpu_read_wait_ms": [
+          0.0,
+          0.0
+        ],
+        "cpu_reupload_ms": [
+          0.0,
+          0.001
+        ],
+        "frame_interval_ms": [
+          5.819,
+          6.722
+        ],
+        "gpu_contact_and_pack_ms": [
+          4.327,
+          5.171
+        ],
+        "process_to_post_draw_ms": [
+          5.74,
+          6.617
+        ],
+        "viewport_gpu_ms": [
+          1.11,
+          1.115
+        ]
+      },
+      "valid_samples": {
+        "cpu_encode_ms": 32,
+        "cpu_read_wait_ms": 32,
+        "cpu_reupload_ms": 32,
+        "frame_interval_ms": 31,
+        "gpu_contact_and_pack_ms": 31,
+        "process_to_post_draw_ms": 32,
+        "viewport_gpu_ms": 32
+      },
+      "host_read_bytes_per_tick": 0,
+      "host_upload_bytes_per_tick": 0
+    },
+    {
+      "mode": "bounce",
+      "metrics_p50_p95_ms": {
+        "cpu_encode_ms": [
+          0.044,
+          0.058
+        ],
+        "cpu_read_wait_ms": [
+          19.17,
+          66.943
+        ],
+        "cpu_reupload_ms": [
+          4.49,
+          5.089
+        ],
+        "frame_interval_ms": [
+          25.969,
+          73.43
+        ],
+        "gpu_contact_and_pack_ms": [
+          4.957,
+          5.168
+        ],
+        "process_to_post_draw_ms": [
+          25.879,
+          73.33
+        ],
+        "viewport_gpu_ms": [
+          1.134,
+          1.172
+        ]
+      },
+      "valid_samples": {
+        "cpu_encode_ms": 32,
+        "cpu_read_wait_ms": 32,
+        "cpu_reupload_ms": 32,
+        "frame_interval_ms": 31,
+        "gpu_contact_and_pack_ms": 32,
+        "process_to_post_draw_ms": 32,
+        "viewport_gpu_ms": 32
+      },
+      "host_read_bytes_per_tick": 42516480,
+      "host_upload_bytes_per_tick": 42516480
+    },
+    {
+      "mode": "bounce",
+      "metrics_p50_p95_ms": {
+        "cpu_encode_ms": [
+          0.04,
+          0.065
+        ],
+        "cpu_read_wait_ms": [
+          18.798,
+          19.832
+        ],
+        "cpu_reupload_ms": [
+          4.369,
+          4.713
+        ],
+        "frame_interval_ms": [
+          25.195,
+          26.954
+        ],
+        "gpu_contact_and_pack_ms": [
+          4.95,
+          5.17
+        ],
+        "process_to_post_draw_ms": [
+          24.975,
+          26.891
+        ],
+        "viewport_gpu_ms": [
+          1.128,
+          1.166
+        ]
+      },
+      "valid_samples": {
+        "cpu_encode_ms": 32,
+        "cpu_read_wait_ms": 32,
+        "cpu_reupload_ms": 32,
+        "frame_interval_ms": 31,
+        "gpu_contact_and_pack_ms": 32,
+        "process_to_post_draw_ms": 32,
+        "viewport_gpu_ms": 32
+      },
+      "host_read_bytes_per_tick": 42516480,
+      "host_upload_bytes_per_tick": 42516480
+    },
+    {
+      "mode": "resident",
+      "metrics_p50_p95_ms": {
+        "cpu_encode_ms": [
+          0.053,
+          0.075
+        ],
+        "cpu_read_wait_ms": [
+          0.0,
+          0.0
+        ],
+        "cpu_reupload_ms": [
+          0.0,
+          0.001
+        ],
+        "frame_interval_ms": [
+          6.769,
+          7.267
+        ],
+        "gpu_contact_and_pack_ms": [
+          5.223,
+          5.572
+        ],
+        "process_to_post_draw_ms": [
+          6.689,
+          7.187
+        ],
+        "viewport_gpu_ms": [
+          1.116,
+          1.368
+        ]
+      },
+      "valid_samples": {
+        "cpu_encode_ms": 32,
+        "cpu_read_wait_ms": 32,
+        "cpu_reupload_ms": 32,
+        "frame_interval_ms": 31,
+        "gpu_contact_and_pack_ms": 31,
+        "process_to_post_draw_ms": 32,
+        "viewport_gpu_ms": 32
+      },
+      "host_read_bytes_per_tick": 0,
+      "host_upload_bytes_per_tick": 0
+    }
+  ],
+  "contact_shader_sha256": "d0c3c3280be3cbe73e3c001c1c3ba76443da52f5d082087d9e3630d91e1866ea",
+  "sand": 5312952,
+  "verification": {
+    "counts": [
+      75401188,
+      448934532,
+      106094495,
+      224209,
+      0,
+      0,
+      0,
+      0
+    ],
+    "output_bytes": 42516480,
+    "packed_sha256": "203b620577b1d68f087c3f4fcd6592a3c5c307f1b4f6b34bc6f54a098d7af863"
+  },
+  "screen_sha256": "d56c7744fbd4b38ab9adb5624c0fb76eb43a5631425c7e47dc1007bd96ac9b79",
+  "tick_stamps": [
+    [
+      25,
+      25
+    ],
+    [
+      26,
+      26
+    ],
+    [
+      64,
+      64
+    ]
+  ],
+  "foreground_samples_every_four_pixels": 3649,
+  "independent_packed_sha256": "203b620577b1d68f087c3f4fcd6592a3c5c307f1b4f6b34bc6f54a098d7af863"
+}

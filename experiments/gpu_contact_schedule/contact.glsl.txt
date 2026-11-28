@@ -1,0 +1,137 @@
+#version 450
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) buffer Positions { int pos[]; };
+layout(set=0,binding=1,std430) buffer Velocity { float vel[]; };
+layout(set=0,binding=2,std430) buffer Travel { float travel[]; };
+layout(set=0,binding=3,std430) buffer Occupancy { int cell[]; };
+layout(set=0,binding=4,std430) buffer Counts { uint count[]; };
+layout(set=0,binding=5,std430) buffer Previous { int previous[]; };
+layout(push_constant,std430) uniform Params {
+    ivec4 shape;    // width, height, depth, stable ID count
+    ivec4 origin;   // world crop origin; mode 0=integrate, 1..6=face
+    vec4 field;     // target metres and pull enable
+    ivec4 options;  // support rules, world X and Z sizes
+} pc;
+const float h = 0.01;
+const float dt = 1.0/120.0;
+shared uint events[8];
+
+ivec3 decode_cell(int p) {
+    int row = p / pc.shape.x;
+    return ivec3(p % pc.shape.x, row / pc.shape.z, row % pc.shape.z);
+}
+
+uint hash_key(uint k) {
+    k ^= k >> 16; k *= 0x7feb352du; k ^= k >> 15; k *= 0x846ca68bu;
+    return k ^ (k >> 16);
+}
+
+int occupant(ivec3 q) {
+    if (any(lessThan(q,ivec3(0))) || any(greaterThanEqual(q,pc.shape.xyz))) return -1;
+    return cell[q.x + pc.shape.x * (q.z + pc.shape.z*q.y)];
+}
+
+uint integrate(int id) {
+    int p = pos[id];
+    previous[id] = p;
+    ivec3 xyz = decode_cell(p);
+    vec3 v = vec3(vel[3*id],vel[3*id+1],vel[3*id+2]);
+    vec3 d = vec3(travel[3*id],travel[3*id+1],travel[3*id+2]);
+    vec3 offset = pc.field.xyz - (vec3(pc.origin.xyz + xyz) + 0.5)*h - d;
+    float r2 = dot(offset,offset);
+    bool pulled = pc.field.w != 0.0 && r2 < 2.4*2.4;
+    vec3 a = vec3(0,-13,0);
+    if (pulled) {
+        float response = clamp((1.0-r2/(2.4*2.4))*2.8,0.0,1.0);
+        a += offset*(94.0*response) - v*(13.0*sqrt(response));
+    }
+    if (pc.options.x != 0 && v.y <= 0 && a.y <= 0) {
+        ivec3 below = xyz - ivec3(0,1,0);
+        int support = occupant(below);
+        if (support != 0 && !(pulled && support > 0)) {
+            // A strong impact against mobile sand must be resolved by the owner of
+            // the vertical face instead of scattering to its peer during integration.
+            bool mobile_impact = support > 0 && v.y < -0.3;
+            d.y = mobile_impact ? -h : 0.0;
+            if (!mobile_impact) v.y = 0.0;
+            a.y = 0.0;
+            if (!pulled) {
+                const ivec3 dirs[4] = ivec3[4](ivec3(1,0,0),ivec3(0,0,1),ivec3(-1,0,0),ivec3(0,0,-1));
+                ivec3 g = xyz+pc.origin.xyz;
+                uint start = hash_key(uint(g.x+pc.options.y*(g.z+pc.options.z*g.y))) & 3u;
+                bool slope = false;
+                for (uint i = 0; i < 4; ++i) {
+                    ivec3 dir = dirs[(start+i)&3u];
+                    if (occupant(xyz+dir) == 0 && occupant(below+dir) == 0) {
+                        a += vec3(dir)*(1.55*13.0);
+                        slope = true;
+                        break;
+                    }
+                }
+                if (!slope) v.xz *= pow(0.83,540.0/120.0);
+            }
+        }
+    }
+    v = clamp(v + a*dt, -32.4, 32.4);
+    for (int axis=0; axis<3; ++axis) {
+        if (a[axis] == 0.0 && abs(v[axis]) < 0.03) v[axis] = 0.0;
+        vel[3*id+axis] = v[axis];
+        travel[3*id+axis] = d[axis] + v[axis]*dt;
+    }
+    return pulled ? 0u : 7u;
+}
+
+// In a phase, every cell belongs to exactly one disjoint face. Each grain can only
+// move itself. For sand/sand the lower endpoint alone updates both normal velocities.
+uint face(int id, int mode) {
+    int axis = (mode - 1) / 2;
+    int parity = (mode - 1) % 2;
+    int p = pos[id];
+    int coord = decode_cell(p)[axis];
+    int direction = ((coord + pc.origin[axis]) & 1) == parity ? 1 : -1;
+    int stride = axis == 0 ? 1 : (axis == 1 ? pc.shape.x * pc.shape.z : pc.shape.x);
+    int q = p + direction*stride;
+    bool boundary = coord + direction < 0 || coord + direction >= pc.shape[axis];
+    int other = boundary ? -1 : cell[q];
+    if (other > 0) {
+        if (direction < 0) return 7u;
+        int j = other-1;
+        int va = 3*id+axis, vb = 3*j+axis;
+        bool a_hits = travel[va] >= h;
+        bool b_hits = travel[vb] <= -h;
+        if (!a_hits && !b_hits) return 7u;
+        if (a_hits) travel[va] = 0;
+        if (b_hits) travel[vb] = 0;
+        float a = vel[va], b = vel[vb];
+        if (a <= b) return 7u;
+        float shared_speed = (a+b)*0.5;
+        vel[va] = shared_speed;
+        vel[vb] = shared_speed;
+        return 1u;
+    }
+    int k = id*3+axis;
+    if (travel[k]*direction < h) return 7u;
+    if (other < 0) {
+        travel[k] = 0;
+        if (vel[k]*direction > 0) vel[k] = 0;
+        return boundary ? 4u : 3u;
+    }
+    cell[p] = 0;
+    cell[q] = id+1;
+    pos[id] = q;
+    travel[k] -= direction*h;
+    return 2u;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    if (lane < 8) events[lane] = 0;
+    barrier();
+    int id = int(gl_GlobalInvocationID.x);
+    if (id < pc.shape.w) {
+        uint e = pc.origin.w == 0 ? integrate(id) : face(id,pc.origin.w);
+        if (e < 7) atomicAdd(events[e],1u);
+    }
+    barrier();
+    if (lane < 7 && events[lane] != 0) atomicAdd(count[lane],events[lane]);
+}

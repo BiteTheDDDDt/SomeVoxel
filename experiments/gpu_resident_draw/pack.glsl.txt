@@ -1,0 +1,18 @@
+#version 450
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) readonly buffer Current { uint current_cell[]; };
+layout(set=0,binding=1,std430) readonly buffer Previous { uint previous_cell[]; };
+layout(rgba16ui,set=0,binding=2) uniform writeonly uimage2D packed_cells;
+layout(push_constant,std430) uniform Draw { uint count; uint width; uint capacity; uint tick; } draw;
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= draw.capacity) return;
+    uvec4 channels = uvec4(0u);
+    if (id < draw.count) {
+        uint p = current_cell[id], q = previous_cell[id];
+        channels = uvec4(p & 65535u, p >> 16, q & 65535u, q >> 16);
+    }
+    if (id == draw.capacity - 1u) channels.x = draw.tick;
+    imageStore(packed_cells, ivec2(id % draw.width, id / draw.width), channels);
+}

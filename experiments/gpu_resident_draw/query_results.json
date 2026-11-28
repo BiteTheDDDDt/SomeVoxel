@@ -1,0 +1,451 @@
+{
+  "max_fps": 0,
+  "query_count": 18,
+  "validated_batches": 40,
+  "frames_measured": 32,
+  "input_bytes": 576,
+  "reply_bytes": 288,
+  "grid_bytes": 220357760,
+  "answers_sha256": "fca6cdd54d97d19ebb6f66bc35d1fa150b0e58a76af5f651364004ab15319bcc",
+  "contact_shader_sha256": "d0c3c3280be3cbe73e3c001c1c3ba76443da52f5d082087d9e3630d91e1866ea",
+  "coverage": {
+    "sand": {
+      "first": [
+        1154126,
+        7475750
+      ],
+      "last": [
+        1154126,
+        7475750
+      ],
+      "distinct_answers": 1,
+      "first_blocked_tick": 25
+    },
+    "air": {
+      "first": [
+        0,
+        16000435
+      ],
+      "last": [
+        0,
+        16000435
+      ],
+      "distinct_answers": 1,
+      "first_blocked_tick": null
+    },
+    "stone": {
+      "first": [
+        -1,
+        3949620
+      ],
+      "last": [
+        -1,
+        3949620
+      ],
+      "distinct_answers": 1,
+      "first_blocked_tick": null
+    },
+    "bedrock": {
+      "first": [
+        -6,
+        14660
+      ],
+      "last": [
+        -6,
+        14660
+      ],
+      "distinct_answers": 1,
+      "first_blocked_tick": null
+    },
+    "outside_low": {
+      "first": [
+        -2147483647,
+        -1
+      ],
+      "last": [
+        -2147483647,
+        -1
+      ],
+      "distinct_answers": 1,
+      "first_blocked_tick": null
+    },
+    "outside_high": {
+      "first": [
+        -2147483647,
+        -1
+      ],
+      "last": [
+        -2147483647,
+        -1
+      ],
+      "distinct_answers": 1,
+      "first_blocked_tick": null
+    },
+    "moving_a": {
+      "first": [
+        1592123,
+        7421011
+      ],
+      "last": [
+        0,
+        7421011
+      ],
+      "distinct_answers": 2,
+      "first_blocked_tick": 25
+    },
+    "moving_b": {
+      "first": [
+        1148466,
+        7466832
+      ],
+      "last": [
+        866024,
+        7466836
+      ],
+      "distinct_answers": 21,
+      "first_blocked_tick": 25
+    },
+    "down_to_floor": {
+      "first": [
+        -1,
+        4194089
+      ],
+      "last": [
+        -1,
+        4194089
+      ],
+      "distinct_answers": 1,
+      "first_blocked_tick": null
+    },
+    "down_to_sand": {
+      "first": [
+        5307262,
+        35288767
+      ],
+      "last": [
+        5307262,
+        35288767
+      ],
+      "distinct_answers": 1,
+      "first_blocked_tick": 25
+    },
+    "short_clear_ray": {
+      "first": [
+        0,
+        -1
+      ],
+      "last": [
+        0,
+        -1
+      ],
+      "distinct_answers": 1,
+      "first_blocked_tick": null
+    },
+    "ray_exit": {
+      "first": [
+        -2147483647,
+        -1
+      ],
+      "last": [
+        -2147483647,
+        -1
+      ],
+      "distinct_answers": 1,
+      "first_blocked_tick": null
+    },
+    "oblique_cast": {
+      "first": [
+        4947782,
+        27915681
+      ],
+      "last": [
+        5310562,
+        35303490
+      ],
+      "distinct_answers": 39,
+      "first_blocked_tick": 25
+    },
+    "stand_transition": {
+      "first": [
+        0,
+        -1
+      ],
+      "last": [
+        1310912,
+        4443983
+      ],
+      "distinct_answers": 10,
+      "first_blocked_tick": 56
+    },
+    "stand_clear": {
+      "first": [
+        0,
+        -1
+      ],
+      "last": [
+        0,
+        -1
+      ],
+      "distinct_answers": 1,
+      "first_blocked_tick": null
+    },
+    "stand_in_pile": {
+      "first": [
+        39313,
+        4538598
+      ],
+      "last": [
+        39313,
+        4538598
+      ],
+      "distinct_answers": 1,
+      "first_blocked_tick": 25
+    },
+    "stand_in_floor": {
+      "first": [
+        -1,
+        3944743
+      ],
+      "last": [
+        -1,
+        3944743
+      ],
+      "distinct_answers": 1,
+      "first_blocked_tick": null
+    },
+    "stand_crosses_crop": {
+      "first": [
+        -2147483647,
+        -1
+      ],
+      "last": [
+        -2147483647,
+        -1
+      ],
+      "distinct_answers": 1,
+      "first_blocked_tick": null
+    }
+  },
+  "runs": [
+    {
+      "mode": "full",
+      "peak_outstanding": 1,
+      "p50_p95": {
+        "frontend_ms": [
+          88.736,
+          92.406
+        ],
+        "available_ms": [
+          81.327,
+          84.689
+        ],
+        "read_to_available_ms": [
+          81.254,
+          84.571
+        ],
+        "frame_age": [
+          0,
+          0
+        ],
+        "read_call_ms": [
+          81.261,
+          84.579
+        ],
+        "full_read_ms": [
+          57.269,
+          60.871
+        ],
+        "cpu_lookup_ms": [
+          24.9,
+          26.054
+        ],
+        "encode_ms": [
+          0.029,
+          0.061
+        ],
+        "frame_interval_ms": [
+          88.806,
+          92.525
+        ]
+      }
+    },
+    {
+      "mode": "async",
+      "peak_outstanding": 2,
+      "p50_p95": {
+        "frontend_ms": [
+          17.019,
+          17.666
+        ],
+        "available_ms": [
+          16.966,
+          17.627
+        ],
+        "read_to_available_ms": [
+          16.881,
+          17.567
+        ],
+        "frame_age": [
+          1,
+          1
+        ],
+        "read_call_ms": [
+          0.005,
+          0.008
+        ],
+        "encode_ms": [
+          0.033,
+          0.044
+        ],
+        "frame_interval_ms": [
+          8.534,
+          8.952
+        ]
+      }
+    },
+    {
+      "mode": "sync",
+      "peak_outstanding": 1,
+      "p50_p95": {
+        "frontend_ms": [
+          8.009,
+          8.416
+        ],
+        "available_ms": [
+          7.652,
+          7.924
+        ],
+        "read_to_available_ms": [
+          7.577,
+          7.843
+        ],
+        "frame_age": [
+          0,
+          0
+        ],
+        "read_call_ms": [
+          7.587,
+          7.857
+        ],
+        "encode_ms": [
+          0.03,
+          0.041
+        ],
+        "frame_interval_ms": [
+          7.971,
+          8.498
+        ]
+      }
+    },
+    {
+      "mode": "sync",
+      "peak_outstanding": 1,
+      "p50_p95": {
+        "frontend_ms": [
+          8.07,
+          8.367
+        ],
+        "available_ms": [
+          7.664,
+          7.962
+        ],
+        "read_to_available_ms": [
+          7.581,
+          7.902
+        ],
+        "frame_age": [
+          0,
+          0
+        ],
+        "read_call_ms": [
+          7.595,
+          7.908
+        ],
+        "encode_ms": [
+          0.025,
+          0.037
+        ],
+        "frame_interval_ms": [
+          7.975,
+          8.473
+        ]
+      }
+    },
+    {
+      "mode": "async",
+      "peak_outstanding": 2,
+      "p50_p95": {
+        "frontend_ms": [
+          15.346,
+          16.112
+        ],
+        "available_ms": [
+          15.314,
+          16.095
+        ],
+        "read_to_available_ms": [
+          15.23,
+          15.996
+        ],
+        "frame_age": [
+          1,
+          1
+        ],
+        "read_call_ms": [
+          0.004,
+          0.009
+        ],
+        "encode_ms": [
+          0.034,
+          0.053
+        ],
+        "frame_interval_ms": [
+          7.652,
+          8.09
+        ]
+      }
+    },
+    {
+      "mode": "full",
+      "peak_outstanding": 1,
+      "p50_p95": {
+        "frontend_ms": [
+          90.347,
+          96.896
+        ],
+        "available_ms": [
+          82.626,
+          89.608
+        ],
+        "read_to_available_ms": [
+          82.544,
+          89.531
+        ],
+        "frame_age": [
+          0,
+          0
+        ],
+        "read_call_ms": [
+          82.554,
+          89.564
+        ],
+        "full_read_ms": [
+          58.055,
+          64.545
+        ],
+        "cpu_lookup_ms": [
+          25.212,
+          26.507
+        ],
+        "encode_ms": [
+          0.032,
+          0.071
+        ],
+        "frame_interval_ms": [
+          90.424,
+          97.112
+        ]
+      }
+    }
+  ]
+}
