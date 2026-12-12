@@ -773,6 +773,10 @@ func initialize(grid: Vector3i, pitch: float, count: int, seed: Dictionary) -> b
 		if not seed.region_ends is PackedInt32Array or not valid_beds(grid,count,pos,kinds,regions.size(),seed.region_ends):
 			last_error="Expected one ordered, nonempty ID interval of sand or water per isolated slab."
 			return false
+	var water_loops: Array[PackedByteArray] = []
+	if seed.has("water_loops") and not ELEMENTS.pack_water_loops(seed,grid,pitch,DT,water_loops):
+		last_error="Expected disjoint water ID ranges and an in-region outlet above each drain."
+		return false
 	if initialized > count or floor_layers < 0 or floor_layers > grid.y or boxes.size() % 8 != 0 or (volume >= PagedGrid.PAGE_THRESHOLD and not terrain.is_empty()) or (seed.get("editable_floor",false) and (floor_layers<1 or floor_layers>32)):
 		last_error = "Invalid GPU occupancy seed."
 		return false
@@ -834,6 +838,7 @@ func initialize(grid: Vector3i, pitch: float, count: int, seed: Dictionary) -> b
 		_material.set_shader_parameter("region_depth",depth)
 	RenderingServer.multimesh_set_custom_aabb(_multimesh,bounds.grow(pitch*2))
 	_work=DeviceWork.new()
+	_work.elements.water_loops=water_loops
 	_work.mixed.authored=particle_spans
 	_work.shape=grid; _work.pitch=pitch; _work.maximum=count; _work.interaction=INTERACTIONS.new()
 	_work.feedback=_accept_state.bind(_epoch)

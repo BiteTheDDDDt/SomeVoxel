@@ -187,6 +187,12 @@ func external_drive() -> void:
 	var rig:PackedFloat32Array=world.debug_structure().rig
 	check(rig==standalone.debug_snapshot().rig and rig[8]>.2 and rig[10]<0. and rig[13]>0.,
 		"Driven support or applied load differs across entry points")
+	var powered:=PackedVector4Array([Vector4(.2,6.,0.,4.)])
+	world.step(2,{"controls":powered},Vector3.ZERO,false)
+	standalone.step(12,false,powered)
+	rig=world.debug_structure().rig
+	check(rig==standalone.debug_snapshot().rig and rig[Compound.ROLL+2]==4. and rig[Compound.ROLL]>4.,
+		"Coupled and standalone tread overspeed disagree")
 	standalone.shutdown()
 	standalone.queue_free()
 
@@ -278,6 +284,19 @@ func region_activation() -> void:
 	seed.kinds=mixed
 	check(not world.initialize(SHAPE,.1,COUNT,seed),"Accepted a region containing only stone")
 	seed.kinds=kinds
+	# Two adjacent IDs in the fourth slab compete for one outlet. Adjacent
+	# water outside that range must continue falling without being pumped.
+	var pump:=ends[2]+66
+	var nozzle:=50+SHAPE.x*(3*128+115+SHAPE.z*108)
+	var flow:={"first":pump,"end":pump+2,"size":Vector3i.ONE,"source":origins[3]+Vector3(5.05,10.85,11.55),
+		"velocity":Vector3(0.,-5.2,-9.3),"drain_y":10.5,"delay":.038}
+	for patch in [{"first":0,"end":1},{"end":COUNT+1},{"first":ends[1]-1},{"drain_y":11.},
+			{"source":Vector3.ZERO},{"spread":Vector3(-1.,0.,0.)},{"size":Vector3i.ZERO}]:
+		seed.water_loops=[flow.merged(patch,true)]
+		check(not world.initialize(SHAPE,.1,COUNT,seed),"Accepted invalid water loop %s"%str(patch))
+	seed.water_loops=[flow,flow]
+	check(not world.initialize(SHAPE,.1,COUNT,seed),"Accepted overlapping water loops")
+	seed.water_loops=[flow]
 	if not world.initialize(SHAPE,.1,COUNT,seed):
 		check(false,world.last_error)
 		return
@@ -290,6 +309,21 @@ func region_activation() -> void:
 		check(after.kinds==kinds and not after.occupancy_exhausted,label+"inventory or page failure")
 		var probes:=PackedInt32Array()
 		var expected:=PackedInt32Array()
+		if world.tick==6:
+			var winner:=pump if after.positions[pump]==nozzle else pump+1
+			var waiting:=pump+int(winner==pump)
+			check(after.positions[winner]==nozzle and after.positions[waiting]==after.positions[waiting-2]+2,
+				label+"outlet missed its delay, overwrote the second ID or drained unrelated water")
+			check(after.velocities.slice(winner*3,winner*3+3)==PackedFloat32Array([0.,-5.2,-9.3]) and
+				after.travel.slice(winner*3,winner*3+3)==PackedFloat32Array([0.,0.,0.]),
+				label+"outlet retained an old velocity or fractional movement")
+			probes.append(after.positions[winner-2]+2)
+			expected.append(0)
+		for id in range(pump,pump+2):
+			probes.append(after.positions[id])
+			expected.append(id+1)
+			if world.tick==30:
+				check(after.positions[id]/(SHAPE.x*SHAPE.z)>104,label+"blocked water did not retry")
 		first=0
 		for r in ends.size():
 			var end:=ends[r]
@@ -316,6 +350,14 @@ func region_activation() -> void:
 			state.structure.exchange[5]==0,label+"structure stalled or touched a sleeping region")
 		height=state.structure.bodies[1]
 		before=after
+	# A second descent and return must work even after the intervening sleep.
+	world.step(6,{"active_regions":8},Vector3.ZERO,false)
+	var cycled:=world.export_state()
+	check(cycled.kinds==kinds and not cycled.occupancy_exhausted,"Water loop inventory or page failure")
+	for id in range(pump,pump+2):
+		var level:int=cycled.positions[id]/(SHAPE.x*SHAPE.z)
+		check(before.positions[id]/(SHAPE.x*SHAPE.z)<=104 and level>104 and cycled.velocities[3*id+2]<-2.,
+			"Water ID %d did not complete its second descent and return to the outlet, y=%d"%[id,level])
 
 func run() -> void:
 	root.add_child(world)

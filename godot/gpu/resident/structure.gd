@@ -96,10 +96,11 @@ class DeviceWork extends RefCounted:
 				return
 			sets.append(group)
 
-	# A packed (float, half, half) triple per rolling support leaves two
-	# vec4 slots for applied loads in Vulkan's guaranteed 128-byte range.
+	# The eight control slots fit alongside applied loads in Vulkan's
+	# guaranteed 128 bytes. Only supports with nonzero overdrive need
+	# to split the drive word into a pair of half-precision values.
 	# Neutralise invalid inputs here, before any substep can propagate NaNs.
-	func parameters(controls:PackedVector3Array,force:Vector3,torque:Vector3) -> PackedByteArray:
+	func parameters(controls:Variant,force:Vector3,torque:Vector3) -> PackedByteArray:
 		var params:=PackedByteArray()
 		params.resize(128)
 		params.fill(0)
@@ -107,19 +108,27 @@ class DeviceWork extends RefCounted:
 		params.encode_s32(4,links)
 		params.encode_s32(20,tiles)
 		params.encode_s32(24,impulse_scale)
-		for i in mini(controls.size(),Assembly.Compound.MAX_SUPPORTS):
-			var u:=controls[i]
+		var extended:=controls is PackedVector4Array
+		var valid:=extended or controls is PackedVector3Array
+		var mask:=0
+		for i in (mini(controls.size(),Assembly.Compound.MAX_SUPPORTS) if valid else 0):
+			var u:Variant=controls[i]
 			if not u.is_finite(): continue
 			var offset:=32+8*i
-			params.encode_float(offset,u.y)
+			if extended and u.w!=0.:
+				params.encode_half(offset,clampf(u.y,-65504.,65504.))
+				params.encode_half(offset+2,clampf(u.w,-65504.,65504.))
+				mask|=1<<i
+			else: params.encode_float(offset,u.y)
 			params.encode_half(offset+4,wrapf(u.x,-PI,PI))
 			params.encode_half(offset+6,clampf(u.z,0.,1.))
+		params.encode_u8(29,mask)
 		for axis in 3:
 			if force.is_finite(): params.encode_float(96+4*axis,force[axis])
 			if torque.is_finite(): params.encode_float(112+4*axis,torque[axis])
 		return params
 
-	func advance(steps:int,publish:bool,emit:=true,controls:=PackedVector3Array(),
+	func advance(steps:int,publish:bool,emit:=true,controls:Variant=PackedVector3Array(),
 			force:=Vector3.ZERO,torque:=Vector3.ZERO,strikes:=PackedVector4Array()) -> void:
 		var params:=parameters(controls,force,torque)
 		if not strikes.is_empty():
@@ -131,7 +140,7 @@ class DeviceWork extends RefCounted:
 		if not strikes.is_empty():
 			var buffer:=strikes.to_byte_array()
 			rd.buffer_update(buffers[13],0,buffer.size(),buffer)
-			params.encode_s32(28,strikes.size())
+			params.encode_u8(28,strikes.size())
 		var list:=rd.compute_list_begin()
 		rd.compute_list_bind_compute_pipeline(list,pipeline)
 		var groups:=PackedInt32Array([ceili(maxi(links,bodies*tiles)/64.),ceili(bodies/64.),1])
@@ -183,7 +192,7 @@ class DeviceWork extends RefCounted:
 		for i in range(8,Assembly.Compound.NODE):
 			if i!=15: f[i]=0.
 		var start:=Assembly.Compound.PATCH
-		var end:=start+4*Assembly.Compound.MAX_SUPPORTS
+		var end:=Assembly.Compound.ROLL+4*Assembly.Compound.MAX_SUPPORTS
 		for i in range(start,end): f[i]=0.
 		rd.buffer_update(buffers[5],0,Assembly.Compound.NODE*4,f.slice(0,Assembly.Compound.NODE).to_byte_array())
 		rd.buffer_update(buffers[5],start*4,(end-start)*4,f.slice(start,end).to_byte_array())
@@ -226,6 +235,9 @@ static func sample(previous:Dictionary,current:Dictionary,fraction:float) -> Dic
 	for k in range(Assembly.Compound.PART,Assembly.Compound.SENSOR,16): _blend_pose(old,rig,k,t)
 	var dist:=Assembly.Compound.DISTANCE
 	rig[dist]=lerpf(old[dist],rig[dist],t)
+	for i in Assembly.Compound.MAX_SUPPORTS:
+		var k:=Assembly.Compound.ROLL+4*i+1
+		rig[k]=lerpf(old[k],rig[k],t)
 	var bodies:PackedFloat32Array=current.bodies.duplicate()
 	for i in range(0,bodies.size(),Assembly.STRIDE): _blend_pose(previous.bodies,bodies,i,t)
 	var spalls:PackedFloat32Array=current.spalls.duplicate()
@@ -253,16 +265,20 @@ func initialize(seed:Assembly) -> bool:
 
 ## Inputs last for these substeps only. Per roller in insertion order,
 ## controls[i] = (steer in radians around +Y, signed drive acceleration
-## in m/s², brake fraction 0..1). Missing controls are neutral. Traction
-## is limited by normal load and the configured Coulomb coefficient.
+## in m/s², brake fraction 0..1) in a PackedVector3Array. A
+## PackedVector4Array optionally adds signed tread overspeed in m/s.
+## Missing controls are neutral. Traction is limited by normal load
+## and the configured Coulomb coefficient.
 ## Force (N) and torque about the centre of mass (N m) are world vectors.
 ## Optional contacts already included in the wrench are (local xyz, dissipated
 ## watts). These excite the panel and fasteners without applying force twice.
-func step(steps:int,publish:=true,controls:=PackedVector3Array(),
+func step(steps:int,publish:=true,controls:Variant=PackedVector3Array(),
 		force:=Vector3.ZERO,torque:=Vector3.ZERO,strikes:=PackedVector4Array()) -> void:
 	if not operational or steps<=0: return
 	tick+=steps
-	var input:=controls.slice(0,Assembly.Compound.MAX_SUPPORTS)
+	var input:Variant=PackedVector3Array()
+	if controls is PackedVector3Array or controls is PackedVector4Array:
+		input=controls.slice(0,Assembly.Compound.MAX_SUPPORTS)
 	RenderingServer.call_on_render_thread(_work.advance.bind(steps,publish,true,input,force,torque,strikes.duplicate()))
 
 func _accept(data:Dictionary,epoch:int) -> void:

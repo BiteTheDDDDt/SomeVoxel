@@ -10,6 +10,7 @@ const SENSOR := 280
 const DISTANCE := 312
 const DAMAGE := 320 # per mount: fraction, absorbed J, peak N s, last tick
 const PATCH := 400 # per support: load N, slip m/s, water depth m, sink m
+const ROLL := 432 # per support: tread speed m/s, distance m, overspeed m/s, valid
 const WORDS := 128*4
 const MAX_NODES := 32
 const MAX_PARTS := 8

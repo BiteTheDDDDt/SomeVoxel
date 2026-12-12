@@ -141,7 +141,8 @@ float contact(Collider b,vec3 arm,vec3 v,out vec3 n,out vec3 slip,out float dept
     slip=v-b.v-cross(b.w,arm)+rotate3(b.q,vec3(retract,0.,0.));
     if(support>=0) {
         vec4 roller=cfg[80+support*5];
-        float spin=rotate3(conj(b.q),b.v).x/roller.w;
+        vec4 tread=rig[ROLL_SLOT+support];
+        float spin=(tread.w>0.?tread.x:rotate3(conj(b.q),b.v).x)/roller.w;
         vec3 r=rotate3(conj(b.q),arm)+cfg[0].xyz-roller.xyz;
         r.y-=support_offset(support);
         slip-=rotate3(b.q,cross(vec3(0.,0.,-spin),r));

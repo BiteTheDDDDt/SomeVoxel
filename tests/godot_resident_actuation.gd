@@ -35,7 +35,7 @@ func input_for(acceleration:float,front_angle:=0.,brake:=0.) -> PackedVector3Arr
 	var front:=Vector3(front_angle,acceleration,brake)
 	return PackedVector3Array([rear,rear,front,front])
 
-func advance(steps:int,controls:=PackedVector3Array(),force:=Vector3.ZERO,torque:=Vector3.ZERO,
+func advance(steps:int,controls:Variant=PackedVector3Array(),force:=Vector3.ZERO,torque:=Vector3.ZERO,
 		batch:=60) -> PackedFloat32Array:
 	while steps>0:
 		var n:=mini(batch,steps)
@@ -117,6 +117,42 @@ func lock_rollers() -> void:
 	check(slow.x<0. and .003+slow.x/Structure.HZ>=0.,"Lock reversed a slow roller")
 	print("Roller acceleration rolling=",rolling," blended=",blended," sliding=",sliding)
 
+func spin_response(drive:float,excess:float,brake:=0.,speed:=8.) -> PackedFloat32Array:
+	start(speed,.4,false,false,.5)
+	var u:=PackedVector4Array()
+	for i in 4: u.append(Vector4(0.,drive,brake,excess))
+	return advance(1,u)
+
+func powered_slip() -> void:
+	const R:=Compound.ROLL
+	var rolling:=spin_response(20.,0.)
+	start(8.)
+	check(advance(1,input_for(20.))==rolling,"Zero overspeed changed legacy actuation")
+	var spinning:=spin_response(20.,4.)
+	var forward:=(spinning[8]-8.)*Structure.HZ
+	check(absf(forward-.75*1.25*9.81)<.003,"Sliding exceeded kinetic traction")
+	check(absf(spinning[R]-12.)<.001 and absf(spinning[R+1]*Structure.HZ-12.)<.001
+		and spinning[R+2]==4.,"Tread speed or integrated distance")
+	var blend:=spin_response(20.,.75)
+	check(absf(blend[8]-.5*(rolling[8]+spinning[8]))<.00001,"Powered slip did not blend")
+	var limited:=spin_response(2.,4.)
+	check(absf((limited[8]-8.)*Structure.HZ-2.)<.003,"Overspeed bypassed available torque")
+	var reversed:=spin_response(-20.,-4.,0.,-8.)
+	check(absf(reversed[R]+12.)<.001 and absf(reversed[8]+spinning[8])<.00001,"Reverse overspeed")
+	var neutral:=spin_response(0.,4.)
+	check(neutral[8]==8. and neutral[R]==8.,"Unpowered overspeed added energy")
+	var locked:=spin_response(20.,4.,1.)
+	check(locked[R]==0. and locked[8]<8.,"Power overrode a brake lock")
+	# One extended support shares a parameter block with three regular
+	# rollers and a non-empty strike list. Their flags must be independent.
+	start(8.)
+	var u:=PackedVector4Array([Vector4.ZERO,Vector4.ZERO,Vector4.ZERO,Vector4(0.,20.,0.,4.)])
+	sim.step(1,false,u,Vector3.ZERO,Vector3.ZERO,PackedVector4Array([Vector4(0.,0.,0.,1.)]))
+	var mixed:PackedFloat32Array=sim.debug_snapshot().rig
+	check(mixed[R]==8. and mixed[R+12]==12. and absf((mixed[8]-8.)*Structure.HZ-.25*forward)<.003,
+		"Strike count corrupted mixed control slots")
+	print("Powered slip acceleration=",forward," tread speed=",spinning[R])
+
 func planar_contacts() -> void:
 	const Contact=Structure.PlanarContact
 	const HALF:=Vector3(.8,.4,.55)
@@ -162,6 +198,7 @@ func run() -> void:
 	turn()
 	contact()
 	lock_rollers()
+	powered_slip()
 	sim.shutdown()
 	print("resident actuation passed=",not failed)
 	quit(int(failed))

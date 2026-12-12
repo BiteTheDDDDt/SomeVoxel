@@ -91,15 +91,25 @@ void vertex() {
     finish=0.88;
     fine_kind=0u;
     surface_data=(material==3u && course_height>0.) ? VERTEX : vec3(-1.);
+    // A moving grain can be a fraction of a pixel even when its cell is
+    // clearly resolved. Widen that one record at intermediate distances.
+    // Leave close detail, the stationary bed and distant overdraw alone.
+    float detail=0.;
+    if(fine_surface && (material==1u || material==2u) && dot(previous_offset,previous_offset)>0.) {
+        float depth=PROJECTION_MATRIX[3][3]==0. ? max(.001,-center_view.z) : 1.;
+        float pixels=.5*VIEWPORT_SIZE.y*abs(PROJECTION_MATRIX[1][1])*cell_size/depth;
+        detail=smoothstep(.42,1.4,pixels)*(1.-smoothstep(2.9,5.5,pixels));
+    }
     if(fine_surface && material==1u) {
         // Both size and colour follow the original ID, even after a page move.
         float grain=float(id_shade)/15.;
         float moving=smoothstep(.25,1.65,length(previous_offset));
-        float width=mix(.94+.048*grain,.32+.35*grain,moving);
+        float width=mix(.94+.048*grain,.32+.35*grain+detail*(.24-.10*grain),moving);
         VERTEX=point+local_corner*(cell_size*width);
         surface_data=local_corner-.5*NORMAL;
         NORMAL=normalize(NORMAL+(1.17+moving)*surface_data);
         tint=mix(vec3(.50,.251,.086),vec3(.86,.505,.191),grain);
+        tint*=1.+detail*moving*(.42*grain-.16);
         finish=.92-.11*grain;
         fine_kind=1u;
     }
@@ -115,8 +125,11 @@ void vertex() {
             vec2 axis=speed>.001?flow/speed:vec2(1.,0.);
             float grain=float(id_shade)/15.;
             float spray=smoothstep(.01,.93,length(previous_offset));
-            float width=mix(.32+.09*grain,.084+.105*grain,spray);
-            vec2 span=width*rim+axis*dot(rim,axis)*min(.54,.234*speed);
+            // Trade some streak length for thickness within the existing
+            // envelope. Both dimensions follow this drop's last crossing.
+            float extra=.125*detail*spray;
+            float width=mix(.32+.09*grain,.084+.105*grain,spray)+extra;
+            vec2 span=width*rim+axis*dot(rim,axis)*min(.54-extra,.234*speed);
             span*=mix(.32,1.,smoothstep(.26,2.05,-center_view.z));
             VERTEX=point+transpose(MODELVIEW_NORMAL_MATRIX)*vec3(span*cell_size,0.);
             surface_data=vec3(rim,spray);

@@ -213,7 +213,7 @@ void compound_step() {
             }
         }
     }
-    for(uint i=0u;i<pc.pass.w;i++) {
+    for(uint i=0u;i<(pc.pass.w&255u);i++) {
         vec3 p=strikes[i].xyz;
         float joules=strikes[i].w*DT;
         // The force already includes the reaction. Use the dissipated
@@ -294,7 +294,12 @@ void compound_step() {
         float compression=road.x-sink+cfg[k].w-centre.y-r.y;
         rig[100+i]=vec4(0.,0.,0.,sink);
         rig[4+i/4][i%4]=clamp(compression,-limits.x,limits.y);
-        if(compression< -limits.x) continue;
+        int wheel=ROLL_SLOT+i;
+        if(compression< -limits.x) {
+            // A free support coasts until it meets the surface again.
+            rig[wheel].y+=rig[wheel].x*DT;
+            continue;
+        }
         float heave=dot(v+cross(omega,r),up);
         float normal=max(0.,-gravity.y*up.y+spring.x*compression-spring.y*heave+spring.z*max(0.,compression-spring.w));
         vec3 contact=vec3(r.x,road.x-sink-centre.y,r.z);
@@ -302,7 +307,9 @@ void compound_step() {
         // The drive direction turns about +Y in the ground plane.
         // Rolling, braking and side force share a single friction circle.
         vec2 input_pair=unpackHalf2x16(pc.rollers[i].y);
-        float drive=uintBitsToFloat(pc.rollers[i].x);
+        bool extended=(pc.pass.w&(256u<<uint(i)))!=0u;
+        vec2 motor=extended?unpackHalf2x16(pc.rollers[i].x):vec2(uintBitsToFloat(pc.rollers[i].x),0.);
+        float drive=motor.x;
         float c=cos(input_pair.x), s=sin(input_pair.x);
         vec3 along=c*tangent-s*lateral;
         along-=dot(along,up)*up;
@@ -316,6 +323,19 @@ void compound_step() {
         float capacity=grip.x*normal*road.w*(1.-.22*road.y)*(1.-.48*wet);
         vec3 friction=demand*min(1.,capacity/max(.001,length(demand)));
         vec3 flow=u-up*dot(up,u);
+        float rolling=dot(along,u);
+        float excess=0.;
+        if(pressure==0. && drive*motor.y>0. && (drive-resistance)*motor.y>0.) {
+            // Powered slip follows the relative tread velocity. Limit
+            // longitudinal force to available drive even at large slip.
+            vec2 relative=vec2(motor.y,-dot(across,u));
+            vec2 sliding=relative*min(limits.w,.75*capacity/max(.000001,length(relative)));
+            sliding.x=sign(motor.y)*min(abs(sliding.x),min(abs(drive),abs(drive-resistance)));
+            float blend=smoothstep(0.,1.5,abs(motor.y));
+            friction=mix(friction,along*sliding.x+across*sliding.y,blend);
+            excess=blend*motor.y;
+            rolling+=excess;
+        }
         float lock_start=cfg[k+1].z;
         if(lock_start>0. && lock_start<1. && pressure>lock_start) {
             // A locked roller slides against the ground in any direction.
@@ -326,9 +346,13 @@ void compound_step() {
             vec3 arm=rotate3(conj(q),cross(contact,direction));
             float stop=speed/(DT*(1.+dot(arm,arm/cfg[4].xyz)));
             vec3 sliding=-direction*min(.70*capacity,stop);
-            friction=mix(friction,sliding,smoothstep(lock_start,1.,pressure));
+            float locked=smoothstep(lock_start,1.,pressure);
+            friction=mix(friction,sliding,locked);
+            rolling*=1.-locked;
         }
-        float slip=length(vec2(dot(across,u),(dot(along,demand-friction))*.1));
+        if(normal<=0.) { rolling=rig[wheel].x; excess=0.; }
+        rig[wheel]=vec4(rolling,rig[wheel].y+DT*rolling,excess,1.);
+        float slip=length(vec2(dot(across,u),max(abs(excess),abs(dot(along,demand-friction))*.1)));
         vec3 drag=sampled?vec3(0.):-flow*wet*min(.95,.022*length(flow));
         rig[100+i]=vec4(grip.z*m*normal,slip,road.z,sink);
         vec3 f=grip.z*m*DT*(friction+up*normal+drag);

@@ -266,6 +266,16 @@ failure rule in joules, spread in metres, minimum speed in m/s and
 absorbed fraction. `rig[Compound.DAMAGE+4*i .. +3]` reports failure
 fraction, absorbed work, peak impulse and most recent hit tick.
 
+Both solvers also accept a `PackedVector4Array` of controls. The fourth
+component is signed tread speed in excess of rolling speed, in m/s.
+Zero selects the original rolling contact. With a matching drive
+direction and no brake, overspeed up to 1.5 m/s blends toward sliding
+friction along the relative tread velocity. Sliding uses at most 75%
+of local traction, with forward thrust limited by available drive.
+The four floats at `Compound.ROLL+4*i` give tread speed (m/s), signed
+tread travel (m), effective overspeed (m/s) and a valid flag. Material
+exchange uses the same tread speed, including under brake lock.
+
 `Assembly.set_terrain(origin, pitch, size, cells, particle_bed)` takes
 a row-major XZ field with height in metres, loose fraction, water depth
 and friction scale per vertex. Rolling patches, profiles, loose parts,
@@ -344,6 +354,28 @@ alone. Inactive material retains its velocity, fractional travel and
 occupancy, and remains available to the camera. `place_compound`
 repositions only the principal mass. Discard pending poses up to its
 returned structure stamp when using asynchronous delivery.
+
+An isolated water slab can recirculate part of its inventory. For example,
+keep the pool outside this half-open range of global water IDs and seed
+the stream with its initial positions and velocities.
+
+```gdscript
+seed.water_loops = [{
+    "first": stream_begin, "end": stream_end,
+    "source": Vector3(8., 9., 3.), "size": Vector3i(80, 3, 1),
+    "velocity": Vector3(0., -.8, 5.), "spread": Vector3(.2, .4, .6),
+    "drain_y": 1.3, "delay": .1
+}]
+```
+
+`source` is the outlet centre in the same metres as `seed.regions`.
+`size` counts cells. The box must fit above `drain_y` in the same slab.
+Velocity is in m/s with optional independent ± spread (default zero).
+After a particle spends `delay` seconds at or below the drain height
+(default 0.1), it tries a random outlet cell each active tick. A blocked
+outlet leaves the particle in place. A successful transfer keeps its ID,
+resets fractional travel and interpolation, and resumes ordinary water
+motion and contacts. Ranges must be disjoint. Sleeping pauses the timer.
 
 `grid_origin` is the lower corner of the grid in assembly coordinates.
 Align the rendered grid node to this origin. The optional `coupling`

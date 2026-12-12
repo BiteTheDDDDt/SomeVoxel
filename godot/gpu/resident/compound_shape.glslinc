@@ -5,7 +5,7 @@ layout(set=0,binding=5,std430) buffer CompoundState { vec4 rig[128]; vec4 displa
 layout(set=0,binding=8,std430) readonly buffer CompoundConfig { vec4 cfg[]; };
 #endif
 
-const int NODE_SLOT=6, PART_SLOT=38, SENSOR_SLOT=70, DISTANCE_SLOT=78;
+const int NODE_SLOT=6, PART_SLOT=38, SENSOR_SLOT=70, DISTANCE_SLOT=78, ROLL_SLOT=108;
 const int MAX_NODES=32, MAX_SENSORS=8;
 int panel_count() { return int(cfg[6].x*cfg[6].y); }
 float support_offset(int i) { return rig[4+i/4][i%4]; }
