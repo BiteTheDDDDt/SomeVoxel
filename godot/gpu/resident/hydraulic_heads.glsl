@@ -22,22 +22,23 @@ layout(push_constant,std430) uniform Params { ivec4 grid; uvec4 span; } pc;
 #include "storage_pages.glslinc"
 
 bool water(int raw) { return raw > 0 && kind[raw-1] == 2u; }
-uint root(uint id) {
-    for (;;) {
-        uint next = atomicAdd(parent[id],0u);
-        if (next == id) return id;
-        uint grand = atomicAdd(parent[next],0u);
-        if (grand == next) return next;
-        atomicCompSwap(parent[id],next,grand);
-        id = grand;
-    }
-}
+// Occupants are positive signed IDs. Reserve bit 31 for a link from a
+// non-bottom cell. These links stay immutable throughout the join pass.
+const uint INTERIOR = 0x80000000u;
 void join(uint a, uint b) {
-    for (;;) {
-        a = root(a); b = root(b);
-        if (a == b) return;
-        uint high = max(a,b);
-        if (atomicCompSwap(parent[high],high,min(a,b)) == high) return;
+    // The caller's label already denotes a bottom. Follow vertical links
+    // on the other side before comparing labels, even with scrambled IDs.
+    do { b = atomicAdd(parent[b & ~INTERIOR],0u); } while ((b & INTERIOR) != 0u);
+    // A root may link to any lower bottom, not just a lower *root*.
+    // Chase only the higher side to avoid polling a shared minimum.
+    while (a != b) {
+        uint high = max(a,b), low = min(a,b);
+        uint next = atomicCompSwap(parent[high],high,low);
+        if (next == high || next == low) return;
+        uint grand = atomicAdd(parent[next],0u);
+        if (grand != next) atomicCompSwap(parent[high],next,grand);
+        a = grand;
+        b = low;
     }
 }
 uint mix_key(uint x) {
@@ -110,6 +111,8 @@ void main() {
     if (p < 0) return;
     if (phase >= 4) { spill(id,p,plane,phase-4); return; }
     if (phase == 2) {
+        vec3 v = vec3(velocity[motion_index(int(id),0)],velocity[motion_index(int(id),1)],velocity[motion_index(int(id),2)]);
+        if (dot(v,v) > 0.25) return;
         bool free_surface = p+plane < limit && read_cell(p+plane) == 0;
         int outlet = free_surface ? p+plane : -1;
         // Pressure can feed a dry channel through an exposed vertical face as
@@ -123,40 +126,54 @@ void main() {
             if (n>=plane && read_cell(n)==0 && read_cell(n-plane)!=0) { outlet=n; break; }
         }
         if (outlet < 0) return;
-        vec3 v = vec3(velocity[motion_index(int(id),0)],velocity[motion_index(int(id),1)],velocity[motion_index(int(id),2)]);
-        if (dot(v,v) > 0.25) return;
         // The previous dispatch completed all unions. Readers can share
         // the cached root instead of serializing on an atomic add of zero.
         uint component = id;
-        while (parent[component] != component) component = parent[component];
+        for (;;) {
+            uint next = parent[component] & ~INTERIOR;
+            if (next == component) break;
+            component = next;
+        }
         nominate(component,0u,outlet,free_surface ? p : -1);
         nominate(component,1u + ((mix_key(uint(p%plane)) ^ pc.span.w) & 63u),outlet,free_surface ? p : -1);
         return;
     }
-    bool bottom = p < plane || !water(read_cell(p-plane));
     if (phase == 0) {
-        if (!bottom) return;
-        parent[id] = id;
-        for (int q=p+plane; q<limit; q+=plane) {
-            int raw = read_cell(q);
+        int below = p < plane ? 0 : read_cell(p-plane);
+        bool bottom = !water(below);
+        int y = p / plane;
+        if (!bottom && (y & 7) != 0) return;
+        // One writer per vertical 8-cell segment. Every continuation
+        // links directly to the water ID just below the start of the tile.
+        uint base = bottom ? id : uint(below-1);
+        parent[id] = bottom ? id : base | INTERIOR;
+        int rows = min(8-(y&7),pc.grid.y-y);
+        if (rows <= 1) return;
+        int slot = existing_slot(ivec3(p%pc.grid.x,y,(p/pc.grid.x)%pc.grid.z),p);
+        int stride = paged_storage() ? 64 : plane;
+        for (int j=1; j<rows; ++j) {
+            int q = p+j*plane;
+            if (paged_storage() && intact_virtual_floor(q)) break;
+            int raw = cell[slot+j*stride];
             if (!water(raw)) break;
-            parent[raw-1] = id;
+            parent[raw-1] = base | INTERIOR;
         }
         return;
     }
     // The first voxel of an overlap is at the bottom of at least one run.
     // Visit all four faces of each bottom instead of walking the entire
     // column again. Break ties between equal bottoms with east and south.
+    uint label = atomicAdd(parent[id],0u);
+    if ((label & INTERIOR) != 0u) return;
     bool east = p % pc.grid.x + 1 < pc.grid.x;
     bool south = (p/pc.grid.x) % pc.grid.z + 1 < pc.grid.z;
-    if (!bottom) return;
     int e = east ? read_cell(p+1) : 0;
     int s = south ? read_cell(p+pc.grid.x) : 0;
     int w = p % pc.grid.x > 0 ? read_cell(p-1) : 0;
     int n = (p/pc.grid.x) % pc.grid.z > 0 ? read_cell(p-pc.grid.x) : 0;
-    if (water(e)) join(id,uint(e-1));
-    if (water(s)) join(id,uint(s-1));
+    if (water(e)) join(label,uint(e-1));
+    if (water(s)) join(label,uint(s-1));
     if (p < plane) return;
-    if (water(w) && water(read_cell(p-1-plane))) join(id,uint(w-1));
-    if (water(n) && water(read_cell(p-pc.grid.x-plane))) join(id,uint(n-1));
+    if (water(w) && water(read_cell(p-1-plane))) join(label,uint(w-1));
+    if (water(n) && water(read_cell(p-pc.grid.x-plane))) join(label,uint(n-1));
 }

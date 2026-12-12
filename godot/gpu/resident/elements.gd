@@ -113,7 +113,11 @@ func prepare(rd: RenderingDevice, shared: Array[RID], dims: Vector3i, pitch: flo
 			for i in range(span.x>>10, ((span.y-1)>>10)+1): pages[2*i] |= mask
 	var structure_mask := (1<<2)|(1<<4)|(1<<5)|(1<<7)|(1<<13)|(1<<15)|(1<<17)
 	var support_size := 0
-	var initialized := int(seed.get("id_count", maximum))
+	# Raw particle seeds can supply kind ranges without an ID count. Reserve
+	# support for future droplets that freeze in the unused tail. With only
+	# opaque GPU buffers, no page can be excluded on the basis of allocation.
+	var positions: PackedInt32Array = seed.get("positions", PackedInt32Array())
+	var initialized := int(seed.get("id_count", positions.size()))
 	for i in page_count:
 		if (i+1)*1024 > initialized:
 			# The floor fracture pass also allocates new moving rock here.
@@ -134,12 +138,15 @@ func prepare(rd: RenderingDevice, shared: Array[RID], dims: Vector3i, pitch: flo
 		error = "Failed to allocate resident material page metadata."
 		return false
 	buffers.append(directory)
-	var schedule := device.storage_buffer_create((page_count+3)*4)
+	# The table follows the page list. Keep the same size rule in wet_slot.
+	var wet_words := mini(page_count,16384)
+	var schedule := device.storage_buffer_create((page_count+3+wet_words)*4)
 	if not schedule.is_valid():
 		error = "Failed to allocate the resident material dispatch schedule."
 		return false
+	rd.buffer_clear(schedule,(page_count+3)*4,wet_words*4)
 	buffers.append(schedule)
-	storage_bytes += (page_count*3+3)*4
+	storage_bytes += (page_count*3+3+wet_words)*4
 	var resources: Array[RID] = shared.duplicate()
 	resources.append_array(buffers)
 	var uniforms: Array[RDUniform] = []
@@ -157,15 +164,21 @@ func prepare(rd: RenderingDevice, shared: Array[RID], dims: Vector3i, pitch: flo
 func run_phase(list: int, constants: PackedByteArray, phase: int, items: int) -> void:
 	# Motion consumes a one-tick page list even in small ordinary worlds.
 	# An empty list skips all particle reads without a CPU readback.
-	if phase == 10 or (use_schedule and phase in [5,6,7,9,13,14,15,16,17,18,19,22]):
+	if phase == 10 or (use_schedule and phase in [5,6,7,9,13,14,15,16,17,18,19,22,23]):
 		dispatch_items(list, constants, 40, 1)
 		dispatch_items(list, constants, 100+phase, page_count)
-		constants.encode_s32(12, -phase)
-		device.compute_list_set_push_constant(list, constants, constants.size())
-		device.compute_list_dispatch(list,mini(2048 if phase == 10 else 192,page_count),8,1)
-		device.compute_list_add_barrier(list)
+		dispatch_pages(list, constants, phase)
+		# Vertical density swaps commit from the same steam/ash page list.
+		if phase == 9: dispatch_pages(list, constants, 20)
 		return
 	dispatch_items(list,constants,phase,items)
+	if phase == 9: dispatch_items(list,constants,20,items)
+
+func dispatch_pages(list: int, constants: PackedByteArray, phase: int) -> void:
+	constants.encode_s32(12, -phase)
+	device.compute_list_set_push_constant(list, constants, constants.size())
+	device.compute_list_dispatch(list,mini(2048 if phase == 10 else 192,page_count),8,1)
+	device.compute_list_add_barrier(list)
 
 func dispatch_items(list: int, constants: PackedByteArray, phase: int, items: int) -> void:
 	constants.encode_s32(12, phase)
@@ -257,6 +270,7 @@ func dispatch(commands: Dictionary, tick: int, dt: float) -> void:
 		if chemistry or heat != 0.0 or jets_in_flight:
 			run_phase(list, c, 6, capacity)
 	if chemistry and sand_possible and (seeded_water or extra_water or element_world):
+		if use_schedule: run_phase(list, c, 23, capacity)
 		run_phase(list, c, 7, capacity)
 	if condense:
 		run_phase(list, c, 8, 1)

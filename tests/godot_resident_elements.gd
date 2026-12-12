@@ -57,8 +57,8 @@ func fresh() -> void:
 	tick = 0
 	box(Vector3i.ZERO, Vector3i(SHAPE.x, 1, SHAPE.z), -3)
 
-func upload(element_world := true, velocity := PackedFloat32Array(), seed_override := {}) -> bool:
-	var cap := meta[0] + 96
+func upload(element_world := true, velocity := PackedFloat32Array(), seed_override := {}, spare := 96) -> bool:
+	var cap := meta[0] + spare
 	# Standalone 32-word inventories still use interleaved velocity/travel.
 	meta[28] = cap
 	initial = meta.duplicate()
@@ -266,6 +266,73 @@ func across_id_pages() -> void:
 	check(meta[2]+meta[13]+meta[5]==1, "Inter-page heat transfer must conserve water")
 	audit()
 
+func wet_tile_edges() -> void:
+	# A donor in the next 32-cell tile must be found from either side.
+	# The distant supported grain loses its old wetting progress.
+	for x in [31,32]:
+		fresh()
+		box(Vector3i(x,1,12),Vector3i.ONE,1)
+		box(Vector3i(x,1,20),Vector3i.ONE,1)
+		box(Vector3i(63-x,1,12),Vector3i.ONE,2)
+		if not upload(false,PackedFloat32Array(),{},2048): return
+		rd.buffer_update(rules.structural_history(),12,4,PackedInt32Array([5]).to_byte_array())
+		advance(12)
+		var history := rd.buffer_get_data(rules.structural_history()).to_int32_array()
+		check(history[1]==1 and history[3]==0, "Wrong wetting age across a tile boundary")
+		advance(60)
+		check(meta[16]==1 and meta[1]==1 and meta[2]==0, "A cross-tile droplet did not form mud")
+		audit()
+
+func vertical_swaps() -> void:
+	fresh()
+	# Isolated pairs at both height parities. The last two also have a
+	# second light parcel below the first, on another page of IDs.
+	for i in 4:
+		var p := Vector3i(4+4*i,2+(i&1),6)
+		box(p,Vector3i.ONE,12 if i%2==0 else 13)
+		box(p+Vector3i.UP,Vector3i.ONE,2)
+	box(Vector3i(24,1,1),Vector3i(8,16,8),3)
+	var lower := ids.size()
+	box(Vector3i(12,1,6),Vector3i.ONE,13)
+	box(Vector3i(16,2,6),Vector3i.ONE,12)
+	if not upload(): return
+	advance(1)
+	var pos := rd.buffer_get_data(shared[0]).to_int32_array()
+	for i in 4:
+		check(pos[2*i]==ids[2*i+1] and pos[2*i+1]==ids[2*i], "Vertical density swap skipped or repeated on pair %d" % i)
+	for i in 2:
+		check(pos[lower+i]==ids[lower+i], "A light parcel swapped with newly arrived water")
+	advance(1)
+	pos=rd.buffer_get_data(shared[0]).to_int32_array()
+	for i in 2:
+		check(pos[lower+i]==ids[4+2*i] and pos[5+2*i]==ids[lower+i], "Water did not sink on the following tick")
+	audit()
+
+func frozen_tail() -> void:
+	fresh()
+	# An anchored wood ID and the first condensed droplet share lane zero
+	# on different pages. A raw particle seed can omit id_count.
+	box(Vector3i(3,1,3),Vector3i.ONE,4)
+	box(Vector3i(12,1,1),Vector3i(31,3,11),3)
+	var seed := {"positions":ids.duplicate(),"kinds":kinds.duplicate(),
+			"kind_ranges":{4:Vector2i(0,1),3:Vector2i(1,1024)}}
+	# Leave a full unused page. Partial final pages already reserve storage.
+	if not upload(true,PackedFloat32Array(),seed,1024): return
+	var p := Vector3i(5,9,16)
+	var gather := field(1,p,.11)
+	gather.condense=true
+	gather.field_strength=.1
+	advance(12,gather)
+	var pages := rd.buffer_get_data(rules.motion_pages()).to_int32_array()
+	check(pages[1]!=pages[3], "Tail ice must have its own support storage")
+	var cold := field(2,p,.15)
+	cold.heat_delta=-140.0
+	advance(1,cold)
+	var history := rd.buffer_get_data(rules.structural_history()).to_int32_array()
+	check(meta[0]==1025 and meta[5]==1 and (history[1]&256)==0 and (history[2049]&256)!=0,
+			"Floating ice and anchored wood shared support after condensation")
+	audit()
+
 func ordinary_motion() -> void:
 	# The canal has no authored thermal materials and starts without a cast.
 	fresh()
@@ -402,8 +469,11 @@ func _initialize() -> void:
 		climate_and_support()
 		fire_and_shield()
 		across_id_pages()
+		vertical_swaps()
+		frozen_tail()
 		ordinary_motion()
 		wetting_sources()
+		wet_tile_edges()
 		released_water()
 		field_move_totals()
 	for resource in shared: rd.free_rid(resource)

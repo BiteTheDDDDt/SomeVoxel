@@ -71,6 +71,9 @@ to the solver are local metres. Each `step(ticks, commands, field, pull)` schedu
 material counters, element feedback and indirect draw count. Check `gpu_tick` for the
 completed step. Several packets may be in flight, and the solver skips new readbacks
 while its frame queue is full. Simulation continues independently.
+The aim ray and up to six camera probes query the same settled grid in parallel.
+Probe distances stay in request order. A miss returns -1 and liquid is transparent
+to camera probes even when the aim ray includes water.
 
 Large box-seeded pools initially integrate only the ID groups that can contain
 loose grains. This includes mud, lava and every donor ID in a coarse grain.
@@ -110,6 +113,19 @@ moving without a prior water cast.
 When counts are omitted, the solver checks material ranges, particle kinds
 or box materials at startup. Water from melted ice then participates in
 gravity and pressure even in a world that started with no liquid.
+
+On each pressure check, the GPU builds vertical water runs in segments of
+up to eight cells. The segments link down to the true column bottoms.
+Horizontal unions always link a larger bottom ID to a smaller one, so
+renumbering particles cannot split a column. The next pass excludes fast
+water before looking for potential outlets.
+
+For scheduled wetting checks a table of up to 64 KiB marks 32-cell tiles
+containing water. Sand tests its own tile and any face-adjacent tiles that
+could contain a donor. A hash collision only adds exact neighbour checks.
+Steam and ash select the water directly above them before any vertical
+swap commits. This prevents a droplet sinking through multiple layers of
+steam or ash in one density pass.
 
 Editable floors trigger an initial support check for stone. After a fracture the
 next check processes the current live IDs and detaches unsupported components

@@ -19,10 +19,11 @@ void main(){
         if(phase==2)survey(id);if(phase==4)plan_body(id);if(phase==5)old_body_column(id);if(phase==6)new_body_column(id);
         return;
     }
+    if(phase==12)raycast(id);
     if(id!=0)return;
     if(phase==0)begin_body();if(phase==1)choose_height();if(phase==3)finish_body();if(phase==16)commit_head();
     if(phase==12){
-        body_material();raycast();for(int k=0;k<7;k++)s[COUNTS+k]=int(meta[k]);
+        body_material();for(int k=0;k<7;k++)s[COUNTS+k]=int(meta[k]);
         s[54]=paged_storage()?cell[7]:0;
         if(s[PACK_MASS]>0)store_vec(PACK_POINT,center(pos[s[PACK_ID]-1]));
     }

@@ -113,7 +113,7 @@ int trace(vec3 o,vec3 d,float extent,bool liquids,bool launch_ray,out vec3 point
     next=(next-o)/safe;
     for(int a=0;a<3;++a)if(dir[a]==0)next[a]=1e20;
     for(int it=0;it<dims().x+dims().y+dims().z+3 && inside(p) && time<=end;++it) {
-        int raw=read_cell(flat_cell(p));
+        int raw=read_cell(p,flat_cell(p));
         bool self=launch_ray && raw>0 && (raw==s[PACK_ID] || raw==s[160]);
         if(raw!=0 && raw!=BODY && !self && (liquids || !water(raw)) && ((!launch_ray && input_words[80]==0) || raw<=0 || !member(raw-1))) {
             point=o+d*(time+.0001);return int(material(raw));
@@ -123,20 +123,23 @@ int trace(vec3 o,vec3 d,float extent,bool liquids,bool launch_ray,out vec3 point
     }
     point=o+d*extent;return 0;
 }
-void raycast() {
-    vec3 point,normal;
-    int k=0;
-    if(input_words[5]!=0) {
-        k=trace(input_vec(6),input_vec(9),intBitsToFloat(input_words[12]),input_words[13]==0,false,point,normal);
-        store_vec(RAY_POS,point);store_vec(RAY_NORMAL,normal);
-    }
-    s[RAY_HIT]=k!=0?1:0;s[RAY_KIND]=k;
+void raycast(int lane) {
+    // Aim and camera probes all read the same settled occupancy. One
+    // invocation per ray, with distinct output words and no extra dispatch.
     int count=clamp(input_words[24],0,6);
-    s[56]=count;
-    for(int i=0;i<count;i++) {
-        int a=25+i*7;
-        k=trace(input_vec(a),input_vec(a+3),intBitsToFloat(input_words[a+6]),false,false,point,normal);
-        s[57+i]=floatBitsToInt(k!=0?distance(point,input_vec(a)):-1.);
+    if(lane>count)return;
+    if(lane==0) {
+        s[56]=count;
+        if(input_words[5]==0){s[RAY_HIT]=0;s[RAY_KIND]=0;return;}
+    }
+    int a=lane==0?6:25+(lane-1)*7;
+    vec3 origin=input_vec(a),point,normal;
+    int k=trace(origin,input_vec(a+3),intBitsToFloat(input_words[a+6]),lane==0 && input_words[13]==0,false,point,normal);
+    if(lane==0) {
+        store_vec(RAY_POS,point);store_vec(RAY_NORMAL,normal);
+        s[RAY_HIT]=k!=0?1:0;s[RAY_KIND]=k;
+    }else{
+        s[56+lane]=floatBitsToInt(k!=0?distance(point,origin):-1.);
     }
 }
 int invocation(){return int(gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*gl_WorkGroupSize.x);}

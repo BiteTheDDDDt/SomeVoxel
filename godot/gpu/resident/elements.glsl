@@ -52,7 +52,7 @@ bool inside(ivec3 p){return all(greaterThanEqual(p,ivec3(0))) && all(lessThan(p,
 int flatten(ivec3 p){return p.x+GRID_SIZE.x*(p.z+GRID_SIZE.z*p.y);}
 ivec3 xyz(int i){int row=i/GRID_SIZE.x;return ivec3(i%GRID_SIZE.x,row/GRID_SIZE.z,row%GRID_SIZE.z);}
 vec3 centre(ivec3 p){return (vec3(p)+0.5)*pitch();}
-int token(ivec3 p){return inside(p)?read_cell(flatten(p)):-3;}
+int token(ivec3 p){return inside(p)?read_cell(p,flatten(p)):-3;}
 uint material(int raw){return raw>0?kind[raw-1]:uint(max(0,-raw));}
 uint slot_for(uint k){return k==7u?WOOD:(k==ROCK?STONE:(k==9u?ICE:k));}
 bool fuel(uint k){return k==GRASS||k==WOOD||k==CHAR||k==VINE||k==7u;}
@@ -225,32 +225,70 @@ int liquid_neighbors(ivec3 p){
     for(int n=0;n<6;n++)if(material(token(p+faces[n]))==WATER)support+=n==0?3:1;
     return support;
 }
-void density_swap(int id,ivec3 p,uint k,int axis){
-    if(k!=STEAM && k!=ASH)return;
-    ivec3 q=p;
-    if(axis==1){
-        q.y++; // A denser liquid above a light parcel sinks into its place.
+void density_swap(int id,int phase){
+    // Test material before reading positions. The light endpoint also
+    // writes the water endpoint's position during commit.
+    uint k=kind[id];
+    if(k!=ASH && !(k==STEAM && (phase==9 || phase==20)))return;
+    int lo=pos[id];if(lo<0)return;
+    int hi,raw;
+    if(phase==9){
+        // Take every eligible vertical face, independent of height parity.
+        // Steam and ash have no donor, support or reaction age. Borrow that
+        // word until phase 20 so newly arrived water cannot sink twice.
+        hi=lo+GRID_SIZE.x*GRID_SIZE.z;
+        raw=hi<GRID_SIZE.x*GRID_SIZE.y*GRID_SIZE.z ? read_cell(hi) : 0;
+        history[id].y=raw>0 && kind[raw-1]==WATER ? raw : 0;
+        return;
+    }
+    if(phase==20){
+        raw=history[id].y;
+        if(raw==0)return;
+        history[id].y=0;
+        hi=lo+GRID_SIZE.x*GRID_SIZE.z;
     }else{
-        if(k!=ASH)return;
+        int axis=phase==18?0:2;
+        ivec3 p=xyz(lo),q=p;
         q[axis]+=((p[axis]&1)==(tick()&1)?1:-1);
         // Only a submerged high-pressure face can push a lighter ash grain
         // out of the way. An unpressurised water/ash interface is stable.
-        if(material(token(q))!=WATER)return;
+        raw=token(q);if(raw<=0 || kind[raw-1]!=WATER)return;
         if(liquid_neighbors(q)<=liquid_neighbors(p) && material(token(q+faces[0]))!=WATER)return;
+        hi=flatten(q);
     }
-    int raw=token(q);if(raw<=0||kind[raw-1]!=WATER)return;
-    int lo=flatten(p),hi=flatten(q);
     previous[id]=lo;previous[raw-1]=hi;pos[id]=hi;pos[raw-1]=lo;
     write_cell(lo,raw);write_cell(hi,id+1);
     if(k==ASH)vel[motion_index(id,1)]=max(vel[motion_index(id,1)],.45);
 }
+// Broad phase only. A hash collision admits extra exact probes. The
+// table follows the page list and is stamped immediately before wetting.
+uint wet_slot(ivec3 tile) {
+    uint key=uint(tile.x+tile.z*97+tile.y*3571);
+    uint pages=uint(page.length());
+    return 3u+pages+key%min(pages,16384u);
+}
+bool near_water(ivec3 p) {
+    ivec3 tile=p>>5;
+    if(work[wet_slot(tile)]==uint(tick()))return true;
+    for(int axis=0;axis<3;axis++) {
+        int offset=p[axis]&31;
+        if(offset==0 || offset==31) {
+            ivec3 adjacent=tile;
+            adjacent[axis]+=offset==0?-1:1;
+            if(work[wet_slot(adjacent)]==uint(tick()))return true;
+        }
+    }
+    return false;
+}
 void wet_bed(int id,ivec3 p){
+    if(pc.dims_phase.w<0 && !near_water(p)){history[id].y=0;return;}
     uint bottom=material(token(p+faces[5]));
     if(bottom!=STONE && bottom!=SAND && bottom!=ROCK && bottom!=MUD && (bottom<18u || bottom>20u)){
         history[id].y=0;return;
     }
+    // The support below has already been classified and cannot be water.
     int donor=-1;
-    for(int n=0;n<6;n++){
+    for(int n=0;n<5;n++){
         int raw=token(p+faces[n]);
         if(raw>0 && kind[raw-1]==WATER){donor=raw-1;break;}
     }
@@ -473,6 +511,7 @@ uint phase_mask(int phase){
     if(phase==6)return HOT|fuels;
     if(phase==22)return HOT;
     if(phase==7)return 1u<<SAND;
+    if(phase==23)return 1u<<WATER;
     if(phase==9)return (1u<<STEAM)|(1u<<ASH);
     if(phase==18||phase==19)return 1u<<ASH;
     if(phase==10){
@@ -488,15 +527,18 @@ uint phase_mask(int phase){
 }
 void run_material(int id,int phase){
     if(uint(id)>=meta[0]||id>=pc.clock_flags.w)return;
+    if(phase==9 || phase==20 || phase==18 || phase==19){density_swap(id,phase);return;}
     int index=pos[id];if(index<0)return;
     uint k=kind[id];if(k==0u || k==6u || k>=18u)return;
     ivec3 p=xyz(index);
-    if(phase==1)weather_source(id,p,k);
+    if(phase==23){
+        if(k==WATER)atomicExchange(work[wet_slot(p>>5)],uint(tick()));
+    }
+    else if(phase==1)weather_source(id,p,k);
     else if(phase==4)field_heat(id,p,k);
     else if(phase==5)pair_heat(id,p,k);
     else if(phase==6)react(id,p,k);
     else if(phase==7 && k==SAND)wet_bed(id,p);
-    else if(phase==9 || phase==18 || phase==19)density_swap(id,p,k,phase==9?1:(phase==18?0:2));
     else if(phase==10)move_element(id,p,k);
     else if(phase==13 && fuel(k) && (history[id].y&255)!=0){
         int slot=atomicAdd(s[BURN],1);if(slot<128)put_point(BURN_POS+slot*3,centre(p));

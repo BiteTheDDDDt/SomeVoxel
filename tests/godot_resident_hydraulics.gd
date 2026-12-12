@@ -30,8 +30,93 @@ func verify() -> void:
 	# connection can only be discovered from the higher run looking back.
 	pipe(rd,true,false,2)
 	pipe(rd,false,false,2)
+	verify_roots(rd, Vector3i(32,257,24))
+	verify_roots(rd, Vector3i(1024,257,1024))
 	recycle(rd)
 	suspended_shelf(rd)
+
+func verify_roots(rd: RenderingDevice, shape: Vector3i) -> void:
+	# Each component lists vertical runs [x, z, bottom, exclusive top].
+	# The first two bridges require west and north joins into long runs.
+	# Several bodies share a column but never touch across a face.
+	var bodies := [
+		[[7,7,0,251], [8,7,230,237], [8,8,236,257], [9,8,254,257]],
+		[[9,8,8,16], [9,7,15,68], [10,7,2,17]],
+		[[9,7,69,87], [9,8,79,95]],
+		[[10,8,95,97]],
+		[[15,15,0,33], [15,16,0,33], [16,15,0,33], [16,16,0,33]]
+	]
+	var plane := shape.x * shape.z
+	var positions := PackedInt32Array()
+	var body_at := {}
+	for body in bodies.size():
+		for run: Array in bodies[body]:
+			for y in range(run[2],run[3]):
+				var p := int(run[0]) + shape.x * int(run[1]) + plane * y
+				positions.append(p)
+				body_at[p] = body
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 173 + shape.x
+	for i in range(positions.size()-1,0,-1):
+		var j := rng.randi_range(0,i)
+		var tmp := positions[i]
+		positions[i] = positions[j]
+		positions[j] = tmp
+	var paged := plane * shape.y >= Pages.PAGE_THRESHOLD
+	var cells := PackedInt32Array()
+	if paged:
+		var pages := Pages.new()
+		pages.configure(shape, {"positions":positions})
+		cells = pages.directory_prefix
+		cells.resize(pages.storage_bytes/4)
+	else:
+		cells.resize(plane*shape.y)
+	var n := positions.size()
+	var expected := PackedInt32Array()
+	expected.resize(bodies.size())
+	expected.fill(n)
+	for id in n:
+		var p := positions[id]
+		if not body_at.has(p-plane):
+			var body: int = body_at[p]
+			expected[body] = mini(expected[body],id)
+		var slot := p
+		if paged:
+			var x := p % shape.x
+			var y := p / plane
+			var z := p / shape.x % shape.z
+			var tile := (x>>3) + cells[0] * ((z>>3) + cells[1] * (y>>3))
+			slot = cells[4] + (cells[8+tile]-1)*512 + (x&7) + 8*(z&7) + 64*(y&7)
+		cells[slot] = id+1
+	var kinds := PackedInt32Array()
+	kinds.resize(n)
+	kinds.fill(2)
+	var zeros := PackedByteArray()
+	zeros.resize(n*12)
+	var shared: Array[RID] = []
+	for data: PackedByteArray in [positions.to_byte_array(), zeros, zeros, cells.to_byte_array(),
+			PackedInt32Array([n,0,n,0,0,0,0,0]).to_byte_array(), positions.to_byte_array(), kinds.to_byte_array()]:
+		shared.append(rd.storage_buffer_create(data.size(),data))
+	var heads := Heads.new()
+	if heads.prepare(rd,shared,shape,n):
+		# Transfers and spill can move particles after nomination. The parent
+		# forest still describes the original positions used by that pass.
+		heads.step(4,0,n)
+		var parent := rd.buffer_get_data(heads.private_parents).to_int32_array()
+		for id in n:
+			var root_id := id
+			for _hop in n:
+				if root_id >= n or parent[root_id] == root_id: break
+				root_id = parent[root_id] & 0x7fffffff
+			var target: int = expected[body_at[positions[id]]]
+			if root_id != target or root_id >= n or parent[root_id] != root_id:
+				failures.append("Hydraulic root on %s for ID %d was %d, expected bottom %d" % [shape,id,root_id,target])
+				break
+	else:
+		failures.append("Failed to bind hydraulic root fixture")
+	heads.release()
+	for buffer in shared:
+		rd.free_rid(buffer)
 
 func pipe(rd: RenderingDevice, connected: bool, side_outlet := false, pipe_y := 1) -> void:
 	var positions := PackedInt32Array()
