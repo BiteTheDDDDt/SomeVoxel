@@ -236,7 +236,58 @@ After a stronger field or explicit compaction, pressure history stays active
 until the world is reset. Expiring a site preserves the lookup chain for
 other grains that share its hash slot.
 
-A resident seed may include one optional `linear_impactor` for a straight
+For structures that bend, separate and rotate, use the resident
+[rigid voxel solver](godot/gpu/resident/structure.gd). It runs on the
+main RenderingDevice. The unit of time in `step` is 1/720 s. The solver
+owns its assembly and does not exchange contacts with the granular grid.
+
+```gdscript
+const Structure = preload("res://addons/somevoxel/gpu/resident/structure.gd")
+var solids := Structure.new()
+
+func build_wall() -> void:
+    add_child(solids)
+    var seed := Structure.Assembly.new()
+    seed.masonry(32, 15, 0.2, 1375.0, Vector3.ZERO, 11)
+    seed.set_vehicle(Vector3(-11.7, 0.56, 0.065), Vector3(20, 0, 0))
+    if solids.initialize(seed):
+        solids.step(12)
+```
+
+`Assembly.add_voxel` takes a world centre, side length, mass and optional
+linear and angular velocities. `bond` joins touching equal faces, with
+opening (m), shear (m), bending (rad) and compression (m) limits.
+Negative neighbours attach a face to the floor or one of the side piers.
+The masonry helper pairs alternating half bricks and preloads bed joints
+with their column weight. A joint evaluates forces and moments once per
+substep. Both neighbours gather those impulses from a common pose
+snapshot. Cracking affects adjacent load paths. Remaining joints hold
+fragments together in flight. Oriented box contacts, road friction and
+gravity continue after separation. Small chips carry mass and momentum
+away from their parent and bounce on the ground.
+
+The optional car uses a suspended rigid chassis, ten coupled longitudinal
+crush modes with plastic hardening and two independent breakaway lamps.
+The rounded contact profile follows the local rail displacement. These
+are game-scale approximations. Chips have no mutual collisions, tyre
+rotation is kinematic and the cabin is rigid. Test the integration step
+and stiffness again before changing the cell sizes or material range.
+The bounded 4,096-body solver uses a quadratic pair mask and targets
+small assemblies. The F6 fixture uses 480 bodies.
+
+Connect `state_updated` before stepping for asynchronous snapshots. Each
+packet contains a tick and three packed float arrays. The car occupies
+48 vec4 slots. Each body occupies six vec4 slots for centre and inverse
+mass, quaternion, velocity and first failure tick, angular velocity and
+split tick, half extents and peak collision speed, original centre and
+first car contact tick. Each body's three spall slots hold a centre,
+radius (zero when absent) and quaternion. Tests can pass `false` as
+the second argument to `step` to skip publication and read joint loads,
+failure ticks and chip masses synchronously with `debug_snapshot(true)`.
+See the [contact and fracture tests](tests/godot_resident_structure.gd).
+
+For the older granular grid, a resident seed may include one optional
+`linear_impactor` for a straight
 positive-X masonry impact. Specify a local front point `front`, `speed`
 (m/s), `mass` (kg), `length` (m), optional `max_crush` (m) and `brake`
 (m/s² after contact). Each of the one to three `bands` is a Vector4 of

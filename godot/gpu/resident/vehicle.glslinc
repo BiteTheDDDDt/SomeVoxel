@@ -1,0 +1,237 @@
+// A suspended chassis with ten longitudinal crush modes. Units are m, kg,
+// s. The rigid reference frame is at the centre of mass, 0.56 m above
+// ground at rest. Body geometry and contact samples use the ground datum.
+layout(set=0,binding=5,std430) buffer Vehicle {
+    vec4 car[48];
+    vec4 display[];
+};
+const vec3 V_COM = vec3(0.,.56,0.);
+const vec3 V_G = vec3(0.,-9.81,0.);
+
+// Use the same shape functions to sample displacement and velocity at a
+// contact as to distribute the opposing impulse to its four support nodes.
+vec4 nose_weights(vec3 p, out int col) {
+    float u=clamp(p.z/.38+2.,0.,4.);
+    float v=clamp((p.y-.37)/.33,0.,1.);
+    col=min(int(u),3);
+    u-=float(col);
+    return vec4(1.-u,u,1.-u,u)*vec4(1.-v,1.-v,v,v);
+}
+vec2 nose_state(vec3 p) {
+    int c;
+    vec4 w=nose_weights(p,c);
+    return car[5+c].xy*w.x + car[6+c].xy*w.y + car[10+c].xy*w.z + car[11+c].xy*w.w;
+}
+
+// Each rail yields in compression with linear hardening. Connect the two
+// rows and adjacent rails by transverse springs and viscous shear dampers.
+// car[5..14] = shortening, rate, permanent shortening, plastic work.
+void crush_step(inout float load[10]) {
+    const float k=620000., yield_force=8500., hardening=34000.;
+    for(int i=0;i<10;i++) {
+        vec4 n=car[5+i];
+        vec2 shear=car[5+(i+5)%10].xy-n.xy;
+        if(i%5>0) shear+=car[4+i].xy-n.xy;
+        if(i%5<4) shear+=car[6+i].xy-n.xy;
+        float resistance=k*(n.x-n.z)+590.*n.y;
+        load[i]+=DT*(dot(shear,vec2(54000.,350.))-resistance);
+    }
+    for(int i=0;i<10;i++) {
+        vec4 n=car[5+i];
+        n.y+=load[i]/52.;
+        n.x+=DT*n.y;
+        if(n.x<0. || n.x>.42) {
+            n.x=clamp(n.x,0.,.42);
+            n.y=0.;
+        }
+        // Return to the yield surface. Unloading cannot reverse plastic work.
+        float limit=yield_force+hardening*n.z;
+        float dp=max(0.,(k*(n.x-n.z)-limit)/(k+hardening));
+        n.w+=(limit+.5*hardening*dp)*dp;
+        n.z+=dp;
+        car[5+i]=n;
+    }
+}
+
+vec4 vehicle_orientation(vec4 q, vec3 omega) {
+    return normalize(q+(.5*DT)*qmul(vec4(omega,0.),q));
+}
+
+// Fractured lamp housings retain their own momentum, inertia and orientation.
+const vec3 lamp_inv_i=vec3(3.)/vec3(.0657,.0601,.0106);
+void free_lamp(int b,inout vec3 chassis,inout vec3 chassis_torque) {
+    vec3 p=car[b].xyz;
+    vec3 v=car[b+2].xyz+DT*V_G;
+    vec3 spin=car[b+3].xyz;
+    vec3 j=vec3(0.), t=vec3(0.);
+    uint base=count()*uint(b==16?1:2);
+    for(uint i=0u;i<count();i++) {
+        Reaction hit=hits[base+i];
+        j+=hit.impulse.xyz;
+        t+=cross(hit.point.xyz,hit.impulse.xyz);
+    }
+    float mass=car[b+2].w;
+    // The housing can be trapped between masonry and the front beam.
+    // Project its oriented support radius against the moving body.
+    vec4 body=car[1];
+    vec3 local=rotate3(conj(body),p-car[0].xyz)+V_COM;
+    vec2 rail=nose_state(local);
+    float front=2.105-rail.x-.093*local.z*local.z;
+    vec3 bounds=vec3(front,.82,.88);
+    vec3 lower=vec3(-2.15,.18,-.88);
+    vec3 delta=local-clamp(local,lower,bounds);
+    float gap=length(delta);
+    if(gap<.28) {
+        vec3 out_dir=gap>1e-6?normalize(delta):vec3(1.,0.,0.);
+        vec3 n=rotate3(body,out_dir);
+        vec3 axis=rotate3(conj(car[b+1]),n);
+        float radius=dot(abs(axis),vec3(.05,.09,.24));
+        if(gap<radius) {
+            vec3 v_body=car[2].xyz+cross(car[3].xyz,p-car[0].xyz);
+            if(out_dir.x>0.) v_body-=rotate3(body,vec3(rail.y,0.,0.));
+            float bias=min(3.,.12*(radius-gap)/DT);
+            vec3 push=n*mass*.56*max(0.,bias-dot(n,v-v_body));
+            j+=push;
+            chassis-=push;
+            chassis_torque-=cross(p-car[0].xyz,push);
+        }
+    }
+    v+=j/mass;
+    spin+=rotate3(car[b+1],rotate3(conj(car[b+1]),t)*lamp_inv_i)/mass;
+    // Integrate the free housing in world angular momentum coordinates.
+    vec3 inertia=1./lamp_inv_i;
+    vec4 old=car[b+1];
+    vec3 momentum=rotate3(old,rotate3(conj(old),spin)*inertia);
+    vec4 half_q=vehicle_orientation(old,.5*spin);
+    vec4 q=vehicle_orientation(old,rotate3(half_q,rotate3(conj(half_q),momentum)/inertia));
+    spin=rotate3(q,rotate3(conj(q),momentum)/inertia);
+    p+=DT*v;
+    vec3 up=rotate3(conj(q),vec3(0.,1.,0.));
+    vec3 corner=-sign(up)*vec3(.05,.09,.24);
+    float penetration=-p.y-dot(up,corner);
+    if(penetration>0.) {
+        // Lowest corner vs. road, Coulomb slip with a small rolling loss.
+        p.y+=penetration;
+        vec3 r=rotate3(q,corner);
+        vec3 slip=v+cross(spin,r);
+        vec3 lateral=vec3(slip.x,0.,slip.z);
+        float speed=length(lateral);
+        vec3 tangent=lateral/max(speed,1e-6);
+        vec3 inv_i=1./inertia;
+        vec3 normal_arm=rotate3(conj(q),cross(r,vec3(0.,1.,0.)));
+        float j=1.15*max(-slip.y,0.)/(1.+dot(normal_arm,inv_i*normal_arm));
+        vec3 friction_arm=rotate3(conj(q),cross(r,tangent));
+        float jt=min(.58*j,speed/(1.+dot(friction_arm,inv_i*friction_arm)));
+        vec3 impulse=vec3(0.,j,0.)-jt*tangent;
+        v+=impulse;
+        spin+=rotate3(q,inv_i*rotate3(conj(q),cross(r,impulse)));
+        spin*=.97;
+    }
+    car[b].xyz=p;
+    car[b+1]=q;
+    car[b+2].xyz=v;
+    car[b+3].xyz=spin;
+}
+
+void vehicle_step() {
+    vec3 centre=car[0].xyz;
+    float m=car[0].w;
+    vec4 q=car[1];
+    vec3 v=car[2].xyz, omega=car[3].xyz;
+    vec3 forward=rotate3(q,vec3(1.,0.,0.));
+    vec3 j=vec3(0.), torque=vec3(0.);
+    float load[10];
+    for(int i=0;i<10;i++) load[i]=0.;
+    vec4 glass[3];
+    for(int i=0;i<3;i++) glass[i]=vec4(0.);
+    for(uint i=0u;i<count();i++) {
+        vec4 hit=hits[i].impulse;
+        float j2=dot(hit.xyz,hit.xyz);
+        if(j2<1.e-12) continue;
+        vec3 arm=hits[i].point.xyz-centre;
+        vec3 p=rotate3(conj(q),arm)+V_COM;
+        j+=hit.xyz;
+        torque+=cross(arm,hit.xyz);
+        if(car[3].w==0.) car[3].w=float(tick());
+        if(hit.w>0.) {
+            int col;
+            vec4 shape=nose_weights(p,col);
+            vec4 f=-dot(hit.xyz,forward)*shape;
+            load[col]+=f.x;
+            load[col+1]+=f.y;
+            load[col+5]+=f.z;
+            load[col+6]+=f.w;
+        }
+        // Record the first substantial local windscreen contact in each third.
+        if(j2>64. && p.x>=.25 && p.x<=.94 && p.y>.99 && abs(p.z)<.69) {
+            int zone=p.z<-.23 ? 0 : (p.z>.23 ? 2 : 1);
+            if(j2>glass[zone].w*glass[zone].w) glass[zone]=vec4(p,sqrt(j2));
+        }
+    }
+    for(int i=0;i<3;i++) if(car[24+i].w==0.) car[24+i]=glass[i];
+    if(car[3].w>0.) crush_step(load);
+
+    // Two outboard mounts. Irreversible shortening at the mount tears
+    // the fasteners. A fraction of local crush work ejects the housing.
+    for(int side=0;side<2;side++) {
+        int b=16+4*side;
+        if(car[b].w>0.) {
+            free_lamp(b,j,torque);
+            continue;
+        }
+        float s=side==0 ? -1. : 1.;
+        int col;
+        vec4 u=nose_weights(vec3(2.15,.58,.565*s),col);
+        vec4 mount=car[5+col]*u.x+car[6+col]*u.y+car[10+col]*u.z+car[11+col]*u.w;
+        if(mount.z<.09) continue;
+        const float mass=1.8;
+        vec3 arm=rotate3(q,vec3(2.15-mount.x,.58,.565*s)-V_COM);
+        vec3 dir=normalize(vec3(.03,.28,s));
+        vec3 kick=rotate3(q,dir)*sqrt(.12*mount.w/mass);
+        vec3 spin=vec3(13.*s,-19.*s,11.);
+        vec3 relative=cross(omega,arm)+kick-forward*mount.y;
+        car[b]=vec4(centre+arm,float(tick()));
+        car[b+1]=q;
+        car[b+2]=vec4(v+relative,mass);
+        car[b+3]=vec4(omega+rotate3(q,spin),0.);
+        m-=mass;
+        j-=mass*relative;
+        torque-=mass*(cross(arm,relative)+rotate3(q,spin*vec3(.0657,.0601,.0106)/3.));
+    }
+
+    // Spring preload balances weight. Damping uses the velocity of each
+    // suspension pickup, so braking transfers load and impacts excite roll.
+    vec3 tyre_dir=vec3(forward.x,0.,forward.z);
+    tyre_dir/=max(.001,length(tyre_dir));
+    vec3 side_dir=vec3(-tyre_dir.z,0.,tyre_dir.x);
+    float brake=car[3].w>0. ? car[2].w : 0.;
+    for(int i=0;i<4;i++) {
+        vec3 hub=vec3(i<2 ? -1.31 : 1.31,.348,i%2==0 ? -.77 : .77);
+        vec3 r=rotate3(q,hub-V_COM);
+        float compression=.348-centre.y-r.y;
+        car[4][i]=clamp(compression,-.12,.14);
+        if(compression<-.12) continue;
+        float heave=v.y+cross(omega,r).y;
+        float normal=max(0.,9.81+182.*compression-17.*heave+1500.*max(0.,compression-.12));
+        vec3 contact=vec3(r.x,-centre.y,r.z);
+        vec3 u=v+cross(omega,contact);
+        vec3 demand=-side_dir*(32.*dot(side_dir,u))
+            -tyre_dir*clamp(70.*dot(tyre_dir,u),-brake,brake);
+        vec3 friction=demand*min(1.,.96*normal/max(.001,length(demand)));
+        vec3 tyre=.25*m*DT*(friction+vec3(0.,normal,0.));
+        j+=tyre;
+        torque+=cross(contact,tyre);
+    }
+
+    v+=DT*V_G+j/m;
+    // Euler's rigid body equation in principal axes, quaternion in world space.
+    vec3 inertia=m*vec3(.38,1.87,1.65);
+    vec3 w=rotate3(conj(q),omega);
+    w+=(rotate3(conj(q),torque)-DT*cross(w,inertia*w))/inertia;
+    omega=rotate3(q,w);
+    car[0]=vec4(centre+DT*v,m);
+    car[1]=vehicle_orientation(q,omega);
+    car[2].xyz=v;
+    car[3].xyz=omega;
+    car[15].x+=DT*dot(v,tyre_dir);
+}
