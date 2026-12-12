@@ -40,6 +40,28 @@ func touch_masks(sim, tail: int, write: bool) -> void:
 				rd.buffer_get_data(scratch,(13+tail)*4,4).decode_s32(0)))
 	RenderingServer.force_sync()
 
+func melted_water() -> void:
+	# The only potential water source is outside the (empty) liquid span.
+	# Melting happens after flow, so gravity must pick it up next tick.
+	var cell := 4+12*(4+12*4)
+	var box := {"boxes":PackedInt32Array([4,4,4,5,5,5,5,0]), "id_count":1}
+	for seed in [box, box.merged({"counts":{5:1}}), box.merged({"kind_ranges":{5:Vector2i(0,1)}}),
+			{"positions":PackedInt32Array([cell]),"kinds":PackedInt32Array([5])}]:
+		var sim := Solver.new()
+		root.add_child(sim)
+		if not sim.initialize(Vector3i(12,12,12),0.04,128,seed.merged({"floor_layers":1})):
+			check(false,sim.last_error)
+			sim.queue_free()
+			continue
+		sim.step(1,{"spell":2,"cast_active":true,"field_point":Vector3(4.5,4.5,4.5)*0.04,
+			"field_radius":0.12,"heat_delta":24.0},Vector3.ZERO,false)
+		sim.step(5,{},Vector3.ZERO,false)
+		var state := sim.export_state()
+		check(state.melted==1 and state.water==1 and state.water_moves==3
+			and state.positions[0]==cell-3*144, "Omitted seed metadata stranded meltwater")
+		sim.shutdown()
+		sim.queue_free()
+
 func sand_prefix() -> void:
 	var boxes := PackedInt32Array([14,2,8,16,4,10,1,0, 13,2,8,14,3,10,1,8,
 			15,8,9,16,9,10,1,10, 24,2,24,25,3,25,3,11])
@@ -198,6 +220,7 @@ func excavated_floor() -> void:
 	sim.queue_free()
 
 func run() -> void:
+	melted_water()
 	sand_prefix()
 	nonprefix()
 	floating_stone()

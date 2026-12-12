@@ -43,23 +43,25 @@ func feedback_buffer() -> RID:
 func motion_pages() -> RID:
 	return buffers[5]
 
-static func has_sand_source(seed: Dictionary) -> bool:
-	# Mud can dry and authored grains can split into fine sand.
-	const SOURCES := [1, 16, 18, 19, 20]
+static func has_source(seed: Dictionary, sources: Array, unknown: bool) -> bool:
 	var counts: Dictionary = seed.get("counts", {})
 	var ranges: Dictionary = seed.get("kind_ranges", {})
 	if not counts.is_empty() or not ranges.is_empty():
-		for k in SOURCES:
+		for k in sources:
 			if int(counts.get(k, 0)) > 0 or ranges.has(k): return true
 		return false
 	var kinds: PackedInt32Array = seed.get("kinds", PackedInt32Array())
-	for k in SOURCES:
+	for k in sources:
 		if kinds.has(k): return true
 	var boxes: PackedInt32Array = seed.get("boxes", PackedInt32Array())
 	for i in range(6, boxes.size(), 8):
-		if boxes[i] in SOURCES: return true
-	# A caller supplying only GPU buffers cannot rule out sand.
-	return kinds.is_empty() and boxes.is_empty()
+		if boxes[i] in sources: return true
+	return unknown and kinds.is_empty() and boxes.is_empty()
+
+static func has_sand_source(seed: Dictionary) -> bool:
+	# Mud can dry and authored grains can split into fine sand. A caller
+	# supplying only GPU buffers cannot rule out sand.
+	return has_source(seed, [1, 16, 18, 19, 20], true)
 
 func prepare(rd: RenderingDevice, shared: Array[RID], dims: Vector3i, pitch: float, maximum: int, seed: Dictionary = {}) -> bool:
 	device = rd
@@ -69,12 +71,11 @@ func prepare(rd: RenderingDevice, shared: Array[RID], dims: Vector3i, pitch: flo
 	if pitch <= 0.0 or maximum <= 0 or shared.size() != 7:
 		error = "Invalid resident element dimensions or shared buffers."
 		return false
-	var counts: Dictionary = seed.get("counts", {})
-	element_world = bool(seed.get("has_elements", false))
-	for k in [5, 11, 12, 13, 14, 15, 16, 17]:
-		element_world = element_world or int(counts.get(k, 0)) > 0
+	# Boxes and particle arrays can omit counts. Authored ice or steam can
+	# become water outside the initial liquid ID range even without a cast.
+	element_world = bool(seed.get("has_elements", false)) or has_source(seed, [5, 11, 12, 13, 14, 15, 16, 17], false)
 	seeded_elements = element_world
-	seeded_water = counts.is_empty() or int(counts.get(2,0)) > 0
+	seeded_water = has_source(seed, [2], true)
 	inspect_external_motion = not seed.get("velocities",PackedFloat32Array()).is_empty()
 	sand_possible = has_sand_source(seed)
 	climate_width = maxi(1, roundi(0.72 / pitch))

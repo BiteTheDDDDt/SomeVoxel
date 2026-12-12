@@ -107,6 +107,9 @@ workgroup before updating the global counters.
 Sand can absorb water even when the seed omits material counts or water first
 appears through condensation. Mud formed in an ordinary sand bed continues
 moving without a prior water cast.
+When counts are omitted, the solver checks material ranges, particle kinds
+or box materials at startup. Water from melted ice then participates in
+gravity and pressure even in a world that started with no liquid.
 
 Editable floors trigger an initial support check for stone. After a fracture the
 next check processes the current live IDs and detaches unsupported components
