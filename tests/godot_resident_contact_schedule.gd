@@ -366,6 +366,9 @@ func run() -> void:
 	check_slopes(4096*128)
 	check_motion_handoff()
 	var dense := fixture(3)
+	# The last free ID starts workgroup 1024. The moving grain is still
+	# in group 1023, while its resting neighbour is in the first group.
+	check(dense == fixture(1023 * 128), "The first scheduled pool diverged from the dense GPU pass")
 	var scheduled := fixture(4096 * 128 + 1)
 	check(dense == scheduled, "Scheduled contacts diverged from the dense GPU pass")
 	check_unsupported_stone()

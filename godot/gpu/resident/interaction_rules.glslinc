@@ -143,15 +143,17 @@ int trace(vec3 o,vec3 d,float extent,bool liquids,bool launch_ray,out vec3 point
 void raycast(int lane) {
     // Aim and camera probes all read the same settled occupancy. One
     // invocation per ray, with distinct output words and no extra dispatch.
-    int count=clamp(input_words[24],0,6);
+    int info=input_words[24], count=min(info&7,6);
     if(lane>count)return;
     if(lane==0) {
-        s[56]=count;
+        s[56]=info;
         if(input_words[5]==0){s[RAY_HIT]=0;s[RAY_KIND]=0;return;}
     }
     int a=lane==0?6:25+(lane-1)*7;
     vec3 origin=input_vec(a),point,normal;
-    int k=trace(origin,input_vec(a+3),intBitsToFloat(input_words[a+6]),lane==0 && input_words[13]==0,false,point,normal);
+    // Match the flags in interactions.gd. Aim keeps its own water filter.
+    bool liquids=lane==0 ? input_words[13]==0 : (info&(1<<(6+4*(lane-1))))!=0;
+    int k=trace(origin,input_vec(a+3),intBitsToFloat(input_words[a+6]),liquids,false,point,normal);
     if(lane==0) {
         store_vec(RAY_POS,point);store_vec(RAY_NORMAL,normal);
         s[RAY_HIT]=k!=0?1:0;s[RAY_KIND]=k;

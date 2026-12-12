@@ -71,9 +71,13 @@ to the solver are local metres. Each `step(ticks, commands, field, pull)` schedu
 material counters, element feedback and indirect draw count. Check `gpu_tick` for the
 completed step. Several packets may be in flight, and the solver skips new readbacks
 while its frame queue is full. Simulation continues independently.
-The aim ray and up to six camera probes query the same settled grid in parallel.
-Probe distances stay in request order. A miss returns -1 and liquid is transparent
-to camera probes even when the aim ray includes water.
+The aim ray and up to six probes query the same settled grid in parallel.
+Each entry in `probes` is `[origin, direction, length]` with two optional
+trailing fields, `include_water` (default false) and `tag` (0–7, default 0).
+The aim ray has its own water filter. Feedback returns `probe_ranges` in
+request order (−1 for a miss) and matching `probe_tags`. Check the tag
+before using a delayed distance if a slot can switch between camera,
+ground and hand queries.
 
 For particle arrays, authored sand materials 18, 19 and 20 are cubes of
 side 2, 4 and 8 cells. Each root occupies the first ID in a contiguous block
@@ -96,7 +100,9 @@ The GPU checks for fractures, lost support and excavated floor cells after
 material updates on each tick. Any such event expands the range permanently
 before integration. Arbitrary particle seeds start with the full range.
 
-Large pools schedule grain contacts by axis and only look up a neighbour when
+At 1,024 workgroups of 128 IDs or more, the GPU builds a list of active
+groups for each axis. Smaller pools use dense GPU passes.
+Scheduled contacts only look up a neighbour when
 the particle can cross the active face. Each mover consumes its own displacement.
 If all sand IDs form a prefix and no authored mud or coarse grains can supply
 other IDs, the GPU can identify a fine neighbour by ID while the live fine
@@ -222,6 +228,13 @@ those quads at the current position to keep internal edges from winning
 depth ties. Interpolation, near-plane cuts and displacements over 15
 cells on any axis keep the full cube. Both offset formats preserve
 the exact interpolation displacement up to the usual 63-cell limit.
+
+Adjacent authored sand volumes share a dispatch when their 8-ID strides
+are contiguous. A weak field can skip pressure sampling while its maximum
+possible stress stays below 14 kPa and no previous compression needs aging.
+After a stronger field or explicit compaction, pressure history stays active
+until the world is reset. Expiring a site preserves the lookup chain for
+other grains that share its hash slot.
 
 The [resident regression runner](tests/godot_resident_interactions.md) runs
 these GPU tests on inactive Windows desktops and writes logs and a CSV report.

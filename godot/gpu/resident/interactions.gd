@@ -161,12 +161,19 @@ func encode(commands: Dictionary) -> PackedByteArray:
 		input.encode_s32(52, int(not commands.get("include_water", true)))
 	var probes: Array = commands.get("probes", [])
 	var probe_count := mini(6, probes.size())
-	input.encode_s32(96, probe_count)
+	# Word 24 carries the count in bits 0..2. Each probe can also pass
+	# a 3-bit response tag and independently opt into liquid contacts.
+	var probe_info := probe_count
 	for i in probe_count:
 		var probe: Array = probes[i]
 		put_vector(input, 25+i*7, probe[0])
 		put_vector(input, 28+i*7, probe[1])
 		input.encode_float((31+i*7)*4, probe[2])
+		if probe.size() >= 4:
+			var flags := int(bool(probe[3])) << 3
+			if probe.size() >= 5: flags |= clampi(int(probe[4]),0,7)
+			probe_info |= flags << (3 + 4*i)
+	input.encode_s32(96, probe_info)
 	var act := str(commands.get("action", ""))
 	input.encode_s32(56, ACTIONS.get(act, 0))
 	input.encode_s32(60, int(commands.get("action_id", 0)))
@@ -279,10 +286,13 @@ static func decode(data: PackedByteArray) -> Dictionary:
 	if data.size() < STATE_WORDS * 4:
 		return {}
 	var ranges := PackedFloat32Array()
-	for i in clampi(data.decode_s32(56 * 4), 0, 6):
+	var tags := PackedByteArray()
+	var probe_info := data.decode_u32(56 * 4)
+	for i in mini(probe_info & 7, 6):
 		ranges.append(data.decode_float((57+i)*4))
+		tags.append((probe_info >> (3 + 4*i)) & 7)
 	var result := {
-		"probe_ranges": ranges,
+		"probe_ranges": ranges, "probe_tags": tags,
 		"tick": data.decode_s32(0), "body_active": bool(data.decode_s32(4)), "body_position": get_vector(data, 2),
 		"body_accepted": bool(data.decode_s32(20)), "grounded": bool(data.decode_s32(24)),
 		"ray_hit": bool(data.decode_s32(28)), "ray_position": get_vector(data, 8),

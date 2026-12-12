@@ -61,7 +61,13 @@ func prepare(rd: RenderingDevice, shared: Array[RID], feedback: RID, shape: Vect
 		var count := (boxes[i+3]-boxes[i])*(boxes[i+4]-boxes[i+1])*(boxes[i+5]-boxes[i+2])/8
 		# An authored cube may fracture repeatedly into eight smaller cubes.
 		# Every possible child root lies at an 8-ID boundary in its original range.
-		authored.append(Vector3i(boxes[i+7],8,count))
+		var first := boxes[i+7]
+		# Adjacent volumes use the same 8-ID lattice even when their
+		# root sizes differ. Never bridge a gap or another material.
+		if not authored.is_empty() and authored[-1].x+8*authored[-1].z == first:
+			authored[-1].z += count
+		else:
+			authored.append(Vector3i(first,8,count))
 	var spirv := SOURCE.get_spirv()
 	error=spirv.get_stage_compile_error(RenderingDevice.SHADER_STAGE_COMPUTE)
 	if not error.is_empty(): return false
@@ -100,10 +106,20 @@ func prepare(rd: RenderingDevice, shared: Array[RID], feedback: RID, shape: Vect
 	pressure_set=rd.uniform_set_create(uniforms,pressure_shader,0)
 	return pressure_set.is_valid() and pressure_pipeline.is_valid()
 
+# Mirror grain_pressure.glsl's upper bound. For a sample at distance d,
+# d * (1 - d² / span²) peaks at 2 / (3 * sqrt(3)) of span. The elastic
+# multiplier is at most 1. Support adds gravity, while opposing grains
+# may be up to round(.18 / pitch) cells farther from the focus.
+func below_yield(strength: float, span: float) -> bool:
+	var reach := maxf(pitch,.18+.51*pitch)
+	var margin := .00001*maxf(1.,pitch*dimensions[dimensions.max_axis_index()])
+	var elastic := 94.*absf(strength)
+	var upper := elastic*(.39*span+margin)+maxf(13.,elastic*reach)
+	return 1600.*.18*upper < 13990. # Allow for rounding below the 14 kPa threshold.
+
 func automatic_pressure(tick: int, cmd: Dictionary, field: Vector3, pull: bool, dt: float) -> void:
 	var formed:=int(cmd.get("form_style",0)) in [1,2] and int(cmd.get("form_kind",1))==1
 	if not formed and not pull: return
-	may_have_formed=true
 	var focus: Vector3=cmd.get("form_point",field) if formed else field
 	if not focus.is_finite(): return
 	var strength:=float(cmd.get("form_strength",1.)) if formed else float(cmd.get("field_strength",1.))
@@ -114,6 +130,9 @@ func automatic_pressure(tick: int, cmd: Dictionary, field: Vector3, pull: bool, 
 		strength*=110./94.*(1.+1.7*gather)
 	var radius:=float(cmd.get("field_radius",2.4))
 	var span:=clampf(.32*radius/2.4,.12,.64)
+	# Once compaction is possible, weak pulls still age pressure history.
+	if not may_have_formed and below_yield(strength,span): return
+	may_have_formed=true
 	var radius_cells:=ceili(span/(2.*pitch))+1
 	var side:=2*radius_cells+1
 	var aligned:=Vector3i((focus/(pitch*2.)).floor())*2

@@ -18,7 +18,11 @@ $project = Join-Path $run 'project'
 $assets = [IO.Directory]::CreateDirectory((Join-Path $project 'addons\somevoxel\gpu\resident'))
 $report = Join-Path $run 'results.csv'
 Write-Host "Resident test logs and results in $run"
-Set-Content -LiteralPath (Join-Path $project 'project.godot') -Encoding Ascii -Value 'config_version=5'
+# Serialize editor imports on Windows. Parallel cold GLSL imports can crash
+# the editor. Runtime simulation and rendering keep their usual threading.
+Set-Content -LiteralPath (Join-Path $project 'project.godot') -Encoding Ascii -Value @(
+    'config_version=5', '[editor]', 'import/use_multiple_threads=false'
+)
 Get-ChildItem -LiteralPath (Join-Path $root 'godot\gpu\resident') -File |
     Where-Object Extension -in '.gd','.glsl','.glslinc','.gdshader','.gdshaderinc' |
     Copy-Item -Destination $assets.FullName
@@ -41,6 +45,9 @@ function Invoke-ResidentStage([string]$Name, [string[]]$Options, [switch]$RetryI
             (Get-Item -LiteralPath $log).Length -eq 0 -or
             (Select-String -LiteralPath $log -SimpleMatch 'ERROR:' -Quiet)) {
             throw "Resident stage $Name failed with exit code $code. See $log"
+        }
+        if ($Options -contains '--import') {
+            & (Join-Path $PSScriptRoot 'verify-resident-imports.ps1') -Project $project
         }
         $status = 'passed'
         Write-Host "Passed $Name"

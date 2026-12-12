@@ -19,11 +19,51 @@ vec3 elastic(ivec3 p){
     return offset*(94.*pc.units.z*clamp((1.-dot(offset,offset)/(range*range))*2.8,0.,1.));
 }
 uint keyhash(uint k){k^=k>>16u;k*=0x7feb352du;k^=k>>15u;return k;}
+// A sweep can expire an older collider without expiring a key farther
+// down the same probe chain. A negative key is reusable, but cannot end
+// a lookup. Each even candidate occurs in only one invocation this tick.
+int pressure_site(int key,int t){
+    uint h=keyhash(uint(key));
+    uint first_gap=64u;
+    for(uint probe=0u;probe<64u;++probe){
+        int row=START+4*int((h+probe)&uint(SITES-1));
+        if(first_gap<64u){
+            int old=atomicAdd(history[row],0);
+            if(old==key)return row;
+            if(old==0)break;
+            continue;
+        }
+        int old=atomicCompSwap(history[row],0,key);
+        if(old==key)return row;
+        if(old==0){
+            history[row+1]=0;history[row+2]=t;history[row+3]=0;
+            return row;
+        }
+        if(old<0)first_gap=probe;
+    }
+    // No matching active key. Other candidates could have claimed any
+    // retired slot during the lookup, so retry through the remaining tail.
+    for(uint probe=first_gap;probe<64u;++probe){
+        int row=START+4*int((h+probe)&uint(SITES-1));
+        int old=atomicAdd(history[row],0);
+        if(old<=0 && atomicCompSwap(history[row],old,key)==old){
+            history[row+1]=0;history[row+2]=t;history[row+3]=0;
+            return row;
+        }
+    }
+    return -1;
+}
 void main(){
     int id=int(gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*64u),t=pc.size_tick.w;
     if(pc.origin_phase.w==0){
         if(id<2)history[id]=0;
-        if(id<SITES && t%120==0 && t-history[START+4*id+2]>30)history[START+4*id]=0;
+        if(id<SITES && t%120==0 && t-history[START+4*id+2]>30){
+            int row=START+4*id;
+            if(atomicAdd(history[row],0)!=0){
+                int next=START+4*((id+1)&(SITES-1));
+                atomicExchange(history[row],atomicAdd(history[next],0)==0?0:-1);
+            }
+        }
         return;
     }
     int span=int(ceil(pc.focus_span.w/(2.*pc.units.x)))+1,side=span*2+1;
@@ -51,12 +91,8 @@ void main(){
         pressure=max(pressure,1600.*.18*coverage*min(opposite[0],opposite[1]));
     }
     if(pressure<=14000.)return;
-    int key=cell_at(candidate)+1,slot=-1;
-    uint h=keyhash(uint(key));
-    for(uint probe=0u;probe<64u;++probe){
-        int row=START+4*int((h+probe)&uint(SITES-1)),old=atomicCompSwap(history[row],0,key);
-        if(old==0||old==key){slot=row;if(old==0){history[row+1]=0;history[row+2]=t;history[row+3]=0;}break;}
-    }
+    int key=cell_at(candidate)+1;
+    int slot=pressure_site(key,t);
     if(slot<0)return;
     float work=intBitsToFloat(history[slot+1]);int gap=t-history[slot+2];
     if(gap>8)work*=max(0.,1.-6.*float(gap-8)*pc.units.y);

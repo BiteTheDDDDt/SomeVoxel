@@ -45,11 +45,23 @@ func fixture(shape: Vector3i) -> void:
 	var second := sim.debug_snapshot()
 	check(not second.ray_hit and second.ray_kind == 0 and ranges.size() == 6
 			and second.probe_ranges == PackedFloat32Array([-1,ranges[2]]), "Probe-only step reused stale aim or ranges")
+	# A hand clearance query can see water without making the other five
+	# probes or the main aim ray hit the same droplet.
 	command.include_water = false
+	var tagged := [[origin,Vector3.RIGHT,1.0,false,4], probes[1], probes[2], probes[3], probes[4],
+			[origin,Vector3.RIGHT,1.0,true,7]]
+	command.probes = tagged
+	sim.step(1,command,Vector3.ZERO,false)
+	var tagged_result := sim.debug_snapshot()
+	var hits: PackedFloat32Array = tagged_result.probe_ranges
+	check(tagged_result.ray_kind==3 and hits.size()==6 and hits[0]==ranges[0] and absf(hits[5]-7.5*H-0.0001)<0.00001,
+			"Probe water filter leaked to the aim ray or a different slot")
+	check(tagged_result.get("probe_tags")==PackedByteArray([4,0,0,0,0,7]),
+			"Probe tags changed in transit")
 	command.probes = []
 	sim.step(1,command,Vector3.ZERO,false)
 	var last := sim.debug_snapshot()
-	check(last.ray_kind == 3 and last.probe_ranges.is_empty() and absf(last.ray_position.x-16*H-0.0001)<0.00001,
+	check(last.ray_kind == 3 and last.probe_ranges.is_empty() and last.get("probe_tags")==PackedByteArray() and absf(last.ray_position.x-16*H-0.0001)<0.00001,
 			"Solid aim or zero-probe feedback was stale")
 	print("Resident ray probes ",shape," ranges=",ranges)
 	sim.free()

@@ -9,7 +9,36 @@ func check(ok: bool, message: String) -> void:
 
 func _initialize() -> void: run.call_deferred()
 
+func check_authored_spans() -> void:
+	# All three cube sizes share a stride starting at ID 1. A single
+	# intervening fine grain shifts the next cube to another residue.
+	var sim := Solver.new()
+	root.add_child(sim)
+	var boxes := PackedInt32Array([
+		2,16,8, 3,17,9, 1,0,
+		4,16,8, 6,18,10, 18,1,
+		8,16,8, 12,20,12, 19,9,
+		16,16,8, 24,24,16, 20,73,
+		30,16,8, 31,17,9, 1,585,
+		32,16,8, 34,18,10, 18,586])
+	if sim.initialize(Vector3i(48,32,32),.045,594,{"boxes":boxes,"id_count":594}):
+		var roots := PackedInt32Array([1,9,73,586])
+		sim.step(1,{},Vector3.ZERO,false)
+		var state := sim.debug_snapshot()
+		check(state.sand_mass==594 and state.gravel==4,"Merging schedules changed mass or cube count")
+		check(sim._work.mixed.authored==[Vector3i(1,8,73),Vector3i(586,8,1)],
+			"Adjacent 8-ID cube ranges must coalesce only up to the fine grain")
+		var data := sim.debug_particles(roots)
+		check(data.size()==4,"A nonaligned root was omitted")
+		for entry in data:
+			check(is_equal_approx(entry.velocity.y,-13./120.),"A merged root skipped or repeated gravity")
+	else:
+		check(false,sim.last_error)
+	sim.shutdown()
+	sim.queue_free()
+
 func run() -> void:
+	check_authored_spans()
 	var solver:=Solver.new()
 	root.add_child(solver)
 	var shape:=Vector3i(96,176,96)
@@ -40,10 +69,16 @@ func run() -> void:
 			if center.distance_squared_to(focus)>.35*.35: continue
 			if center.y>=focus.y:above+=1
 			else:below+=1
-		if pair.x==1.:check(peak==0,"Sub-yield traction compressed the pile")
+		if pair.x==1.:
+			check(peak==0,"Sub-yield traction compressed the pile")
+			check(not solver._work.mixed.may_have_formed,"Ordinary traction left permanent compacted-body work")
 		else:
 			check(above>=10 and below>=10 and maxi(above,below)<2*mini(above,below),"Strong traction did not compact both sides of the focus")
 			if form:check(held>0,"The held sand shape lost every compressed block")
+			solver.step(1,{"field_strength":1.0},focus,true)
+			var relaxed := solver.debug_snapshot()
+			check(solver._work.mixed.may_have_formed and relaxed.sand_mass==n,
+				"Weak traction dropped the existing compression history")
 		print("resident auto pressure strength=",pair.x," form=",form," peak=",peak," split by focus=",below,"/",above," held=",held," mass=",n)
 		solver.shutdown()
 	var terrain:=Vector3i(64,128,64)

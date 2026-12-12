@@ -37,6 +37,10 @@ var _multimesh: RID
 var _instance: RID
 var _draw_camera: Camera3D
 var _view_planes := PackedFloat32Array()
+var _last_camera_transform: Transform3D
+var _last_projection: Projection
+var _last_world_transform: Transform3D
+var _last_view_mode := 0.0
 
 # All methods touching the main RenderingDevice execute on Godot's render thread.
 class DeviceWork extends RefCounted:
@@ -246,7 +250,9 @@ class DeviceWork extends RefCounted:
 		if paged and not paged.prepare_recycling(rd,shared[3]):
 			error="Could not prepare GPU occupancy page recycling."
 			return
-		schedule_contacts = groups>=4096
+		# At the default lab size, skipping inactive 128-ID groups already
+		# offsets the cost of building the worklist for the 24 face passes.
+		schedule_contacts = groups >= 1024
 		# Water connectivity, stone support and contacts run in order. Each
 		# rebuilds its own data before reading it, so one word per ID suffices.
 		# Export also needs word zero and up to two words of padding.
@@ -714,14 +720,26 @@ func _sync_camera(repack := true) -> void:
 	# after the step needs a new draw list without advancing the simulation.
 	var planes := PackedFloat32Array()
 	if is_instance_valid(_draw_camera) and _draw_camera.is_inside_tree() and _draw_camera.is_current():
-		var local := global_transform.affine_inverse()
-		var pose := local * _draw_camera.get_camera_transform()
+		var pose := _draw_camera.get_camera_transform()
+		var projection := _draw_camera.get_camera_projection()
 		var orthographic := _draw_camera.projection == Camera3D.PROJECTION_ORTHOGONAL
-		var eye := pose.basis.z if orthographic else pose.origin/cell_size
 		# Overlapping opaque neighbours cover faces only at the current
 		# positions. Interpolation still uses the entire swept frustum.
 		var mode := 2.0 if orthographic else 1.0
 		if _material.get_shader_parameter("interpolation") != 1.0: mode = -1.0
+		# A static view can outlive many physics ticks and draw callbacks.
+		# Projection includes the viewport aspect, clipping and lens offsets.
+		var world := global_transform
+		if not _view_planes.is_empty() and pose == _last_camera_transform and projection == _last_projection \
+				and world == _last_world_transform and mode == _last_view_mode:
+			return
+		_last_camera_transform = pose
+		_last_projection = projection
+		_last_world_transform = world
+		_last_view_mode = mode
+		var local := world.affine_inverse()
+		pose = local * pose
+		var eye := pose.basis.z if orthographic else pose.origin/cell_size
 		planes.append_array(PackedFloat32Array([eye.x,eye.y,eye.z,mode]))
 		for plane: Plane in _draw_camera.get_frustum():
 			var p := local * plane
