@@ -10,6 +10,8 @@ layout(set=0,binding=4,std430) buffer Meta { uint meta[]; };
 layout(set=0,binding=5,std430) buffer Previous { int previous[]; };
 layout(set=0,binding=6,std430) buffer Materials { uint kind[]; };
 layout(set=0,binding=7,std430) buffer SolidGroups { uint solid_groups[]; };
+layout(set=0,binding=8,std430) readonly buffer Events { uint events[]; };
+layout(set=0,binding=9,std430) readonly buffer Support { uint support_events[]; };
 layout(push_constant,std430) uniform Params {
     ivec4 shape; // dimensions and phase, zero is integration
     vec4 field;  // local metres, pull enabled
@@ -174,12 +176,28 @@ void main() {
     }
     if(pc.shape.w==9){
         if(id<int(HEADER_WORDS))solid_groups[id]=0u;
+        // Evaluate after all material changes in *each* tick. Impacts,
+        // waves, projectiles, held forms and large-grain collisions publish
+        // FRACTURES. Initial support loss and excavated floor IDs are also
+        // sufficient to abandon the seed bounds permanently.
+        if(id==0 && meta.length()>34 && (events[15]!=0u || support_events[2]!=0u || meta[31]!=0u)){
+            meta[33]=0u;
+            meta[34]=uint(pc.scheduling.x);
+        }
         return;
     }
     if(pc.scheduling.y!=0 && pc.shape.w!=8){
         if(group>=uint(pc.scheduling.x))return;
-        if(pc.shape.w==0)integrate_group(id,group);
-        else solve_scheduled(group);
+        if(pc.shape.w==0){
+            uvec2 span=integration_span();
+            uint stride=gl_NumWorkGroups.x*gl_NumWorkGroups.y;
+            for(uint g=span.x+group;g<span.y;g+=stride){
+                integrate_group(int(g*128u+gl_LocalInvocationIndex),g);
+                // No other lane may reset moving_axes until all the
+                // direction words for this group have been published.
+                if(g+stride<span.y)barrier();
+            }
+        }else solve_scheduled(group);
         return;
     }
     if (id>=int(meta[0])) return;

@@ -6,6 +6,11 @@ const uint HEADER_WORDS=13u;
 shared uint moving_axes;
 shared uint lanes[12];
 
+uvec2 integration_span() {
+    if(meta.length()<=34)return uvec2(0u,uint(pc.scheduling.x));
+    return uvec2(meta[33],meta[34]);
+}
+
 uint mask_index(uint group,uint round_index) {
     return HEADER_WORDS+round_index*uint(pc.scheduling.x)+group;
 }
@@ -28,6 +33,10 @@ uint directions(uint group,uint axis,uint parity) {
 }
 bool partner_moves(uint id,uint axis,uint parity,uint round_index) {
     uint group=id/128u;
+    // Water and stone may have used this scratch region since the last
+    // contact pass. Only groups integrated this tick have valid masks.
+    uvec2 span=integration_span();
+    if(group<span.x || group>=span.y)return false;
     if((solid_groups[mask_index(group,round_index)]&(1u<<axis))==0u)return false;
     uint at=directions(group,axis,parity)+(id%128u)/32u;
     return (solid_groups[at]&(1u<<(id%32u)))!=0u;

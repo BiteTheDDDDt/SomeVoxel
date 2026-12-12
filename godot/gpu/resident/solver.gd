@@ -45,6 +45,7 @@ class DeviceWork extends RefCounted:
 	var maximum: int
 	var groups: int
 	var contact_groups: int
+	var integration_workers: int
 	var schedule_contacts := false
 	var workspace := RID()
 	var tick_id := 0
@@ -108,6 +109,21 @@ class DeviceWork extends RefCounted:
 
 	static func box_core(d: Vector3i) -> int:
 		return maxi(0,d.x-2)*maxi(0,d.y-2)*maxi(0,d.z-2)
+
+	# Half-open group range, rounded outwards. Validated boxes account for
+	# every ID, including the hidden donors of authored coarse grains.
+	# Lava can quench to rock, mud can dry to sand. A water donor reused
+	# after drying reappears as steam. New ice needs a fracture to join.
+	static func granular_span(boxes: PackedInt32Array, capacity_groups: int) -> Vector2i:
+		if boxes.is_empty(): return Vector2i(0,capacity_groups)
+		var first := capacity_groups
+		var end := 0
+		for i in range(0,boxes.size(),8):
+			if boxes[i+6] not in [1,14,16,18,19,20]: continue
+			var volume := (boxes[i+3]-boxes[i])*(boxes[i+4]-boxes[i+1])*(boxes[i+5]-boxes[i+2])
+			first = mini(first,boxes[i+7]>>7)
+			end = (boxes[i+7]+volume+127)>>7
+		return Vector2i(mini(first,end),end)
 
 	# First stone ID, number of surface IDs, number of interior IDs.
 	# Only replace a contiguous interval. Each box keeps its own boundary,
@@ -177,14 +193,20 @@ class DeviceWork extends RefCounted:
 				error="Could not prepare the editable stone floor."
 				return
 		var shell := stone_shell(boxes)
+		var span := granular_span(boxes,groups)
+		# If the range expands on the device, the same workers stride over
+		# additional groups. An initially empty interval must still dispatch.
+		integration_workers = mini(groups,maxi(CONTACT_WORKERS,span.y-span.x))
 		var inventory_words := PackedInt32Array()
-		# Append the device-only motion stride after the public inventory.
+		# Append motion stride and the persistent group span after the public inventory.
 		# Legacy interleaved buffers can also have a capacity at word 28.
-		inventory_words.resize(Readback.INVENTORY_WORDS+1)
+		inventory_words.resize(Readback.INVENTORY_WORDS+3)
 		inventory_words[0] = initialized
 		inventory_words[28] = maximum
 		inventory_words[29] = shell.z
 		inventory_words[32] = maximum
+		inventory_words[33] = span.x
+		inventory_words[34] = span.y
 		shared.append(allocate(inventory_words.size()*4,inventory_words.to_byte_array()))
 		shared.append(allocate(maximum*4))
 		shared.append(allocate(maximum*4,kinds.to_byte_array()))
@@ -206,11 +228,12 @@ class DeviceWork extends RefCounted:
 			error="Could not allocate the shared material workspace."
 			return
 		inputs.append(binding(7,workspace))
-		sets.append(rd.uniform_set_create(inputs,shaders[0],0))
 		var fmt := RDTextureFormat.new()
 		fmt.format=RenderingDevice.DATA_FORMAT_R16G16B16A16_UINT
 		fmt.width=WIDTH
-		fmt.height=ceili(maximum/float(WIDTH))
+		# Slot zero stores the batch boundary. Opposite ends of the texture
+		# have independent partial batches of 32 cubes and 96 single faces.
+		fmt.height=ceili((maximum+4*BATCH-1)/float(WIDTH))
 		fmt.texture_type=RenderingDevice.TEXTURE_TYPE_2D
 		fmt.usage_bits=RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
 		texture=rd.texture_create(fmt,RDTextureView.new())
@@ -239,6 +262,9 @@ class DeviceWork extends RefCounted:
 		if not stone_support.prepare(rd,shared,interaction.feedback,workspace,shape,edit_floor):
 			error="GPU structural stone support setup failed."
 			return
+		inputs.append(binding(8,interaction.feedback))
+		inputs.append(binding(9,stone_support.counters))
+		sets.append(rd.uniform_set_create(inputs,shaders[0],0))
 		var draw_inputs: Array[RDUniform]=[]
 		for rid: RID in [shared[0],shared[5],shared[6],shared[3],shared[4],visible_count,draw_command]:
 			draw_inputs.append(binding(draw_inputs.size(),rid))
@@ -252,19 +278,18 @@ class DeviceWork extends RefCounted:
 		if not boxes.is_empty():
 			# The initial support pass can detach authored stone before the
 			# first player action. Include those IDs even in a sand-free box seed.
-			var contact_end := 0
+			contact_groups = span.y
 			interaction.water_start = initialized
 			interaction.water_end = 0
 			for i in range(0, boxes.size(), 8):
 				var after := boxes[i+7]+(boxes[i+3]-boxes[i])*(boxes[i+4]-boxes[i+1])*(boxes[i+5]-boxes[i+2])
-				if boxes[i+6] in [1,18,19,20] or (edit_floor and boxes[i+6] == 3):
-					contact_end = after
+				if edit_floor and boxes[i+6] == 3:
+					contact_groups = maxi(contact_groups,(after+127)>>7)
 				elif boxes[i+6] == 2:
 					interaction.water_start = mini(interaction.water_start, boxes[i+7])
 					interaction.water_end = after
 			if interaction.water_end == 0:
 				interaction.water_start = 0
-			contact_groups = ceili(contact_end/128.0)
 			program(SEED)
 			if not error.is_empty(): return
 			var seed_bindings: Array[RDUniform] = [binding(0, shared[0]), binding(1, shared[6]), binding(2, visible_count)]
@@ -339,9 +364,9 @@ class DeviceWork extends RefCounted:
 			interaction.water_end = maximum
 		elif elements.extra_water or cmd.get("condense", false):
 			interaction.water_end = maximum
-		# Only native lava/mud or a fracture can create loose solids outside
-		# the original sand span. Ordinary elemental fields preserve it.
-		if elements.sand_contact_expansion:
+		# The dense path has no GPU worklist reset. A held form can crack a
+		# wall before launch, including a form made of water.
+		if int(cmd.get("form_style",0)) != 0:
 			contact_groups=groups
 		if cmd.get("action", "") in ["impact", "launch", "launch_form", "earth_wave"]:
 			contact_groups = groups
@@ -373,7 +398,7 @@ class DeviceWork extends RefCounted:
 					dispatch(list,constants,1)
 					rd.compute_list_add_barrier(list)
 				constants.encode_s32(12,0)
-				dispatch(list,constants,groups if schedule_contacts else contact_groups)
+				dispatch(list,constants,integration_workers if schedule_contacts else contact_groups)
 				for pass_index in 4:
 					constants.encode_s32(60,pass_index)
 					for phase in range(1,7):
@@ -591,7 +616,7 @@ func initialize(grid: Vector3i, pitch: float, count: int, seed: Dictionary) -> b
 	_material.set_shader_parameter("batch_size",BATCH)
 	_mesh.surface_set_material(0,_material)
 	_multimesh=RenderingServer.multimesh_create()
-	var batches := ceili(count/float(BATCH))
+	var batches := ceili(count/float(BATCH))+1
 	RenderingServer.multimesh_allocate_data(_multimesh,batches,RenderingServer.MULTIMESH_TRANSFORM_3D,false,false,true)
 	RenderingServer.multimesh_set_mesh(_multimesh,_mesh.get_rid())
 	var transforms := PackedFloat32Array()
@@ -746,28 +771,36 @@ func _exit_tree() -> void:
 	shutdown()
 
 func make_cube_batch() -> ArrayMesh:
-	# The vertex shader reflects each positive face onto the camera-facing
-	# side for this view. It preserves winding and native face normals.
+	# Each quad can either belong to one of 32 cubes or draw an independent
+	# surface particle. Preserve BoxMesh's exact winding and diagonal on all
+	# three axes so switching between these paths changes no triangle.
 	var box := BoxMesh.new()
 	box.size=Vector3.ONE
 	var source := box.get_mesh_arrays()
 	var base_vertices: PackedVector3Array=source[Mesh.ARRAY_VERTEX]
 	var base_normals: PackedVector3Array=source[Mesh.ARRAY_NORMAL]
 	var base_indices: PackedInt32Array=source[Mesh.ARRAY_INDEX]
-	var remap := PackedInt32Array()
-	remap.resize(base_vertices.size())
-	remap.fill(-1)
+	var positive := [[],[],[]]
+	for i in base_indices:
+		if base_normals[i].dot(Vector3.ONE)>0.0:
+			positive[base_normals[i].max_axis_index()].append(i)
 	var corners := PackedVector3Array()
 	var faces := PackedVector3Array()
-	var triangles := PackedInt32Array()
-	for i in base_vertices.size():
-		if base_normals[i].dot(Vector3.ONE) > 0.0:
-			remap[i] = corners.size()
-			corners.append(base_vertices[i])
-			faces.append(base_normals[i])
-	for i in base_indices:
-		if remap[i] >= 0:
-			triangles.append(remap[i])
+	var codes := PackedInt32Array([0,0,0,0])
+	for side in 3:
+		var face: Array = positive[side]
+		# Two shared diagonal endpoints and one unique corner per triangle.
+		var a := 0
+		var b := 3
+		while face.count(face[a])>1: a+=1
+		while face.count(face[b])>1: b+=1
+		var order := [face[(a+2)%3],face[a],face[(a+1)%3],face[b]]
+		for j in 4:
+			var p := base_vertices[order[j]]
+			corners.append(p)
+			faces.append(base_normals[order[j]])
+			var xyz := int(p.x>0.0) | (int(p.y>0.0)<<1) | (int(p.z>0.0)<<2)
+			codes[j] |= xyz<<(side*3)
 	var vertices := PackedVector3Array()
 	var normals := PackedVector3Array()
 	var coordinates := PackedVector2Array()
@@ -776,8 +809,9 @@ func make_cube_batch() -> ArrayMesh:
 		var first := vertices.size()
 		vertices.append_array(corners)
 		normals.append_array(faces)
-		for i in corners.size(): coordinates.append(Vector2(slot,0))
-		for i in triangles: indices.append(first+i)
+		for side in 3:
+			for j in 4: coordinates.append(Vector2(3*slot+side,codes[j]))
+			for i in [0,1,2,0,2,3]: indices.append(first+4*side+i)
 	var arrays := []
 	arrays.resize(Mesh.ARRAY_MAX)
 	arrays[Mesh.ARRAY_VERTEX]=vertices; arrays[Mesh.ARRAY_NORMAL]=normals

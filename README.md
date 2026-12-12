@@ -72,6 +72,12 @@ material counters, element feedback and indirect draw count. Check `gpu_tick` fo
 completed step. Several packets may be in flight, and the solver skips new readbacks
 while its frame queue is full. Simulation continues independently.
 
+Large box-seeded pools initially integrate only the ID groups that can contain
+loose grains. This includes mud, lava and every donor ID in a coarse grain.
+The GPU checks for fractures, lost support and excavated floor cells after
+material updates on each tick. Any such event expands the range permanently
+before integration. Arbitrary particle seeds start with the full range.
+
 Large pools schedule grain contacts by axis and only look up a neighbour when
 the particle can cross the active face. Each mover consumes its own displacement.
 When two particles meet head-on, an immutable direction mask gives the positive
@@ -109,8 +115,15 @@ interpolation. At current positions the GPU also skips water and intact stone
 when all three faces toward the camera are covered by opaque water or stone.
 The test keeps near-plane neighbours and never treats grains with gaps as
 occluders. A paused camera can refresh the draw without advancing the world.
-Leave the camera unset for worlds shared between viewports. Both paths submit three
-faces per cube and orient each pair toward the viewing camera in the vertex shader.
+When only one water or stone face can be seen, the GPU packs 96 independent
+faces per batch. Other batches hold 32 cubes each, with three faces oriented
+towards the viewer. Both types share a single indirect draw. Water and stone
+vertices meet at exact grid corners, avoiding depth ties at overlapping edges.
+Leave the camera unset for worlds shared between viewports. They use the
+three-face path, as do interpolated views.
+
+The [resident regression runner](tests/godot_resident_interactions.md) runs
+these GPU tests on inactive Windows desktops and writes logs and a CSV report.
 
 `debug_snapshot(cells)` and `debug_particles(ids)` wait for the GPU and are intended
 for tests. They gather up to 1,024 entries per transfer, retaining duplicates and order.

@@ -10,14 +10,19 @@ uniform float interpolation : hint_range(0,1) = 1.0;
 varying flat vec3 tint;
 varying flat float finish;
 
-vec3 center(uint p) {
+vec3 grid_center(uint p) {
     if (grid_size.x<=2048 && grid_size.z<=2048 && grid_size.y<=1024)
-        return (vec3(float(p&2047u),float(p>>22u),float((p>>11u)&2047u))+0.5)*cell_size;
+        return vec3(float(p&2047u),float(p>>22u),float((p>>11u)&2047u))+0.5;
     uint row=p/uint(grid_size.x);
-    return (vec3(float(p%uint(grid_size.x)),float(row/uint(grid_size.z)),float(row%uint(grid_size.z)))+0.5)*cell_size;
+    return vec3(float(p%uint(grid_size.x)),float(row/uint(grid_size.z)),float(row%uint(grid_size.z)))+0.5;
 }
 void vertex() {
-    int slot=INSTANCE_ID*batch_size+int(round(UV2.x));
+    uvec4 header=texelFetch(cells,ivec2(0),0);
+    int cube_batches=int(header.x|(header.y<<16u));
+    bool single=INSTANCE_ID>=cube_batches;
+    int quad=int(round(UV2.x));
+    int slot=single ? int(header.z|(header.w<<16u))-((INSTANCE_ID-cube_batches)*batch_size*3+quad)
+                    : 1+INSTANCE_ID*batch_size+quad/3;
     uvec4 v=texelFetch(cells,ivec2(slot%texture_width,slot/texture_width),0);
     uint a=v.x|(v.y<<16u), b=v.z|(v.w<<16u), material=b&63u;
     uint id_shade=(b>>6u)&15u;
@@ -25,18 +30,34 @@ void vertex() {
     float shade=0.92+float(id_shade)*0.011;
     float extent=material>=18u && material<=20u ? float(2u<<(material-18u)) :
         (material>=22u && material<=24u ? float(2u<<(material-22u)) : 1.0);
-    vec3 point=center(a)+(previous_offset*(1.0-interpolation)+vec3((extent-1.0)*0.5))*cell_size;
+    vec3 cell_position=grid_center(a);
+    if(!single) cell_position+=previous_offset*(1.0-interpolation)+vec3((extent-1.0)*0.5);
+    vec3 point=cell_position*cell_size;
     float size=material==6u ? 2.15 : (material==1u || extent>1.0 ? 0.987 : 1.001)*extent;
     // At most one face of each opposing pair is front-facing. Rotate the
     // positive face by 180 degrees when needed, preserving triangle winding.
     // Snap the compressed mesh normal to an exact axis to keep edges closed.
     vec3 axis = round(NORMAL);
+    if(single) {
+        // UV2.y records the signs of the corresponding BoxMesh corner for
+        // each possible positive face, preserving its original diagonal.
+        uint side=(b>>10u)&3u;
+        uint corner=uint(round(UV2.y))>>(3u*side);
+        VERTEX=vec3(float(corner&1u),float((corner>>1u)&1u),float((corner>>2u)&1u))-vec3(0.5);
+        axis=side==0u ? vec3(1.,0.,0.) : (side==1u ? vec3(0.,1.,0.) : vec3(0.,0.,1.));
+    }
+    // Godot octahedrally compresses the imported positive normals. Snap
+    // both paths identically before lighting and selecting the water top.
+    NORMAL=axis;
     vec3 eye = PROJECTION_MATRIX[3][3] == 0.0 ? -(MODELVIEW_MATRIX * vec4(point, 1.0)).xyz : vec3(0.0,0.0,1.0);
     if (dot(MODELVIEW_NORMAL_MATRIX * axis, eye) < 0.0) {
         VERTEX *= vec3(1.0)-2.0*(axis+axis.zxy);
         NORMAL = -axis;
     }
-    VERTEX=material==0u ? vec3(0.0) : point+VERTEX*cell_size*size;
+    // Shared water and stone corners must round to the same world position.
+    // Add integer grid offsets before scaling to avoid subpixel depth ties.
+    if(material==2u || material==3u) VERTEX=(cell_position+VERTEX)*cell_size;
+    else VERTEX=material==0u ? vec3(0.0) : point+VERTEX*cell_size*size;
     finish=0.88;
     if(material==1u || extent>1.0) tint=mix(vec3(0.51,0.32,0.16),vec3(0.39,0.23,0.12),min((extent-1.0)/8.0,1.0))*shade;
     else if(material==2u) {

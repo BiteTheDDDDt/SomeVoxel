@@ -3,6 +3,17 @@ extends SceneTree
 const Solver = preload("res://addons/somevoxel/gpu/resident/solver.gd")
 const PITCH := .01
 var failed := false
+var batches := -1
+
+func read_batches(command: RID) -> void:
+	var device := RenderingServer.get_rendering_device()
+	batches = device.buffer_get_data(command,4,4).decode_u32(0)
+
+func expect_batches(solver: Solver, expected: int) -> void:
+	batches = -1
+	RenderingServer.call_on_render_thread(read_batches.bind(solver._work.draw_command))
+	RenderingServer.force_sync()
+	expect(batches == expected, "Expected %d indirect batches, received %d" % [expected,batches])
 
 func expect(ok: bool, message: String) -> void:
 	if not ok:
@@ -18,23 +29,6 @@ func run() -> void:
 		await fixture(grid)
 		await check_covered_shell(grid)
 	quit(1 if failed else 0)
-
-func compare_shell(reference: Image, actual: Image) -> bool:
-	if actual.get_size() != reference.get_size(): return false
-	if actual.get_data() == reference.get_data(): return true
-	# Neighbouring faces overlap by 0.1%. Equal-depth stone fragments
-	# can win the same edge sample in either order after compaction.
-	# A missing face or changed silhouette must never pass as a tint shift.
-	var changed := 0
-	for y in reference.get_height():
-		for x in reference.get_width():
-			var a := reference.get_pixel(x,y)
-			var b := actual.get_pixel(x,y)
-			if a == b: continue
-			changed += 1
-			if changed > 8 or a.b >= .9 or b.b >= .9: return false
-			if maxi(absi(a.r8-b.r8),maxi(absi(a.g8-b.g8),absi(a.b8-b.b8))) > 12: return false
-	return true
 
 func check_covered_shell(grid: Vector3i) -> void:
 	var solver := Solver.new()
@@ -59,25 +53,32 @@ func check_covered_shell(grid: Vector3i) -> void:
 	camera.far = PITCH * 60
 	camera.size = PITCH * 18
 	var target := solver.to_global(Vector3.ONE*8*PITCH)
-	for orthographic in [false,true]:
+	# Every camera octant, in both perspective and orthographic projections.
+	for angle in 16:
+		var orthographic := angle>=8
 		camera.projection = Camera3D.PROJECTION_ORTHOGONAL if orthographic else Camera3D.PROJECTION_PERSPECTIVE
-		var offset := Vector3(-16,-14,18) if orthographic else Vector3(16,14,-18)
+		var offset := Vector3(16 if angle&1 else -16,14 if angle&2 else -14,18 if angle&4 else -18)
 		camera.position = target + solver.basis * offset * PITCH
 		camera.look_at(target)
 		solver.set_draw_camera(null)
 		await RenderingServer.frame_post_draw
 		var reference := root.get_texture().get_image()
 		expect(solver.debug_snapshot().drawn == 296, "Expected the full 8-cubed exterior")
+		expect_batches(solver,10)
 		expect(reference.get_pixelv(reference.get_size()/2).b < .9, "Missing opaque reference shell")
 		solver.set_draw_camera(camera)
 		await RenderingServer.frame_post_draw
 		var image := root.get_texture().get_image()
 		expect(solver.debug_snapshot().drawn == 169, "Only the three visible sides should be submitted")
-		expect(compare_shell(reference,image), "Covered-face removal changed the shell on %s, ortho=%s" % [grid,orthographic])
+		# 3*7*7 single-face grains use two batches of 96. The remaining
+		# 22 edge and corner grains fit in one ordinary batch of 32.
+		expect_batches(solver,3)
+		expect(reference.get_data() == image.get_data(), "Covered-face removal changed the shell on %s, offset=%s, ortho=%s" % [grid,offset,orthographic])
 	solver._material.set_shader_parameter("interpolation",.5)
 	await RenderingServer.frame_post_draw
 	expect(solver.debug_snapshot().drawn == 296 and solver.tick == 0,
 		"An interpolated view must retain the complete moving shell")
+	expect_batches(solver,10)
 	camera.free()
 	solver.free()
 

@@ -25,7 +25,6 @@ var weather_ready := false
 var element_world := false
 var seeded_elements := false
 var seeded_water := false
-var sand_contact_expansion := false
 var extra_water := false
 var inspect_external_motion := false
 var sand_possible := false
@@ -77,7 +76,6 @@ func prepare(rd: RenderingDevice, shared: Array[RID], dims: Vector3i, pitch: flo
 	seeded_elements = element_world
 	seeded_water = counts.is_empty() or int(counts.get(2,0)) > 0
 	inspect_external_motion = not seed.get("velocities",PackedFloat32Array()).is_empty()
-	sand_contact_expansion = int(counts.get(14,0)) > 0 or int(counts.get(16,0)) > 0
 	sand_possible = has_sand_source(seed)
 	climate_width = maxi(1, roundi(0.72 / pitch))
 	for a in 3:

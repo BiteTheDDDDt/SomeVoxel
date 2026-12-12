@@ -17,7 +17,11 @@ layout(push_constant,std430) uniform Params { ivec4 shape; vec4 view; vec4 plane
 #define GRID_SIZE pc.shape.xyz
 #include "storage_pages.glslinc"
 #include "grain_extent.glslinc"
-shared uint n, base;
+shared uint n, base, singles, single_base;
+uint last_slot() {
+    ivec2 size=imageSize(packed_cells);
+    return uint(size.x*size.y)-1u;
+}
 void write_slot(uint i,uvec4 value) {
     uint width=uint(imageSize(packed_cells).x);
     imageStore(packed_cells,ivec2(i&(width-1u),i>>findLSB(width)),value);
@@ -69,7 +73,7 @@ bool exposed(int p,ivec3 q) {
     for (int k=0;k<6;k++) if (empty_face(read_cell(p+steps[k]))) return true;
     return false;
 }
-// Only water and intact stone have matching, slightly overlapping opaque
+// Only water and intact stone use matching, opaque grid-aligned
 // unit cubes here. Fine sand leaves gaps. Never use it as an occluder.
 bool filled(int p) {
     int raw=read_cell(p);
@@ -77,21 +81,25 @@ bool filled(int p) {
     uint k=kind[raw-1];
     return k==2u || k==3u;
 }
-bool covered(int p,ivec3 q) {
-    if(any(equal(q,ivec3(0))) || any(equal(q,pc.shape.xyz-1)))return false;
+uint open_faces(int p,ivec3 q) {
+    if(any(equal(q,ivec3(0))) || any(equal(q,pc.shape.xyz-1)))return 7u;
     vec3 center=vec3(q)+.5;
     // Keep the faces behind any neighbour the near plane could clip.
-    if(dot(pc.planes[0].xyz,center)>pc.planes[0].w-3.)return false;
+    if(dot(pc.planes[0].xyz,center)>pc.planes[0].w-3.)return 7u;
     vec3 eye=pc.view.w==2. ? pc.view.xyz : pc.view.xyz-center;
     int x=pc.shape.x,layer=x*pc.shape.z;
-    return filled(p+(eye.y>=0.?layer:-layer)) &&
-           filled(p+(eye.x>=0.?1:-1)) && filled(p+(eye.z>=0.?x:-x));
+    return (filled(p+(eye.x>=0.?1:-1))?0u:1u) |
+           (filled(p+(eye.y>=0.?layer:-layer))?0u:2u) |
+           (filled(p+(eye.z>=0.?x:-x))?0u:4u);
 }
 void main() {
     uint id=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*gl_WorkGroupSize.x, lane=gl_LocalInvocationIndex;
     if (pc.shape.w==0) {
         if (id==0u) {
             visible_count=0u;
+            // No indirect draw runs until the third dispatch has published
+            // the instance count. Temporarily count single faces here.
+            command[1]=0u;
             // All impacts, projectiles, waves and large grain contacts
             // increment FRACTURES. Support loss can also detach stone on
             // the first tick. Either permanently invalidates the box core.
@@ -100,10 +108,20 @@ void main() {
         return;
     }
     if (pc.shape.w==2) {
-        uint group_size=uint(pc.view.x);
-        if (id==0u) command[1]=(visible_count+group_size-1u)/group_size;
-        uint tail=visible_count+id;
-        if (id<group_size && tail<((visible_count+group_size-1u)/group_size)*group_size) write_slot(tail,uvec4(0));
+        uint group_size=uint(pc.view.x), faces=3u*group_size;
+        if (id==0u) {
+            n=visible_count;
+            singles=command[1];
+            uint cubes=(n+group_size-1u)/group_size, last=last_slot();
+            command[1]=cubes+(singles+faces-1u)/faces;
+            visible_count=n+singles;
+            // One texture, one indirect command. The first batches read
+            // complete cubes forwards. The rest read quads backwards.
+            write_slot(0u,uvec4(cubes&65535u,cubes>>16u,last&65535u,last>>16u));
+        }
+        barrier();
+        if (n+id<((n+group_size-1u)/group_size)*group_size)write_slot(1u+n+id,uvec4(0));
+        if (singles+id<((singles+faces-1u)/faces)*faces)write_slot(last_slot()-singles-id,uvec4(0));
         return;
     }
     // Preserve the original IDs for shading and motion. The dynamic prefix
@@ -112,7 +130,7 @@ void main() {
     if(id-lane>=count-skipped)return; // whole workgroup, before all barriers
     if(skipped!=0u && id>=stone_first)
         id=id<stone_limit ? stone_ids[id-stone_first] : id+skipped;
-    if(lane==0u) n=0u;
+    if(lane==0u) {n=0u;singles=0u;}
     barrier();
     bool live=false; int p=-1; uint material=0u, slot=0u;
     ivec3 xyz=ivec3(0);
@@ -124,6 +142,7 @@ void main() {
         live=p>=0 && material>0u && (material==6u || grain_extent(material)>1 || exposed(p,xyz));
     }
     ivec3 delta=ivec3(0);
+    int face=-1;
     if(live) {
         int old=previous[id];
         // Teleports span a single frame without interpolation.
@@ -131,12 +150,19 @@ void main() {
         delta=ivec3(prior%pc.shape.x,oldrow/pc.shape.z,oldrow%pc.shape.z)-xyz;
         if(old<0 || any(greaterThan(abs(delta),ivec3(63))))delta=ivec3(0);
         if(pc.view.w!=0.) live=in_view(xyz,material,delta);
-        if(live && pc.view.w>0. && (material==2u || material==3u))
-            live=!covered(p,xyz);
+        if(live && pc.view.w>0. && (material==2u || material==3u)) {
+            uint mask=open_faces(p,xyz);
+            if(mask==0u) live=false;
+            else if(bitCount(mask)==1) face=findLSB(mask);
+        }
     }
-    if(live) slot=atomicAdd(n,1u);
+    if(live) {
+        if(face<0)slot=atomicAdd(n,1u);
+        else slot=atomicAdd(singles,1u);
+    }
     barrier();
     if(lane==0u && n>0u) base=atomicAdd(visible_count,n);
+    if(lane==0u && singles>0u) single_base=atomicAdd(command[1],singles);
     barrier();
     if(live) {
         // X:11, Z:11, Y:10 avoids integer division in every vertex.
@@ -144,7 +170,16 @@ void main() {
         uint a=uint(p);
         if (pc.shape.x<=2048 && pc.shape.z<=2048 && pc.shape.y<=1024)
             a=uint(xyz.x) | (uint(xyz.z)<<11u) | (uint(xyz.y)<<22u);
-        uint b=material | (shade_key(id)<<6u) | (uint(delta.x+63)<<10u) | (uint(delta.y+63)<<17u) | (uint(delta.z+63)<<24u);
-        write_slot(base+slot,uvec4(a&65535u,a>>16u,b&65535u,b>>16u));
+        uint b=material | (shade_key(id)<<6u);
+        uint index;
+        if(face<0) {
+            b|=(uint(delta.x+63)<<10u) | (uint(delta.y+63)<<17u) | (uint(delta.z+63)<<24u);
+            index=1u+base+slot;
+        } else {
+            // Single faces require the current (non-interpolated) view.
+            b|=uint(face)<<10u;
+            index=last_slot()-single_base-slot;
+        }
+        write_slot(index,uvec4(a&65535u,a>>16u,b&65535u,b>>16u));
     }
 }
