@@ -85,7 +85,9 @@ Large pools schedule grain contacts by axis and only look up a neighbour when
 the particle can cross the active face. Each mover consumes its own displacement.
 If all sand IDs form a prefix and no authored mud or coarse grains can supply
 other IDs, the GPU can identify a fine neighbour by ID while the live fine
-count covers the entire prefix. Wetting or packing reduces that count and
+count covers the entire prefix. Complete groups of 128 inside that prefix
+also skip the per-grain material read. Remaining groups test displacement
+before looking up the material. Wetting or packing reduces the count and
 restores ordinary material lookups. Debris always uses its current material.
 When two particles meet head-on, an immutable direction mask gives the positive
 mover sole responsibility for the impulse. The four rounds preserve the dense
@@ -169,7 +171,12 @@ interior. Once these slots run out the GPU keeps the cell in a batch of
 share one indirect draw. The reported count still measures distinct cells.
 Water and stone vertices meet at exact grid corners.
 Leave the camera unset for worlds shared between viewports. They use the
-three-face path, as do interpolated views.
+three-face path, as do interpolated views. For a shared view the GPU can
+mark covered faces on both sides of each axis. The vertex shader hides
+those quads at the current position to keep internal edges from winning
+depth ties. Interpolation, near-plane cuts and displacements over 15
+cells on any axis keep the full cube. Both offset formats preserve
+the exact interpolation displacement up to the usual 63-cell limit.
 
 The [resident regression runner](tests/godot_resident_interactions.md) runs
 these GPU tests on inactive Windows desktops and writes logs and a CSV report.

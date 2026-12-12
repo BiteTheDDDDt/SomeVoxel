@@ -93,22 +93,17 @@ bool exposed(int p,ivec3 q) {
 }
 // Only water and intact stone use matching, opaque grid-aligned
 // unit cubes here. Fine sand leaves gaps. Never use it as an occluder.
-bool filled(int p) {
-    int raw=read_cell(p);
+bool filled(ivec3 q,int p) {
+    int raw=read_cell(q,p);
     if(raw<=0)return false;
     uint k=kind[raw-1];
     return k==2u || k==3u;
 }
-uint open_faces(int p,ivec3 q) {
-    if(any(equal(q,ivec3(0))) || any(equal(q,pc.shape.xyz-1)))return 7u;
-    vec3 center=vec3(q)+.5;
-    // Keep the faces behind any neighbour the near plane could clip.
-    if(dot(pc.planes[0].xyz,center)>pc.planes[0].w-3.)return 7u;
-    vec3 eye=pc.view.w==2. ? pc.view.xyz : pc.view.xyz-center;
+uint covered_faces(int p,ivec3 q,ivec3 dir) {
     int x=pc.shape.x,layer=x*pc.shape.z;
-    return (filled(p+(eye.x>=0.?1:-1))?0u:1u) |
-           (filled(p+(eye.y>=0.?layer:-layer))?0u:2u) |
-           (filled(p+(eye.z>=0.?x:-x))?0u:4u);
+    return (filled(q+ivec3(dir.x,0,0),p+dir.x)?1u:0u) |
+           (filled(q+ivec3(0,dir.y,0),p+dir.y*layer)?2u:0u) |
+           (filled(q+ivec3(0,0,dir.z),p+dir.z*x)?4u:0u);
 }
 void main() {
     uint id=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*gl_WorkGroupSize.x, lane=gl_LocalInvocationIndex;
@@ -179,6 +174,7 @@ void main() {
     }
     ivec3 delta=ivec3(0);
     int face=-1, second=-1;
+    uint covered=0u;
     if(live) {
         int old=previous[id];
         // Teleports span a single frame without interpolation.
@@ -186,8 +182,20 @@ void main() {
         delta=ivec3(prior%pc.shape.x,oldrow/pc.shape.z,oldrow%pc.shape.z)-xyz;
         if(old<0 || any(greaterThan(abs(delta),ivec3(63))))delta=ivec3(0);
         if(pc.view.w!=0.) live=in_view(xyz,material,delta);
-        if(live && pc.view.w>0. && (material==2u || material==3u)) {
-            uint mask=open_faces(p,xyz);
+        if(live && pc.view.w>=0. && (material==2u || material==3u) &&
+           all(greaterThan(xyz,ivec3(0))) && all(lessThan(xyz,pc.shape.xyz-1))) {
+            uint mask=7u;
+            vec3 center=vec3(xyz)+.5;
+            if(pc.view.w==0.) {
+                // A shared draw list must support either sign on each axis.
+                // Internal quads meeting an outer edge can win a depth tie.
+                covered=covered_faces(p,xyz,ivec3(1))|(covered_faces(p,xyz,ivec3(-1))<<3u);
+            } else if(dot(pc.planes[0].xyz,center)<=pc.planes[0].w-3.) {
+                // Keep the faces behind any neighbour the near plane could clip.
+                vec3 eye=pc.view.w==2. ? pc.view.xyz : pc.view.xyz-center;
+                ivec3 dir=mix(ivec3(-1),ivec3(1),greaterThanEqual(eye,vec3(0)));
+                mask^=covered_faces(p,xyz,dir);
+            }
             if(mask==0u) live=false;
             else if(bitCount(mask)==1) face=findLSB(mask);
             else if(bitCount(mask)==2) {
@@ -197,6 +205,10 @@ void main() {
                 if(budget>0u && atomicAdd(extra_faces,1u)<budget) {
                     face=findLSB(mask);
                     second=findMSB(mask);
+                } else {
+                    // The packed camera already selected the front side.
+                    // Repeat the hidden axis for either vertex orientation.
+                    covered=(7u^mask)*9u;
                 }
             }
         }
@@ -221,7 +233,11 @@ void main() {
         uint b=material | (shade_key(id)<<6u);
         uint index;
         if(face<0) {
-            b|=(uint(delta.x+63)<<10u) | (uint(delta.y+63)<<17u) | (uint(delta.z+63)<<24u);
+            // Keep all three interpolation offsets exact. Long moves use
+            // the ordinary 7-bit offsets and retain all three quads.
+            if(covered!=0u && all(lessThanEqual(abs(delta),ivec3(15))))
+                b|=0x80000000u|(covered<<25u)|(uint(delta.x+15)<<10u)|(uint(delta.y+15)<<15u)|(uint(delta.z+15)<<20u);
+            else b|=(uint(delta.x+63)<<10u) | (uint(delta.y+63)<<17u) | (uint(delta.z+63)<<24u);
             index=1u+base+slot;
         } else {
             // Single faces require the current (non-interpolated) view.

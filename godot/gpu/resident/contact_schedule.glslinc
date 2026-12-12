@@ -80,7 +80,10 @@ void solve_scheduled(uint worker) {
             barrier();
         }
         int address=motion_index(grain,int(axis));
-        if(grain<int(meta[0]) && granular(kind[grain]) && abs(travel[address])>=pc.units.x && pos[grain]>=0){
+        // Only complete groups within a still-pure sand prefix can skip
+        // the material read. Test travel first for every other group.
+        bool prefix=group<pc.sand_prefix/128u && pc.sand_prefix==meta[1];
+        if(grain<int(meta[0]) && abs(travel[address])>=pc.units.x && (prefix || granular(kind[grain])) && pos[grain]>=0){
             solve_face(grain,pos[grain],pc.shape.w,round_index);
             if(collect){
                 // A blocked allocation keeps its travel and can retry. Every
@@ -97,7 +100,9 @@ void solve_scheduled(uint worker) {
                 solid_groups[mask_index(group,round_index+1u)]|=1u<<axis;
                 schedule_group(group,round_index+1u,axis);
             }
-            barrier();
+            // The same four lanes clear their own words next time. Only
+            // lane zero reads and resets moving_axes. The barrier after
+            // those clears prevents the next set of votes racing this one.
         }
     }
 }

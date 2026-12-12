@@ -26,12 +26,18 @@ void vertex() {
     uvec4 v=texelFetch(cells,ivec2(slot%texture_width,slot/texture_width),0);
     uint a=v.x|(v.y<<16u), b=v.z|(v.w<<16u), material=b&63u;
     uint id_shade=(b>>6u)&15u;
-    vec3 previous_offset=vec3(float((b>>10u)&127u),float((b>>17u)&127u),float((b>>24u)&127u))-vec3(63.0);
     float shade=0.92+float(id_shade)*0.011;
     float extent=material>=18u && material<=20u ? float(2u<<(material-18u)) :
         (material>=22u && material<=24u ? float(2u<<(material-22u)) : 1.0);
     vec3 cell_position=grid_center(a);
-    if(!single) cell_position+=previous_offset*(1.0-interpolation)+vec3((extent-1.0)*0.5);
+    bool masked=(b&0x80000000u)!=0u;
+    if(!single && interpolation!=1.0) {
+        vec3 previous_offset=masked ?
+            vec3(float((b>>10u)&31u),float((b>>15u)&31u),float((b>>20u)&31u))-vec3(15.0) :
+            vec3(float((b>>10u)&127u),float((b>>17u)&127u),float((b>>24u)&127u))-vec3(63.0);
+        cell_position+=previous_offset*(1.0-interpolation);
+    }
+    cell_position+=vec3((extent-1.0)*0.5);
     vec3 point=cell_position*cell_size;
     float size=material==6u ? 2.15 : (material==1u || extent>1.0 ? 0.987 : 1.001)*extent;
     // At most one face of each opposing pair is front-facing. Rotate the
@@ -49,10 +55,19 @@ void vertex() {
     // Godot octahedrally compresses the imported positive normals. Snap
     // both paths identically before lighting and selecting the water top.
     NORMAL=axis;
-    vec3 eye = PROJECTION_MATRIX[3][3] == 0.0 ? -(MODELVIEW_MATRIX * vec4(point, 1.0)).xyz : vec3(0.0,0.0,1.0);
-    if (dot(MODELVIEW_NORMAL_MATRIX * axis, eye) < 0.0) {
+    vec4 center_view=MODELVIEW_MATRIX*vec4(point,1.0);
+    vec3 eye = PROJECTION_MATRIX[3][3] == 0.0 ? -center_view.xyz : vec3(0.0,0.0,1.0);
+    bool flip=dot(MODELVIEW_NORMAL_MATRIX * axis, eye) < 0.0;
+    if (flip) {
         VERTEX *= vec3(1.0)-2.0*(axis+axis.zxy);
         NORMAL = -axis;
+    }
+    if(masked && interpolation==1.0) {
+        uint bit=25u+uint(quad%3)+(flip?3u:0u);
+        // Reverse-Z near plane. Preserve the face if a neighbour can be clipped.
+        float scale=length(vec3(MODELVIEW_MATRIX[0].z,MODELVIEW_MATRIX[1].z,MODELVIEW_MATRIX[2].z));
+        vec4 front=PROJECTION_MATRIX*(center_view+vec4(0.,0.,3.*cell_size*scale,0.));
+        if(((b>>bit)&1u)!=0u && front.z<front.w)material=0u;
     }
     // Shared water and stone corners must round to the same world position.
     // Add integer grid offsets before scaling to avoid subpixel depth ties.

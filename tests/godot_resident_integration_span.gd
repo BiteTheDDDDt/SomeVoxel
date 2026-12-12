@@ -63,17 +63,19 @@ func melted_water() -> void:
 		sim.queue_free()
 
 func sand_prefix() -> void:
+	# Exercise one complete group and one partial group. Packing the
+	# first ten grains must revoke the complete group's material shortcut.
 	var boxes := PackedInt32Array([14,2,8,16,4,10,1,0, 13,2,8,14,3,10,1,8,
-			15,8,9,16,9,10,1,10, 24,2,24,25,3,25,3,11])
-	check(Solver.DeviceWork.fine_sand_prefix(boxes)==11, "Adjacent sand ranges must form one prefix")
+			15,8,9,16,9,10,1,10, 32,10,8,40,12,16,1,11, 24,2,24,25,3,25,3,139])
+	check(Solver.DeviceWork.fine_sand_prefix(boxes)==139, "Adjacent sand ranges must form one prefix")
 	for k in [1,16,18,19,20]:
 		var more := boxes.duplicate()
-		more.append_array(PackedInt32Array([32,8,8,40,16,16,k,12]))
+		more.append_array(PackedInt32Array([40,8,8,48,16,16,k,140]))
 		check(Solver.DeviceWork.fine_sand_prefix(more)==0, "An external sand source was ignored")
 
 	# The eleventh grain lands on a newly packed body inside the prefix.
 	# Compare all four state arrays with material lookups forced on.
-	var seed := {"boxes":boxes, "id_count":12, "floor_layers":2}
+	var seed := {"boxes":boxes, "id_count":140, "floor_layers":2}
 	var sim := Solver.new()
 	var reference := Solver.new()
 	for world in [sim,reference]:
@@ -90,7 +92,7 @@ func sand_prefix() -> void:
 			world.step([1,1,22,1,8][i],cmds[i],Vector3.ZERO,false)
 		var state := sim.export_state()
 		var full := reference.export_state()
-		check(state.sand==[11,1,1,11,11][i] and state.sand_mass==11, "Unexpected fine sand inventory")
+		check(state.sand==[139,129,129,139,139][i] and state.sand_mass==139, "Unexpected fine sand inventory")
 		if i==2:
 			check(state.positions[10]==15+64*(9+48*4) and state.velocities[31]==0.0,
 				"The falling grain did not come to rest on the packed body")

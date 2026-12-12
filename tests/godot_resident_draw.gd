@@ -31,7 +31,63 @@ func run() -> void:
 		await check_covered_shell(grid,21)
 		for extra in [0,13,14,45]:
 			await check_covered_shell(grid,extra,16)
+	await check_near_and_offsets()
 	quit(1 if failed else 0)
+
+func check_near_and_offsets() -> void:
+	var solver := Solver.new()
+	root.add_child(solver)
+	var cell := Vector3i(32,22,24)
+	var index := cell.x + 64*cell.z + 4096*cell.y
+	var seed := {"positions":PackedInt32Array([index,index+64]), "kinds":PackedInt32Array([2,3])}
+	if not solver.initialize(Vector3i(64,64,64),PITCH,2,seed):
+		expect(false,solver.last_error)
+		solver.free()
+		return
+	var camera := Camera3D.new()
+	root.add_child(camera)
+	camera.environment = Environment.new()
+	camera.environment.background_mode = Environment.BG_COLOR
+	camera.environment.background_color = Color.MAGENTA
+	camera.environment.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	camera.environment.ambient_light_color = Color.WHITE
+	camera.current = true
+	camera.projection = Camera3D.PROJECTION_ORTHOGONAL
+	camera.size = 2*PITCH
+	var center := (Vector3(cell)+Vector3.ONE*.5)*PITCH
+	camera.position = center + Vector3.BACK*4*PITCH
+	# Clip the stone in front. The water face touching it must survive.
+	camera.near = PITCH*3
+	for view in [null,camera]:
+		solver.set_draw_camera(view)
+		await RenderingServer.frame_post_draw
+		var image := root.get_texture().get_image()
+		var pixel := image.get_pixelv(image.get_size()/2)
+		expect(pixel.g > pixel.r, "Near plane hid a water face exposed by clipping the stone")
+	# Compare shared-view masked offsets with ordinary 7-bit offsets from
+	# an interpolated camera on either side of the small-offset limit.
+	camera.near = PITCH
+	solver._material.set_shader_parameter("interpolation",.5)
+	for distance in [15,16]:
+		var delta := Vector3i(-distance,distance,-distance)
+		var previous := PackedInt32Array([index+delta.x+64*delta.z+4096*delta.y])
+		RenderingServer.call_on_render_thread(func() -> void:
+			var device := RenderingServer.get_rendering_device()
+			device.buffer_update(solver._work.shared[5],0,4,previous.to_byte_array()))
+		var target := center+Vector3(delta)*(.5*PITCH)
+		camera.position = target + Vector3(.07,.05,.06)
+		camera.look_at(target)
+		solver.set_draw_camera(null)
+		await RenderingServer.frame_post_draw
+		var shared := root.get_texture().get_image()
+		solver.set_draw_camera(camera)
+		await RenderingServer.frame_post_draw
+		var reference := root.get_texture().get_image()
+		var pixel := reference.get_pixelv(reference.get_size()/2)
+		expect(pixel.g > pixel.r and reference.get_data()==shared.get_data(),
+			"Shared view changed interpolation at displacement %s" % delta)
+	camera.free()
+	solver.free()
 
 func check_covered_shell(grid: Vector3i, extra: int, side := 8) -> void:
 	var solver := Solver.new()
@@ -63,7 +119,7 @@ func check_covered_shell(grid: Vector3i, extra: int, side := 8) -> void:
 	var complete_batches := ceili(exterior/32.0)
 	# Check all octants and projections with or without spare slots.
 	# The larger block also straddles a batch boundary at 14 extra slots.
-	for angle in (16 if side==8 else 8):
+	for angle in 16:
 		var orthographic := angle>=8
 		camera.projection = Camera3D.PROJECTION_ORTHOGONAL if orthographic else Camera3D.PROJECTION_PERSPECTIVE
 		var offset := Vector3(16 if angle&1 else -16,14 if angle&2 else -14,18 if angle&4 else -18)
