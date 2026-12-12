@@ -2,6 +2,8 @@ extends RefCounted
 ## A lattice of cubical rigid elements with permanent IDs. Neighbour faces
 ## may be bonded or left loose. All positions and limits are in SI units.
 
+const Compound=preload("compound.gd")
+const MaterialSpec=preload("solid_material.gd")
 const MORTAR := Vector4(.00216,.028,.13936,.046)
 const BRICK := Vector4(.0121,.0385,.2695,.0594)
 const FOUNDATION := Vector4(.018,.066,.42,.108)
@@ -9,13 +11,11 @@ const STRIDE := 24
 const LINK := 20
 var bodies := PackedFloat32Array()
 var links := PackedFloat32Array()
-var vehicle := PackedFloat32Array()
+var compound:=Compound.new()
+var constitutive:=PackedFloat32Array()
+var surfaces:=PackedFloat32Array()
 var _edges := {}
 var _neighbours := []
-
-func _init() -> void:
-	vehicle.resize(48*4)
-	vehicle[7]=1.
 
 func add_voxel(center: Vector3, side: float, kg: float,
 		velocity:=Vector3.ZERO, spin:=Vector3.ZERO) -> int:
@@ -24,6 +24,7 @@ func add_voxel(center: Vector3, side: float, kg: float,
 	var i := _neighbours.size()
 	_neighbours.append([])
 	var h := side*.5
+	surfaces.append_array(PackedFloat32Array([.69,1.,0.,0.]))
 	bodies.append_array(PackedFloat32Array([
 		center.x,center.y,center.z,1./kg, 0.,0.,0.,1.,
 		velocity.x,velocity.y,velocity.z,0., spin.x,spin.y,spin.z,0.,
@@ -47,7 +48,9 @@ func bond(a:int,b:int,limits:=MORTAR,internal:=false,overburden:=0.) -> bool:
 	if b>=0:
 		if not is_equal_approx(s,bodies[b*STRIDE+16]): return false
 		var d:=(_position(b)-_position(a)).abs()
-		if not is_equal_approx(d.length(),2.*s) or not is_equal_approx(d[d.max_axis_index()],2.*s): return false
+		# World-space subtraction can lose a few ulps far from the origin.
+		var tolerance:=s*.001
+		if absf(d.length()-2.*s)>tolerance or absf(d[d.max_axis_index()]-2.*s)>tolerance: return false
 		inv=maxf(inv,bodies[b*STRIDE+3])
 	elif internal or b== -1 and not is_equal_approx(_position(a).y,s): return false
 	_edges[key]=_edges.size()+1
@@ -59,12 +62,23 @@ func bond(a:int,b:int,limits:=MORTAR,internal:=false,overburden:=0.) -> bool:
 	# Prestrain bed joints so their initial reaction balances the
 	# column's weight, avoiding gravity-induced waves on startup.
 	var preload_m:float=-overburden*9.81/(620000.*stiffness)
+	constitutive.append_array(PackedFloat32Array([1.,0.,0.,0., 0.,0.,0.,0., 0.,0.,0.,0.]))
 	links.append_array(PackedFloat32Array([a,b,stiffness,1. if internal else preload_m,
 		limits.x,limits.y,limits.z,limits.w,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.]))
 	return true
 
 func valid_layout() -> bool:
-	if bodies.size()!=_neighbours.size()*STRIDE or links.size()!=_edges.size()*LINK or vehicle.size()!=192:
+	if bodies.size()!=_neighbours.size()*STRIDE or links.size()!=_edges.size()*LINK or surfaces.size()!=_neighbours.size()*4:
+		return false
+	if constitutive.size()!=_edges.size()*12 or compound==null:
+		return false
+	if compound.state.size()!=Compound.WORDS or compound.config.size()!=Compound.WORDS:
+		return false
+	# A disabled carrier is valid only for a nonempty voxel assembly.
+	# Reject malformed part counts before allocating the contact ranges.
+	if compound.state[3]==0.:
+		if bodies.is_empty() or compound.part_count!=0 or compound.config[4]!=0.: return false
+	elif not compound.valid_layout():
 		return false
 	for k in range(0,links.size(),LINK):
 		var a:=int(links[k])
@@ -82,14 +96,65 @@ func adjacency() -> PackedInt32Array:
 	table[_neighbours.size()]=table.size()
 	return table
 
-func set_vehicle(center:Vector3,velocity:Vector3,kg:=1450.,braking:=8.,yaw:=0.) -> bool:
-	if not (center.is_finite() and velocity.is_finite() and is_finite(kg) and kg>10. and
-			is_finite(braking) and braking>=0. and is_finite(yaw)): return false
-	var q:=Quaternion(Vector3.UP,yaw)
-	var state:=PackedFloat32Array([center.x,center.y,center.z,kg,q.x,q.y,q.z,q.w,
-		velocity.x,velocity.y,velocity.z,braking])
-	for i in state.size(): vehicle[i]=state[i]
+func set_compound(spec:Compound) -> bool:
+	if not spec or not spec.valid_layout(): return false
+	compound=spec
 	return true
+
+# All links in a newly appended lattice are internal to its new ID range.
+func _discard_lattice(first:int,first_link:int) -> int:
+	for k in range(first_link*LINK,links.size(),LINK):
+		var a:=int(links[k])
+		var b:=int(links[k+1])
+		_edges.erase(Vector2i(mini(a,b),maxi(a,b)))
+	links.resize(first_link*LINK)
+	constitutive.resize(first_link*12)
+	_neighbours.resize(first)
+	surfaces.resize(first*4)
+	bodies.resize(first*STRIDE)
+	return -1
+
+## Append an arbitrary sparse material map. Keys are integer lattice sites,
+## values are MaterialSpec instances. Adjacent faces form one joint, with
+## the weaker limit on each deformation mode at a material boundary.
+## Returns the first stable body ID, or -1 with the original assembly intact.
+func add_lattice(origin:Vector3,side:float,sites:Dictionary,velocity:=Vector3.ZERO,
+		spin:=Vector3.ZERO) -> int:
+	if sites.is_empty() or sites.size()+_neighbours.size()>4096: return -1
+	if side<=0. or not is_finite(side) or not origin.is_finite() or not velocity.is_finite() or not spin.is_finite():
+		return -1
+	var centroid:=Vector3.ZERO
+	var total:=0.
+	for at in sites:
+		if not at is Vector3i or not sites[at] is MaterialSpec or not sites[at].valid(): return -1
+		var mat:MaterialSpec=sites[at]
+		centroid+=Vector3(at)*mat.density
+		total+=mat.density
+	centroid/=total
+	var first:=_neighbours.size()
+	var first_link:=_edges.size()
+	var ids:={}
+	for at:Vector3i in sites:
+		var mat:MaterialSpec=sites[at]
+		var center:=origin+(Vector3(at)+Vector3.ONE*.5)*side
+		var v:=velocity+spin.cross((Vector3(at)-centroid)*side)
+		var i:=add_voxel(center,side,mat.density*side*side*side,v,spin)
+		if i<0: return _discard_lattice(first,first_link)
+		ids[at]=i
+		surfaces[i*4]=mat.friction
+		surfaces[i*4+1]=float(mat.chips)
+	for at:Vector3i in sites:
+		var a:MaterialSpec=sites[at]
+		for d:Vector3i in [Vector3i.RIGHT,Vector3i.UP,Vector3i.BACK]:
+			if not sites.has(at+d): continue
+			var b:MaterialSpec=sites[at+d]
+			var limits:=a.limits(side).min(b.limits(side))
+			if not bond(ids[at],ids[at+d],limits): return _discard_lattice(first,first_link)
+			links[links.size()-LINK+2]*=minf(a.stiffness,b.stiffness)
+			var k:=constitutive.size()-12
+			constitutive[k]=minf(a.yield_fraction,b.yield_fraction)
+			constitutive[k+1]=maxf(a.permanent_limit,b.permanent_limit)
+	return first
 
 ## Half-brick running bond. Joint variability is fixed at construction,
 ## independent of the impactor, direction and release speed.

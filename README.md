@@ -236,59 +236,89 @@ After a stronger field or explicit compaction, pressure history stays active
 until the world is reset. Expiring a site preserves the lookup chain for
 other grains that share its hash slot.
 
-For structures that bend, separate and rotate, use the resident
-[rigid voxel solver](godot/gpu/resident/structure.gd). It runs on the
-main RenderingDevice. The unit of time in `step` is 1/720 s. The solver
-owns its assembly and does not exchange contacts with the granular grid.
+### Coupling structures to the resident grid
+
+Give the resident [solver](godot/gpu/resident/solver.gd) an optional
+`structure` in the same seed as the loose materials. Each 1/120 s tick
+advances the grid, [exchanges impulses](godot/gpu/resident/grid_exchange.glsl)
+with the structure on the RenderingDevice, then takes six 1/720 s solid
+substeps. The grid, bonds and bodies retain their own representations.
+No contact or velocity needs a CPU round trip. Omitting the assembly
+skips allocation and dispatch of the coupling and solid passes.
 
 ```gdscript
-const Structure = preload("res://addons/somevoxel/gpu/resident/structure.gd")
-var solids := Structure.new()
+const Solver = preload("res://addons/somevoxel/gpu/resident/solver.gd")
+const Assembly = preload("res://addons/somevoxel/gpu/resident/solid_assembly.gd")
+var world := Solver.new()
 
-func build_wall() -> void:
-    add_child(solids)
-    var seed := Structure.Assembly.new()
-    seed.masonry(32, 15, 0.2, 1375.0, Vector3.ZERO, 11)
-    seed.set_vehicle(Vector3(-11.7, 0.56, 0.065), Vector3(20, 0, 0))
-    if solids.initialize(seed):
-        solids.step(12)
+func build_sample() -> void:
+    add_child(world)
+    var solid := Assembly.new()
+    var skin := Assembly.MaterialSpec.new(1000., .8, Vector4(.11,.18,.3,.2), .3, .12)
+    var core := Assembly.MaterialSpec.new(650., .5, Vector4(.1,.2,.4,.2), .4, .18)
+    var sites := {Vector3i.ZERO: core, Vector3i.UP: skin, Vector3i.RIGHT: skin}
+    solid.add_lattice(Vector3(.4,.2,.4), .2, sites, Vector3(12,0,0))
+    var seed := {"structure": solid, "grid_origin": Vector3.ZERO,
+        "positions": PackedInt32Array([8+32*(5+32*3)]), "kinds": PackedInt32Array([1])}
+    if world.initialize(Vector3i(32,32,32), .1, 1, seed):
+        world.step(1, {}, Vector3.ZERO, false)
 ```
 
-`Assembly.add_voxel` takes a world centre, side length, mass and optional
-linear and angular velocities. `bond` joins touching equal faces, with
-opening (m), shear (m), bending (rad) and compression (m) limits.
-Negative neighbours attach a face to the floor or one of the side piers.
-The masonry helper pairs alternating half bricks and preloads bed joints
-with their column weight. A joint evaluates forces and moments once per
-substep. Both neighbours gather those impulses from a common pose
-snapshot. Cracking affects adjacent load paths. Remaining joints hold
-fragments together in flight. Oriented box contacts, road friction and
-gravity continue after separation. Small chips carry mass and momentum
-away from their parent and bounce on the ground.
+`grid_origin` is the lower corner of the grid in assembly coordinates.
+Align the rendered grid node to this origin. The optional `coupling`
+vector defaults to `Vector4(1550,1000,2450,5)`. Its components specify
+sand, water and rock density in kg/m³ and the speed threshold in m/s
+for turning a supported stone cell into loose rock. Rock keeps its ID.
+Fine sand, water and loose rock take momentum and can move into free
+cells. Loads on the body include the moment about its centre and local
+panel loads. A supported stone can transfer a reaction to the terrain.
+The pass uses one dominant contact per material ID per tick and limited
+depenetration into free cells. Water uses approximate drag and buoyancy.
+Coarse grains, held forms and other elements stay in their own grid
+passes and do not exchange impulses with these bodies.
 
-The optional car uses a suspended rigid chassis, ten coupled longitudinal
-crush modes with plastic hardening and two independent breakaway lamps.
-The rounded contact profile follows the local rail displacement. These
-are game-scale approximations. Chips have no mutual collisions, tyre
-rotation is kinematic and the cabin is rigid. Test the integration step
-and stiffness again before changing the cell sizes or material range.
-The bounded 4,096-body solver uses a quadratic pair mask and targets
-small assemblies. The F6 fixture uses 480 bodies.
+[Assembly](godot/gpu/resident/solid_assembly.gd) accepts multiple rigid
+voxels or sparse lattices and one optional [compound](godot/gpu/resident/compound.gd).
+An assembly can also contain just the compound. `add_lattice` takes a
+lower corner, cell size, integer sites with [material properties](godot/gpu/resident/solid_material.gd),
+linear velocity and spin. It derives masses and joins face neighbours.
+The weaker failure limit applies in each mode across a material boundary.
+Yield and hardening leave a permanent offset before a bond breaks.
+`add_voxel` and `bond` allow explicit masses, velocities, joint limits
+and anchors. `masonry` builds alternating half bricks with preloaded
+bed joints. Separated cells retain their own contacts and rotations.
 
-Connect `state_updated` before stepping for asynchronous snapshots. Each
-packet contains a tick and three packed float arrays. The car occupies
-48 vec4 slots. Each body occupies six vec4 slots for centre and inverse
-mass, quaternion, velocity and first failure tick, angular velocity and
-split tick, half extents and peak collision speed, original centre and
-first car contact tick. Each body's three spall slots hold a centre,
-radius (zero when absent) and quaternion. Tests can pass `false` as
-the second argument to `step` to skip publication and read joint loads,
-failure ticks and chip masses synchronously with `debug_snapshot(true)`.
-See the [contact and fracture tests](tests/godot_resident_structure.gd).
+The compound is an extruded XY polygon with optional rolling supports,
+a deformable +X panel of up to 32 nodes, breakaway parts and contact
+sensors. Supply geometry, inertia per kg, connections and material data
+in the application. The engine does not infer them from a mesh.
+The former vehicle preset and `packet.car` have been replaced by
+`set_compound(spec)` and `packet.rig` in the structure API. The pair
+mask grows quadratically and limits an assembly to 4,096 rigid voxels.
+Small chips carry mass away from a parent and collide only with the floor.
 
-For the older granular grid, a resident seed may include one optional
-`linear_impactor` for a straight
-positive-X masonry impact. Specify a local front point `front`, `speed`
+Connect `state_updated` for asynchronous snapshots. `packet.structure.tick`
+is six times `packet.gpu_tick`. `rig`, `bodies` and `spalls` hold poses.
+Each body has six vec4 slots for centre and inverse mass, quaternion,
+velocity and first failure tick, angular velocity and split tick, half
+extents and peak collision speed, rest centre and first compound contact.
+The three chip poses per body each hold a centre, radius and quaternion.
+`exchange` includes cumulative contact counts by medium (0–2), rock
+failures (3), successful displacements (4), voxel and compound contacts
+(5–6), impulse magnitudes by medium (7–9, units of 1/256 N s) and signed
+total body impulse (10–12, units of 1/4096 N s). The latter counters are
+quantized separately from solver loads. Use `debug_structure()` to
+inspect the full bond, plasticity and chip state synchronously.
+
+The standalone [structure solver](godot/gpu/resident/structure.gd)
+still accepts `initialize(assembly)` and `step(substeps)` at 720 Hz.
+Use `Structure.sample(previous,current,fraction)` for display interpolation
+only. See the [exchange](tests/godot_resident_exchange.gd),
+[lattice](tests/godot_resident_lattice.gd) and
+[impact](tests/godot_resident_structure.gd) fixtures.
+
+For a simpler straight-line impact, a resident seed may include one optional
+`linear_impactor` for a positive-X masonry impact. Specify a local front point `front`, `speed`
 (m/s), `mass` (kg), `length` (m), optional `max_crush` (m) and `brake`
 (m/s² after contact). Each of the one to three `bands` is a Vector4 of
 bottom height, top height, half width and front setback in metres.

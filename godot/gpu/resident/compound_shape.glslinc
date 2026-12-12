@@ -1,0 +1,95 @@
+// Geometry shared by rigid contacts and grid exchange. The caller can
+// bind its own readonly views named rig and cfg in a different descriptor set.
+#ifndef COMPOUND_EXTERNAL_BUFFERS
+layout(set=0,binding=5,std430) buffer CompoundState { vec4 rig[128]; vec4 display[]; };
+layout(set=0,binding=8,std430) readonly buffer CompoundConfig { vec4 cfg[]; };
+#endif
+
+const int NODE_SLOT=6, PART_SLOT=38, SENSOR_SLOT=70, DISTANCE_SLOT=78;
+const int MAX_NODES=32, MAX_SENSORS=8;
+int panel_count() { return int(cfg[6].x*cfg[6].y); }
+float support_offset(int i) { return rig[4+i/4][i%4]; }
+float profile_width(float y) {
+    vec4 w=cfg[5];
+    return w.w>0.?w.x-w.w*smoothstep(w.y,w.z,y):w.x;
+}
+
+// Shape functions are used for both deformation interpolation and load
+// transfer. Degenerate one-column and one-row lattices also work.
+vec4 panel_weights(vec3 p,out ivec4 index) {
+    ivec2 size=ivec2(cfg[6].xy);
+    vec2 u=clamp((p.zy-cfg[7].xy)/cfg[7].zw,vec2(0.),vec2(size-1));
+    ivec2 a=ivec2(u);
+    ivec2 b=min(a+1,size-1);
+    index=ivec4(a.x,b.x,a.x,b.x)+ivec4(a.y,a.y,b.y,b.y)*size.x;
+    u-=vec2(a);
+    return vec4(1.-u.x,u.x,1.-u.x,u.x)*vec4(1.-u.y,1.-u.y,u.y,u.y);
+}
+vec4 panel_state(vec3 p) {
+    if(panel_count()==0) return vec4(0.);
+    ivec4 index;
+    vec4 w=panel_weights(p,index);
+    index+=NODE_SLOT;
+    return w.x*rig[index.x]+w.y*rig[index.y]+w.z*rig[index.z]+w.w*rig[index.w];
+}
+bool panel_face(vec3 p,vec3 n) { return panel_count()>0 && p.x>cfg[6].z && n.x>.15; }
+vec2 profile_point(int i,float z) {
+    vec2 p=cfg[16+i].xy;
+    if(panel_count()>0 && p.x>cfg[6].z)
+        p.x-=panel_state(vec3(p,z)).x+cfg[6].w*z*z;
+    return p;
+}
+
+// Closest feature on a deformed transverse extrusion, unioned with
+// independent cylindrical rolling supports. Positions use the model datum.
+float profile_distance(vec3 p,out vec3 n,out int support) {
+    int total=int(cfg[1].x);
+    float d2=1.e30;
+    vec2 nearest=vec2(0.), out_n=vec2(0.);
+    vec2 a=profile_point(total-1,p.z);
+    for(int i=0;i<total;i++) {
+        vec2 b=profile_point(i,p.z);
+        vec2 line=b-a, delta=p.xy-a;
+        a=b;
+        float l2=dot(line,line);
+        if(l2<1e-12) continue;
+        vec2 diff=delta-line*clamp(dot(delta,line)/l2,0.,1.);
+        if(dot(diff,diff)<d2) {
+            d2=dot(diff,diff);
+            nearest=diff;
+            out_n=normalize(vec2(line.y,-line.x));
+        }
+    }
+    float plane=sqrt(d2)*(dot(nearest,out_n)>=0.?1.:-1.);
+    vec2 side=abs(plane)>1e-5?nearest/plane:out_n;
+    float flank=abs(p.z)-profile_width(p.y);
+    float distance=max(plane,flank);
+    n=plane>flank?vec3(side,0.):vec3(0.,0.,p.z<0.?-1.:1.);
+    if(plane>0. && flank>0.) {
+        distance=length(vec2(plane,flank));
+        n=vec3(side*plane,sign(p.z)*flank)/distance;
+    }
+    if(panel_face(p,n)) n=normalize(n+vec3(0.,0.,n.x*2.*cfg[6].w*p.z));
+    support=-1;
+    for(int i=0;i<int(cfg[1].y);i++) {
+        int k=80+5*i;
+        vec3 delta=p-cfg[k].xyz;
+        delta.y-=support_offset(i);
+        float len=length(delta.xy);
+        float radial=len-cfg[k].w;
+        float axial=abs(delta.z)-cfg[k+1].x;
+        if(max(radial,axial)<distance) {
+            support=i;
+            distance=max(radial,axial);
+            n=radial>axial && len>1e-6?vec3(delta.xy/len,0.):vec3(0.,0.,delta.z<0.?-1.:1.);
+        }
+    }
+    return distance;
+}
+
+float compound_sdf(vec3 p,out vec3 local_normal,out float retreat) {
+    int support;
+    float d=profile_distance(p,local_normal,support);
+    retreat=support<0 && panel_face(p,local_normal)?panel_state(p).y:0.;
+    return d;
+}

@@ -23,7 +23,7 @@ mat3 frame(vec4 q) {
     return mat3(rotate3(q,vec3(1,0,0)),rotate3(q,vec3(0,1,0)),rotate3(q,vec3(0,0,1)));
 }
 
-void ground_contact(Body a,inout vec3 impulse,inout vec3 torque,inout float closing,inout vec3 normal) {
+void ground_contact(Body a,float friction_coefficient,inout vec3 impulse,inout vec3 torque,inout float closing,inout vec3 normal) {
     if(a.p.y>length(a.extent.xyz)) return;
     mat3 m=frame(a.q);
     const vec3 up=vec3(0,1,0);
@@ -34,7 +34,7 @@ void ground_contact(Body a,inout vec3 impulse,inout vec3 torque,inout float clos
         vec3 v=velocity_at(a,r);
         peak(-v.y,up,closing,normal);
         float j=.71*max(0.,min(1.4,.16*depth/DT)-v.y)/inverse_at(a,r,up);
-        vec3 f=j*up+friction(vec3(v.x,0,v.z),.69*j,6.*a.p.w);
+        vec3 f=j*up+friction(vec3(v.x,0,v.z),friction_coefficient*j,6.*a.p.w);
         impulse+=f;
         torque+=cross(r,f);
     }
@@ -59,7 +59,7 @@ vec3 support_arm(mat3 m,vec3 e,vec3 n,vec3 guess) {
     vec3 d=n*m;
     return m*mix(clamp(guess*m,-e,e),sign(d)*e,greaterThan(abs(d),vec3(.035)));
 }
-void mutual_contact(Body a,Body b,bool second,inout vec3 impulse,inout vec3 torque,inout float closing,inout vec3 normal) {
+void mutual_contact(Body a,Body b,bool second,float grip,inout vec3 impulse,inout vec3 torque,inout float closing,inout vec3 normal) {
     vec3 d=a.p.xyz-b.p.xyz;
     mat3 ma=frame(a.q), mb=frame(b.q);
     vec3 ea=a.extent.xyz*.982, eb=b.extent.xyz*.982;
@@ -79,117 +79,83 @@ void mutual_contact(Body a,Body b,bool second,inout vec3 impulse,inout vec3 torq
     peak(speed,second?-n:n,closing,normal);
     float bias=min(2.4,.13*max(0.,depth-.0006)/DT);
     float j=.47*max(0.,speed+bias)/(inverse_at(a,ra,n)+inverse_at(b,rb,n));
-    vec3 f=j*n+friction(dv+speed*n,.57*j,4.*(a.p.w+b.p.w));
+    vec3 f=j*n+friction(dv+speed*n,min(.57,grip)*j,4.*(a.p.w+b.p.w));
     // Canonical ID ordering resolves equal-depth SAT ties identically
     // for both participants, even for exactly coincident projections.
     impulse+=second?-f:f;
     torque+=second?-cross(rb,f):cross(ra,f);
 }
 
-// Contact with detached housings. Use the same sampled impulse and
-// contact point when updating the light and the heavy body.
-void lamp_contact(uint i,Body a,inout vec3 impulse,inout vec3 torque) {
-    for(uint s=0u;s<2u;s++) {
-        uint k=count()*(s+1u)+i;
+// Resolved contacts on the main extrusion and each detached box go
+// into disjoint ranges of the reaction buffer. Each box is integrated
+// from the same impulses as its contacting voxels.
+void compound_contact(uint id,inout Body a,inout vec3 impulse,inout vec3 torque,
+        inout float closing,inout vec3 normal) {
+    float r=a.extent.x;
+    for(int s=0;s<int(cfg[1].z);s++) {
+        uint k=count()*uint(s+1)+id;
         hits[k]=Reaction(vec4(0.),vec4(0.));
-        int b=16+int(s)*4;
-        if(car[b].w==0.) continue;
-        vec3 d=a.p.xyz-car[b].xyz;
-        float r=a.extent.x;
-        if(dot(d,d)>(r+.27)*(r+.27)) continue;
-        vec4 q=car[b+1];
-        vec3 p=rotate3(conj(q),d);
-        vec3 size=vec3(.05,.09,.24);
-        vec3 diff=p-clamp(p,-size,size);
-        float distance=length(diff);
-        if(distance>=r) continue;
-        vec3 n=rotate3(q,distance<1e-6?vec3(p.x>=0.?1.:-1.,0.,0.):diff/distance);
+        int b=PART_SLOT+4*s;
+        if(rig[b].w==0.) continue;
+        vec3 d=a.p.xyz-rig[b].xyz;
+        vec3 size=cfg[49+4*s].xyz;
+        float reach=length(size)+r;
+        if(dot(d,d)>reach*reach) continue;
+        vec4 orient=rig[b+1];
+        vec3 local=rotate3(conj(orient),d);
+        vec3 diff=local-clamp(local,-size,size);
+        float gap=length(diff);
+        if(gap>=r) continue;
+        vec3 n;
+        if(gap<1e-6) {
+            vec3 inward=size-abs(local);
+            int axis=inward.x<inward.y?0:1;
+            if(inward.z<inward[axis]) axis=2;
+            n=vec3(0.);
+            n[axis]=local[axis]>=0.?1.:-1.;
+            gap=-inward[axis];
+        } else n=diff/gap;
+        n=rotate3(orient,n);
         vec3 ra=-n*r;
         vec3 rb=d+ra;
-        vec3 dv=velocity_at(a,ra)-car[b+2].xyz-cross(car[b+3].xyz,rb);
-        vec3 lever=rotate3(conj(q),cross(rb,n));
-        float inv=a.p.w+(1.+dot(lever,lever*lamp_inv_i))/car[b+2].w;
+        vec3 dv=velocity_at(a,ra)-rig[b+2].xyz-cross(rig[b+3].xyz,rb);
+        vec3 lever=rotate3(conj(orient),cross(rb,n));
+        float inv=a.p.w+(1.+dot(lever,lever/box_inertia(size)))/rig[b+2].w;
         float speed=-dot(dv,n);
-        float j=.31*max(0.,speed+min(2.4,.14*(r-distance)/DT))/inv;
+        float j=.31*max(0.,speed+min(2.4,.14*(r-gap)/DT))/inv;
         vec3 f=n*j+friction(dv+speed*n,.41*j,10.*inv);
         impulse+=f;
         torque+=cross(ra,f);
         hits[k]=Reaction(vec4(-f,0.),vec4(rb,0.));
+        peak(speed,n,closing,normal);
+        if(a.rest.w==0. && j>0.) a.rest.w=float(tick());
     }
-}
-
-// Distance to an extruded polygon in the current sprung frame. The two
-// leading vertices follow the top and bottom rows of the crush lattice.
-// The voxel's rounded contact proxy smooths the hood and glass transitions.
-void vehicle_contact(uint id,inout Body a,inout vec3 impulse,inout vec3 torque,inout float closing,inout vec3 normal) {
-    vec4 q=car[1];
-    vec3 p=rotate3(conj(q),a.p.xyz-car[0].xyz)+V_COM;
-    float r=a.extent.x;
-    if(abs(p.x)>2.16+r || abs(p.z)>.93+r || p.y>1.48+r || p.y<.14-r) return;
-    vec2 lower=nose_state(vec3(p.x,.37,p.z));
-    vec2 upper=nose_state(vec3(p.x,.70,p.z));
-    // Rounded bumper wings and the sloped upper lip contact successive
-    // courses at different points. This also redirects oblique impacts.
-    float taper=.093*p.z*p.z;
-    vec2 hull[9]=vec2[9](vec2(-2.15,.17),vec2(2.10-lower.x-taper,.17),
-        vec2(2.168-lower.x-taper,.38),vec2(2.112-upper.x-taper,.72),vec2(.99,.92),vec2(.22,1.46),
-        vec2(-.82,1.46),vec2(-1.67,.90),vec2(-2.15,.84));
-    float d2=1.e6;
-    vec2 nearest=vec2(0.), out_n=vec2(0.);
-    for(int i=0;i<9;i++) {
-        vec2 line=hull[(i+1)%9]-hull[i];
-        vec2 delta=p.xy-hull[i];
-        vec2 diff=delta-line*clamp(dot(delta,line)/dot(line,line),0.,1.);
-        if(dot(diff,diff)<d2) {
-            d2=dot(diff,diff);
-            nearest=diff;
-            out_n=normalize(vec2(line.y,-line.x));
-        }
-    }
-    float plane=sqrt(d2)*(dot(nearest,out_n)>=0.?1.:-1.);
-    vec2 side=abs(plane)>1e-5?nearest/plane:out_n;
-    float flank=abs(p.z)-(.90-.205*smoothstep(.9,1.46,p.y));
-    float distance=max(plane,flank);
-    vec3 n=plane>flank?vec3(side,0.):vec3(0.,0.,sign(p.z));
-    if(plane>0. && flank>0.) {
-        distance=length(vec2(plane,flank));
-        n=vec3(side*plane,sign(p.z)*flank)/distance;
-    }
-    if(p.x>1.55 && n.x>.15) n=normalize(n+vec3(0.,0.,n.x*.186*p.z));
-    bool tyre=false;
-    if(p.y<.44 && abs(p.z)>.55) {
-        int k=(p.x<0.?0:2)+(p.z<0.?0:1);
-        vec2 radial=vec2(abs(p.x)-1.31,p.y-.348-car[4][k]);
-        float rim=length(radial)-.348;
-        float outer=abs(abs(p.z)-.77)-.114;
-        if(max(rim,outer)<distance) {
-            tyre=true;
-            distance=max(rim,outer);
-            n=rim>outer?normalize(vec3(sign(p.x)*radial.x,radial.y,0.)):
-                vec3(0.,0.,sign(p.z)*sign(abs(p.z)-.77));
-        }
-    }
+    vec4 q=rig[1];
+    vec3 p=rotate3(conj(q),a.p.xyz-rig[0].xyz)+cfg[0].xyz;
+    if(any(lessThan(p,cfg[2].xyz-r)) || any(greaterThan(p,cfg[3].xyz+r))) return;
+    vec3 n;
+    int support;
+    float distance=profile_distance(p,n,support);
     float depth=r-distance;
     if(depth<=0.) return;
     vec3 surf=p-n*r;
-    bool front=!tyre && surf.x>1.55 && n.x>.15;
-    float retract=front?nose_state(surf).y:0.;
+    bool front=support<0 && panel_face(surf,n);
+    float retract=front?panel_state(surf).y:0.;
     n=rotate3(q,n);
     vec3 ra=-r*n;
     vec3 point=a.p.xyz+ra;
-    vec3 v=car[2].xyz+cross(car[3].xyz,point-car[0].xyz)-rotate3(q,vec3(retract,0,0));
-    if(tyre) {
-        float spin=dot(car[2].xyz,rotate3(q,vec3(1,0,0)))/.348;
-        vec3 hub=vec3(sign(p.x)*1.31,.348,sign(p.z)*.77);
-        v+=rotate3(q,cross(vec3(0,0,-spin),surf-hub));
+    vec3 v=rig[2].xyz+cross(rig[3].xyz,point-rig[0].xyz)-rotate3(q,vec3(retract,0,0));
+    if(support>=0) {
+        vec4 roller=cfg[80+5*support];
+        float spin=dot(rig[2].xyz,rotate3(q,vec3(1,0,0)))/roller.w;
+        v+=rotate3(q,cross(vec3(0,0,-spin),surf-roller.xyz));
     }
     vec3 dv=velocity_at(a,ra)-v;
     float speed=-dot(dv,n);
-    float inv=a.p.w+1./car[0].w+(front?1./52.:0.);
-    // Compliant bumper, bounded positional bias for residual overlap.
+    float inv=a.p.w+1./rig[0].w+(front?1./cfg[9].z:0.);
     float j=max(0.,.32*speed+min(3.,.086*depth/DT))/inv;
     if(j<=0.) return;
-    vec3 f=j*n+friction(dv+speed*n,.37*j,5.*inv);
+    vec3 f=j*n+friction(dv+speed*n,cfg[0].w*j,5.*inv);
     peak(speed,n,closing,normal);
     impulse+=f;
     torque+=cross(ra,f);

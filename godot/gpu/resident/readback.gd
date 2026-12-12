@@ -18,9 +18,11 @@ var bindings: RID
 var requests: RID
 var results: RID
 var shape: Vector3i
+var appendix:=RID()
+var appendix_size:=0
 var state_constants: PackedByteArray
 
-func prepare(rd: RenderingDevice, grid: Vector3i, shared: Array[RID], actor: RID, stats: RID, visible: RID) -> bool:
+func prepare(rd: RenderingDevice, grid: Vector3i, shared: Array[RID], actor: RID, stats: RID, visible: RID, coupling=null) -> bool:
 	device = rd
 	shape = grid
 	state_constants = constants(0, false)
@@ -31,7 +33,10 @@ func prepare(rd: RenderingDevice, grid: Vector3i, shared: Array[RID], actor: RID
 	pipeline = rd.compute_pipeline_create(shader)
 	if not pipeline.is_valid(): return false
 	requests = rd.storage_buffer_create(BATCH * 4)
-	results = rd.storage_buffer_create(maxi(HEADER_BYTES + BATCH * 8, BATCH * PARTICLE_BYTES))
+	if coupling:
+		appendix=coupling.work.buffers[5]
+		appendix_size=coupling.packet_bytes
+	results = rd.storage_buffer_create(maxi(HEADER_BYTES + maxi(BATCH * 8,appendix_size), BATCH * PARTICLE_BYTES))
 	if not requests.is_valid() or not results.is_valid(): return false
 	var inputs: Array[RDUniform] = []
 	for rid: RID in [shared[0], shared[1], shared[3], shared[4], shared[6], actor, stats, visible, requests, results]:
@@ -63,7 +68,10 @@ func gather(batch := PackedInt32Array(), particles := false) -> void:
 
 func request_state(callback: Callable) -> Error:
 	gather()
-	return device.buffer_get_data_async(results, callback, 0, HEADER_BYTES)
+	if appendix_size>0:
+		var copied:=device.buffer_copy(appendix,results,0,HEADER_BYTES,appendix_size)
+		if copied!=OK: return copied
+	return device.buffer_get_data_async(results, callback, 0, HEADER_BYTES+appendix_size)
 
 func snapshot(probes := PackedInt32Array()) -> PackedByteArray:
 	var bytes := PackedByteArray()

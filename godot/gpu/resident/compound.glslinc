@@ -1,0 +1,240 @@
+const vec3 gravity=vec3(0.,-9.81,0.);
+vec3 box_inertia(vec3 half_size) {
+    return (half_size.yzx*half_size.yzx+half_size.zxy*half_size.zxy)/3.;
+}
+
+// A regular graph of hardening axial springs with damped shear links.
+// Node values are shortening, speed, plastic shortening, work in joules.
+void panel_step(inout float load[MAX_NODES]) {
+    vec4 material=cfg[8], shear=cfg[9];
+    int columns=int(cfg[6].x), total=panel_count();
+    for(int i=0;i<total;i++) {
+        int k=NODE_SLOT+i;
+        vec4 n=rig[k];
+        vec2 delta=vec2(0.);
+        if(i>=columns) delta+=rig[k-columns].xy-n.xy;
+        if(i+columns<total) delta+=rig[k+columns].xy-n.xy;
+        if(i%columns>0) delta+=rig[k-1].xy-n.xy;
+        if(i%columns+1<columns) delta+=rig[k+1].xy-n.xy;
+        float resistance=material.x*(n.x-n.z)+material.y*n.y;
+        load[i]+=DT*(dot(delta,shear.xy)-resistance);
+    }
+    for(int i=0;i<total;i++) {
+        vec4 n=rig[NODE_SLOT+i];
+        n.y+=load[i]/shear.z;
+        n.x+=DT*n.y;
+        if(n.x<0. || n.x>shear.w) {
+            n.x=clamp(n.x,0.,shear.w);
+            n.y=0.;
+        }
+        float limit=material.z+material.w*n.z;
+        float dp=max(0.,(material.x*(n.x-n.z)-limit)/(material.x+material.w));
+        n.w+=(limit+.5*material.w*dp)*dp;
+        n.z+=dp;
+        rig[NODE_SLOT+i]=n;
+    }
+}
+
+void free_part(int index,inout vec3 reaction,inout vec3 moment) {
+    int b=PART_SLOT+index*4;
+    vec3 size=cfg[49+index*4].xyz;
+    vec3 inertia=box_inertia(size);
+    vec3 p=rig[b].xyz;
+    vec3 v=rig[b+2].xyz+DT*gravity;
+    vec3 spin=rig[b+3].xyz;
+    uint item=count()+1u+uint(index);
+    vec3 j=external_impulse(item), t=external_torque(item);
+    uint base=count()*uint(index+1);
+    for(uint i=0u;i<count();i++) {
+        Reaction hit=hits[base+i];
+        j+=hit.impulse.xyz;
+        t+=cross(hit.point.xyz,hit.impulse.xyz);
+    }
+    float mass=rig[b+2].w;
+    // A released part can be trapped between the carrier and debris.
+    // Project its support radius onto the closest moving surface normal.
+    vec4 body=rig[1];
+    vec3 local=rotate3(conj(body),p-rig[0].xyz)+cfg[0].xyz;
+    float reach=length(size);
+    if(all(greaterThan(local,cfg[2].xyz-reach)) && all(lessThan(local,cfg[3].xyz+reach))) {
+        vec3 out_dir;
+        float retreat;
+        float gap=compound_sdf(local,out_dir,retreat);
+        vec3 n=rotate3(body,out_dir);
+        vec3 axis=rotate3(conj(rig[b+1]),n);
+        float radius=dot(abs(axis),size);
+        if(gap<radius) {
+            vec3 v_body=rig[2].xyz+cross(rig[3].xyz,p-rig[0].xyz)-rotate3(body,vec3(retreat,0.,0.));
+            float bias=min(3.,.12*(radius-gap)/DT);
+            vec3 push=n*mass*.56*max(0.,bias-dot(n,v-v_body));
+            j+=push;
+            reaction-=push;
+            moment-=cross(p-rig[0].xyz,push);
+        }
+    }
+    v+=j/mass;
+    vec4 old=rig[b+1];
+    vec3 momentum=rotate3(old,rotate3(conj(old),spin)*inertia)+t/mass;
+    spin=rotate3(old,rotate3(conj(old),momentum)/inertia);
+    vec4 half_q=integrate(old,.5*spin);
+    vec4 q=integrate(old,rotate3(half_q,rotate3(conj(half_q),momentum)/inertia));
+    spin=rotate3(q,rotate3(conj(q),momentum)/inertia);
+    p+=DT*v;
+    vec3 up=rotate3(conj(q),vec3(0.,1.,0.));
+    vec3 corner=-sign(up)*size;
+    float penetration=-p.y-dot(up,corner);
+    if(penetration>0.) {
+        p.y+=penetration;
+        vec3 r=rotate3(q,corner);
+        vec3 slip=v+cross(spin,r);
+        vec3 lateral=vec3(slip.x,0.,slip.z);
+        float speed=length(lateral);
+        vec3 tangent=lateral/max(speed,1e-6);
+        vec3 normal_arm=rotate3(conj(q),cross(r,vec3(0.,1.,0.)));
+        float jn=1.15*max(-slip.y,0.)/(1.+dot(normal_arm,normal_arm/inertia));
+        vec3 friction_arm=rotate3(conj(q),cross(r,tangent));
+        float jt=min(.58*jn,speed/(1.+dot(friction_arm,friction_arm/inertia)));
+        vec3 impulse=vec3(0.,jn,0.)-jt*tangent;
+        v+=impulse;
+        spin+=rotate3(q,rotate3(conj(q),cross(r,impulse))/inertia);
+        spin*=.97;
+    }
+    rig[b].xyz=p;
+    rig[b+1]=q;
+    rig[b+2].xyz=v;
+    rig[b+3].xyz=spin;
+}
+
+// Principal body ground support through the corners of the extrusion.
+// This also handles free boxes with no rolling contact patches.
+void profile_ground(vec3 centre,vec4 q,vec3 v,vec3 omega,float mass,inout vec3 j,inout vec3 torque) {
+    vec3 inv=1./cfg[4].xyz;
+    vec3 force=vec3(0.), moment=vec3(0.);
+    int contacts=0;
+    for(int i=0;i<int(cfg[1].x);i++) {
+        float width=profile_width(cfg[16+i].y);
+        for(int side=-1;side<=1;side+=2) {
+            float z=width*float(side);
+            vec3 r=rotate3(q,vec3(profile_point(i,z),z)-cfg[0].xyz);
+            float penetration=-centre.y-r.y;
+            if(penetration<=0.) continue;
+            vec3 u=v+cross(omega,r);
+            vec3 arm=rotate3(conj(q),cross(r,vec3(0.,1.,0.)));
+            float normal=mass*max(0.,min(2.,.16*penetration/DT)-u.y)/(1.+dot(arm,inv*arm));
+            vec3 slip=vec3(u.x,0.,u.z);
+            vec3 f=vec3(0.,normal,0.)-slip*min(.25*mass,cfg[0].w*normal/max(length(slip),1e-6));
+            force+=f;
+            moment+=cross(r,f);
+            contacts++;
+        }
+    }
+    float scale=1./max(1.,.5*float(contacts));
+    j+=scale*force;
+    torque+=scale*moment;
+}
+
+void compound_step() {
+    vec3 centre=rig[0].xyz;
+    float m=rig[0].w;
+    vec4 q=rig[1];
+    vec3 v=rig[2].xyz, omega=rig[3].xyz;
+    vec3 forward=rotate3(q,vec3(1.,0.,0.));
+    vec3 j=external_impulse(count()), torque=external_torque(count());
+    float load[MAX_NODES];
+    float compressed=0.;
+    uint base=count()+1u+uint(cfg[1].z);
+    for(int i=0;i<panel_count();i++) {
+        load[i]=external_impulse(base+uint(i)).x;
+        compressed+=max(0.,load[i]);
+    }
+    if(rig[3].w==0. && (length(j)>.1 || compressed>.1)) rig[3].w=float(tick());
+    vec4 readings[MAX_SENSORS];
+    int sensors=int(cfg[1].w);
+    for(int i=0;i<sensors;i++) readings[i]=vec4(0.);
+    for(uint i=0u;i<count();i++) {
+        vec4 hit=hits[i].impulse;
+        float j2=dot(hit.xyz,hit.xyz);
+        if(j2<1.e-12) continue;
+        vec3 arm=hits[i].point.xyz-centre;
+        vec3 p=rotate3(conj(q),arm)+cfg[0].xyz;
+        j+=hit.xyz;
+        torque+=cross(arm,hit.xyz);
+        if(rig[3].w==0.) rig[3].w=float(tick());
+        if(hit.w>0.) {
+            ivec4 index;
+            vec4 shape=panel_weights(p,index);
+            vec4 f=-dot(hit.xyz,forward)*shape;
+            for(int k=0;k<4;k++) load[index[k]]+=f[k];
+        }
+        for(int k=0;k<sensors;k++) {
+            vec4 low=cfg[32+2*k], high=cfg[33+2*k];
+            float threshold=max(readings[k].w,low.w);
+            if(j2>threshold*threshold && all(greaterThanEqual(p,low.xyz)) && all(lessThan(p,high.xyz)))
+                readings[k]=vec4(p,sqrt(j2));
+        }
+    }
+    for(int k=0;k<sensors;k++) if(rig[SENSOR_SLOT+k].w==0.) rig[SENSOR_SLOT+k]=readings[k];
+    if(rig[3].w>0. && panel_count()>0) panel_step(load);
+
+    // A mounting point follows local strain until its fastener fails.
+    // Spend a bounded share of the stored work on release and apply recoil.
+    for(int i=0;i<int(cfg[1].z);i++) {
+        int b=PART_SLOT+4*i;
+        if(rig[b].w>0.) {
+            free_part(i,j,torque);
+            continue;
+        }
+        int k=48+4*i;
+        vec4 mount=panel_state(cfg[k].xyz);
+        if(mount.z<cfg[k].w) continue;
+        float mass=cfg[k+1].w;
+        vec3 arm=rotate3(q,cfg[k].xyz-vec3(mount.x,0.,0.)-cfg[0].xyz);
+        vec3 inertia=box_inertia(cfg[k+1].xyz);
+        vec3 spin=cfg[k+3].xyz;
+        float budget=2.*cfg[k+2].w*mount.w/mass;
+        float rotation=dot(spin,spin*inertia);
+        spin*=min(1.,sqrt(budget/max(1.e-8,rotation)));
+        vec3 kick=rotate3(q,cfg[k+2].xyz)*sqrt(max(0.,budget-rotation));
+        vec3 relative=cross(omega,arm)+kick-forward*mount.y;
+        rig[b]=vec4(centre+arm,float(tick()));
+        rig[b+1]=q;
+        rig[b+2]=vec4(v+relative,mass);
+        rig[b+3]=vec4(omega+rotate3(q,spin),0.);
+        m-=mass;
+        j-=mass*relative;
+        torque-=mass*(cross(arm,relative)+rotate3(q,spin*inertia));
+    }
+
+    vec3 tangent=vec3(forward.x,0.,forward.z);
+    tangent/=max(.001,length(tangent));
+    vec3 lateral=vec3(-tangent.z,0.,tangent.x);
+    for(int i=0;i<int(cfg[1].y);i++) {
+        int k=80+5*i;
+        vec3 r=rotate3(q,cfg[k].xyz-cfg[0].xyz);
+        vec4 spring=cfg[k+2], limits=cfg[k+3], grip=cfg[k+4];
+        float compression=cfg[k].w-centre.y-r.y;
+        rig[4+i/4][i%4]=clamp(compression,-limits.x,limits.y);
+        if(compression< -limits.x) continue;
+        float heave=v.y+cross(omega,r).y;
+        float normal=max(0.,-gravity.y+spring.x*compression-spring.y*heave+spring.z*max(0.,compression-spring.w));
+        vec3 contact=vec3(r.x,-centre.y,r.z);
+        vec3 u=v+cross(omega,contact);
+        float brake=grip.w+(rig[3].w>0.?grip.y:0.);
+        vec3 demand=-lateral*(limits.z*dot(lateral,u))-tangent*clamp(limits.w*dot(tangent,u),-brake,brake);
+        vec3 friction=demand*min(1.,grip.x*normal/max(.001,length(demand)));
+        vec3 f=grip.z*m*DT*(friction+vec3(0.,normal,0.));
+        j+=f;
+        torque+=cross(contact,f);
+    }
+    profile_ground(centre,q,v,omega,m,j,torque);
+    v+=DT*gravity+j/m;
+    vec3 inertia=m*cfg[4].xyz;
+    vec3 w=rotate3(conj(q),omega);
+    w+=(rotate3(conj(q),torque)-DT*cross(w,inertia*w))/inertia;
+    omega=rotate3(q,w);
+    rig[0]=vec4(centre+DT*v,m);
+    rig[1]=integrate(q,omega);
+    rig[2].xyz=v;
+    rig[3].xyz=omega;
+    rig[DISTANCE_SLOT].x+=DT*dot(v,tangent);
+}

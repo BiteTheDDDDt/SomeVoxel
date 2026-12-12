@@ -9,6 +9,8 @@ uniform ivec4 corner_codes;
 uniform int batch_size;
 uniform float interpolation : hint_range(0,1) = 1.0;
 uniform vec3 stone_tint = vec3(0.36,0.28,0.24);
+uniform vec3 water_side = vec3(0.023,0.18,0.18);
+uniform vec3 water_top = vec3(0.055,0.285,0.235);
 uniform float course_height = 0.0;
 varying vec3 masonry_position;
 varying flat vec3 tint;
@@ -77,7 +79,7 @@ void vertex() {
     else if(material==2u) {
         float crest=0.5+0.5*sin(point.x*9.0+sin(point.z*5.0)+point.z*3.0);
         float top=step(0.7,NORMAL.y);
-        tint=mix(vec3(0.023,0.18,0.18),vec3(0.055,0.285,0.235),top*(0.55+0.35*crest));
+        tint=mix(water_side,water_top,top*(0.55+0.35*crest));
         finish=0.34;
     }
     else if(material==3u || material==8u) tint=stone_tint*shade;

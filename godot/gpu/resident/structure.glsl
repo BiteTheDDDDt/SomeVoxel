@@ -12,7 +12,7 @@ struct Body {
     vec4 v;       // linear velocity and first failed joint tick
     vec4 w;       // angular velocity and internal fracture tick
     vec4 extent;  // half extents and peak collision speed
-    vec4 rest;    // original centre and first vehicle contact tick
+    vec4 rest;    // original centre and first compound contact tick
 };
 struct Joint {
     vec4 ends;    // indices (negative B = foundation), material scale, internal flag or negative bed prestrain
@@ -33,7 +33,7 @@ layout(set=0,binding=6,std430) buffer Broad { uint masks[]; };
 layout(set=0,binding=7,std430) buffer Chips { Chip chips[]; };
 layout(push_constant,std430) uniform Parameters {
     uvec4 sizes; // bodies, joints, tick, emit poses
-    uvec4 pass;  // stage, masks per body
+    uvec4 pass;  // stage, masks per body, fixed-point units per N s
 } pc;
 uint tick() { return pc.sizes.z; }
 uint count() { return pc.sizes.x; }
@@ -43,7 +43,17 @@ vec4 qmul(vec4 a,vec4 b) {
 }
 vec3 rotate3(vec4 q,vec3 v) { return v+2.*cross(q.xyz,cross(q.xyz,v)+q.w*v); }
 vec4 integrate(vec4 q,vec3 w) { return normalize(q+.5*DT*qmul(vec4(w,0.),q)); }
-#include "vehicle.glslinc"
+// Coupling accumulates signed N s and N m s in fixed point once per
+// grid tick. The six rigid substeps each consume one sixth of this load.
+struct Load { ivec4 linear; ivec4 angular; };
+layout(set=0,binding=9,std430) readonly buffer External { Load loads[]; };
+vec3 external_impulse(uint i) { return vec3(loads[i].linear.xyz)*(1./(float(pc.pass.z)*6.)); }
+vec3 external_torque(uint i) { return vec3(loads[i].angular.xyz)*(1./(float(pc.pass.z)*6.)); }
+struct History { vec4 rule; vec4 slip; vec4 bend; };
+layout(set=0,binding=10,std430) buffer Plasticity { History memory[]; };
+layout(set=0,binding=11,std430) readonly buffer Surfaces { vec4 surface[]; };
+#include "compound_shape.glslinc"
+#include "compound.glslinc"
 #include "solid_contact.glslinc"
 
 // A corotating interface spring resists axial and tangential translation,
@@ -79,6 +89,29 @@ void joint_step(uint id) {
     vec3 rot=dq.xyz*(dq.w>=0.?2.:-2.);
     extension+=min(j.ends.w,0.);
     vec4 load=vec4(max(extension,0.),length(slip),length(rot),max(-extension,0.))/j.limits;
+    History h=memory[id];
+    if(h.rule.y>0.) {
+        // Store plastic offsets in the co-rotating material frame. Only
+        // elastic extension and curvature generate restoring forces.
+        vec3 set=rotate3(a.q,h.slip.xyz);
+        vec3 shape=rotate3(a.q,h.bend.xyz);
+        vec3 trans=slip+extension*n-set;
+        vec3 angle=rot-shape;
+        float normal=dot(trans,n);
+        vec4 elastic=vec4(max(normal,0.),length(trans-normal*n),length(angle),max(-normal,0.))/j.limits;
+        float yield=max(0.,1.-h.rule.x/max(1e-7,length(elastic)));
+        float step_distance=yield*(length(trans)/length(span)+length(angle));
+        float flow=yield*min(1.,max(0.,h.rule.y-h.slip.w)/max(step_distance,1e-7));
+        h.slip.xyz+=rotate3(conj(a.q),flow*trans);
+        h.bend.xyz+=rotate3(conj(a.q),flow*angle);
+        h.slip.w+=flow*(length(trans)/length(span)+length(angle));
+        h.bend.w+=flow*j.ends.z*(335000.*dot(trans,trans)+285000.*normal*normal+6900.*dot(angle,angle));
+        memory[id]=h;
+        extension=normal*(1.-flow);
+        slip=(trans-normal*n)*(1.-flow);
+        rot=angle*(1.-flow);
+        load=elastic*(1.-flow);
+    }
     j.peaks=max(j.peaks,load);
     // Microcracks left by a sharp contact reduce the adjacent mortar's
     // remaining strength. Failure still requires a loaded interface.
@@ -126,7 +159,7 @@ float noise01(uint a) {
 // The parent retains the remaining mass and recoils against their release.
 void spall(uint i,inout Body b,float closing,vec3 normal) {
     bool split=b.w.w==float(tick());
-    bool shed=(split || closing>10.+12.*noise01(i+712u)) && chips[3u*i].p.w==0.;
+    bool shed=surface[i].y>0. && (split || closing>10.+12.*noise01(i+712u)) && chips[3u*i].p.w==0.;
     vec3 recoil=vec3(0.);
     float share=0.;
     for(uint s=0u;s<3u;s++) {
@@ -173,7 +206,7 @@ void spall(uint i,inout Body b,float closing,vec3 normal) {
 
 void body_step(uint i) {
     Body a=src[i];
-    vec3 impulse=vec3(0.), torque=vec3(0.);
+    vec3 impulse=external_impulse(i), torque=external_torque(i);
     bool anchored=false;
     uint live[6];
     int kept=0;
@@ -201,9 +234,8 @@ void body_step(uint i) {
     float closing=0.;
     vec3 normal=vec3(0.);
     hits[i]=Reaction(vec4(0.),vec4(0.));
-    if(car[0].w>0.) vehicle_contact(i,a,impulse,torque,closing,normal);
-    if(car[0].w>0.) lamp_contact(i,a,impulse,torque);
-    if(!anchored) ground_contact(a,impulse,torque,closing,normal);
+    if(rig[0].w>0.) compound_contact(i,a,impulse,torque,closing,normal);
+    if(!anchored) ground_contact(a,surface[i].x,impulse,torque,closing,normal);
     for(uint tile=0u;tile<pc.pass.y;tile++) {
         uint mask=masks[tile*count()+i];
         while(mask!=0u) {
@@ -211,7 +243,7 @@ void body_step(uint i) {
             mask&=mask-1u;
             bool linked=false;
             for(int t=0;t<kept;t++) if(live[t]==j) linked=true;
-            if(!linked) mutual_contact(src[min(i,j)],src[max(i,j)],j<i,impulse,torque,closing,normal);
+            if(!linked) mutual_contact(src[min(i,j)],src[max(i,j)],j<i,min(surface[i].x,surface[j].x),impulse,torque,closing,normal);
         }
     }
     a.extent.w=max(a.extent.w,closing);
@@ -239,5 +271,5 @@ void main() {
         if(i<count()*pc.pass.y) candidates(i);
     } else if(pc.pass.x==1u) {
         if(i<count()) body_step(i);
-    } else if(i==0u && car[0].w>0.) vehicle_step();
+    } else if(i==0u && rig[0].w>0.) compound_step();
 }

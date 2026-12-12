@@ -1,14 +1,16 @@
 extends Node
 ## GPU rigid-voxel solver. Batched steps keep contacts, fracture, chips and
-## chassis state on the render device. Each published packet belongs to a
-## single substep, including both sides of all vehicle contacts.
+## compound state on the render device. Each published packet belongs to a
+## single substep, including both sides of all compound contacts.
 
 signal state_updated(data: Dictionary)
 const Assembly = preload("solid_assembly.gd")
 const SOURCE = preload("structure.glsl")
 const HZ := 720
 const MAX_BODIES := 4096
-const HEADER := 48*4
+const HEADER := Assembly.Compound.WORDS
+const LOAD_COUNT := 1+8+32
+const DIAGNOSTICS := 16
 var operational := false
 var last_error := ""
 var tick := 0
@@ -23,8 +25,10 @@ class DeviceWork extends RefCounted:
 	var buffers: Array[RID]=[]
 	var error := ""
 	var bodies := 0
+	var parts := 0
 	var links := 0
 	var tiles := 0
+	var impulse_scale:=4096
 	var time := 0
 	var feedback: Callable
 	var pending := 0
@@ -56,16 +60,25 @@ class DeviceWork extends RefCounted:
 		links=seed.links.size()/Assembly.LINK
 		tiles=ceili(bodies/32.)
 		var ranges:=seed.adjacency().to_byte_array()
-		storage(bodies*96,seed.bodies.to_byte_array())
-		storage(bodies*96)
+		# A carrier alone still binds both pose sets. Reserve a single
+		# element for each empty descriptor without changing the logical
+		# count, collider IDs, exchange offset or published packet size.
+		var slots:=maxi(1,bodies)
+		storage(slots*96,seed.bodies.to_byte_array())
+		storage(slots*96)
 		storage(maxi(1,links)*80,seed.links.to_byte_array())
 		storage(ranges.size(),ranges)
-		storage(bodies*3*32)
-		storage((HEADER+48*bodies)*4)
-		storage(bodies*tiles*4)
-		storage(bodies*3*64)
+		parts=seed.compound.part_count
+		storage(maxi(1,bodies*(1+parts))*32)
+		storage((HEADER+48*bodies+DIAGNOSTICS)*4)
+		storage(maxi(1,bodies*tiles)*4)
+		storage(slots*3*64)
+		storage(HEADER*4,seed.compound.config.to_byte_array())
+		storage((bodies+LOAD_COUNT)*32)
+		storage(maxi(1,links)*48,seed.constitutive.to_byte_array())
+		storage(slots*16,seed.surfaces.to_byte_array())
 		if not error.is_empty(): return
-		rd.buffer_update(buffers[5],0,HEADER*4,seed.vehicle.to_byte_array())
+		rd.buffer_update(buffers[5],0,HEADER*4,seed.compound.state.to_byte_array())
 		for parity in 2:
 			var inputs:Array[RDUniform]=[]
 			for i in buffers.size():
@@ -80,17 +93,18 @@ class DeviceWork extends RefCounted:
 				return
 			sets.append(group)
 
-	func advance(steps:int,publish:bool) -> void:
+	func advance(steps:int,publish:bool,emit:=true) -> void:
 		var list:=rd.compute_list_begin()
 		rd.compute_list_bind_compute_pipeline(list,pipeline)
 		var groups:=PackedInt32Array([ceili(maxi(links,bodies*tiles)/64.),ceili(bodies/64.),1])
-		var params:=PackedInt32Array([bodies,links,0,0,0,tiles,0,0])
+		var params:=PackedInt32Array([bodies,links,0,0,0,tiles,impulse_scale,0])
 		for i in steps:
 			rd.compute_list_bind_uniform_set(list,sets[time&1],0)
 			time+=1
 			params[2]=time
-			params[3]=int(i==steps-1)
+			params[3]=int(emit and i==steps-1)
 			for phase in 3:
+				if groups[phase]==0: continue
 				params[4]=phase
 				rd.compute_list_set_push_constant(list,params.to_byte_array(),32)
 				rd.compute_list_dispatch(list,groups[phase],1,1)
@@ -102,7 +116,9 @@ class DeviceWork extends RefCounted:
 	func decode(bytes:PackedByteArray,stamp:int) -> Dictionary:
 		var f:=bytes.to_float32_array()
 		var end:=HEADER+bodies*Assembly.STRIDE
-		return {"tick":stamp,"car":f.slice(0,HEADER),"bodies":f.slice(HEADER,end),"spalls":f.slice(end)}
+		var tail:=HEADER+48*bodies
+		return {"tick":stamp,"rig":f.slice(0,HEADER),"bodies":f.slice(HEADER,end),
+			"spalls":f.slice(end,tail),"exchange":bytes.slice(tail*4).to_int32_array()}
 
 	func _receive(bytes:PackedByteArray,stamp:int) -> void:
 		pending-=1
@@ -110,10 +126,11 @@ class DeviceWork extends RefCounted:
 
 	func inspect(full:bool) -> void:
 		snapshot=decode(rd.buffer_get_data(buffers[5]),time)
-		if time==0: snapshot.bodies=rd.buffer_get_data(buffers[0]).to_float32_array()
+		if time==0 and bodies>0: snapshot.bodies=rd.buffer_get_data(buffers[0]).to_float32_array()
 		if full:
 			snapshot.links=rd.buffer_get_data(buffers[2]).to_float32_array().slice(0,links*Assembly.LINK)
-			snapshot.chips=rd.buffer_get_data(buffers[7]).to_float32_array()
+			snapshot.plasticity=rd.buffer_get_data(buffers[10]).to_float32_array().slice(0,links*12)
+			snapshot.chips=rd.buffer_get_data(buffers[7]).to_float32_array() if bodies>0 else PackedFloat32Array()
 
 	func close() -> void:
 		closed=true
@@ -122,12 +139,43 @@ class DeviceWork extends RefCounted:
 		for rid in sets+buffers+[pipeline,shader]:
 			if rid.is_valid(): rd.free_rid(rid)
 
+## Sample two consecutive packets for display. Never blend IDs, event
+## stamps, inverse masses or topology. A newly born chip has no prior pose.
+static func _blend_pose(a:PackedFloat32Array,b:PackedFloat32Array,i:int,t:float) -> void:
+	if a[i+3]<=0. or b[i+3]<=0.: return
+	for k in range(i,i+3): b[k]=lerpf(a[k],b[k],t)
+	var from:=Quaternion(a[i+4],a[i+5],a[i+6],a[i+7]).normalized()
+	var to:=Quaternion(b[i+4],b[i+5],b[i+6],b[i+7]).normalized()
+	var rot:=from.slerp(to,t)
+	b[i+4]=rot.x
+	b[i+5]=rot.y
+	b[i+6]=rot.z
+	b[i+7]=rot.w
+
+static func sample(previous:Dictionary,current:Dictionary,fraction:float) -> Dictionary:
+	if previous.is_empty() or fraction>=1. or previous.bodies.size()!=current.bodies.size(): return current
+	var t:=clampf(fraction,0.,1.)
+	var rig:PackedFloat32Array=current.rig.duplicate()
+	var old:PackedFloat32Array=previous.rig
+	_blend_pose(old,rig,0,t)
+	for k in range(Assembly.Compound.SUPPORT,Assembly.Compound.NODE): rig[k]=lerpf(old[k],rig[k],t)
+	for k in range(Assembly.Compound.NODE,Assembly.Compound.PART,4): rig[k]=lerpf(old[k],rig[k],t)
+	for k in range(Assembly.Compound.PART,Assembly.Compound.SENSOR,16): _blend_pose(old,rig,k,t)
+	var dist:=Assembly.Compound.DISTANCE
+	rig[dist]=lerpf(old[dist],rig[dist],t)
+	var bodies:PackedFloat32Array=current.bodies.duplicate()
+	for i in range(0,bodies.size(),Assembly.STRIDE): _blend_pose(previous.bodies,bodies,i,t)
+	var spalls:PackedFloat32Array=current.spalls.duplicate()
+	for i in range(0,mini(previous.spalls.size(),spalls.size()),8):
+		if spalls[i+3]>0.: _blend_pose(previous.spalls,spalls,i,t)
+	return {"rig":rig,"bodies":bodies,"spalls":spalls,"tick":lerpf(previous.tick,current.tick,t)}
+
 func initialize(seed:Assembly) -> bool:
 	shutdown()
 	last_error=""
 	tick=0
-	if seed==null or not seed.valid_layout() or seed.bodies.is_empty() or seed.bodies.size()>MAX_BODIES*Assembly.STRIDE:
-		last_error="Expected a valid assembly of 1 to %d rigid voxels."%MAX_BODIES
+	if seed==null or not seed.valid_layout() or seed.bodies.size()>MAX_BODIES*Assembly.STRIDE:
+		last_error="Expected a valid compound or rigid voxels (maximum %d)."%MAX_BODIES
 		return false
 	_work=DeviceWork.new()
 	_work.feedback=_accept.bind(_epoch)

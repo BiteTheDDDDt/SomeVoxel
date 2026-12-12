@@ -6,6 +6,7 @@ const CONTACT = preload("solver.glsl")
 const SEED = preload("seed_layout.glsl")
 const SeedLayout = preload("seed_layout.gd")
 const PagedGrid = preload("resident_grid.gd")
+const GridExchange = preload("grid_exchange.gd")
 const Readback = preload("readback.gd")
 const PACK = preload("pack.glsl")
 const PARTICLES = preload("particles.gdshader")
@@ -71,6 +72,7 @@ class DeviceWork extends RefCounted:
 	var elements := ELEMENTS.new()
 	var hydraulics := HYDRAULICS.new()
 	var stone_support := STONE_SUPPORT.new()
+	var coupling: GridExchange
 	var impactor: LinearImpact
 	var floor_surface: RefCounted
 	var floor_layers := 0
@@ -287,7 +289,12 @@ class DeviceWork extends RefCounted:
 		if not interaction.prepare(rd,shared,shape,pitch,maximum,elements.motion_pages(),boxes):
 			error="GPU material interaction setup failed. " + str(interaction.error)
 			return
-		if not readback.prepare(rd,shape,shared,interaction.feedback,elements.feedback_buffer(),visible_count):
+		if seed.has("structure"):
+			coupling=GridExchange.new()
+			if not coupling.prepare(rd,shape,pitch,maximum,shared,interaction,elements.motion_pages(),seed):
+				error="GPU structure exchange setup failed. "+coupling.error
+				return
+		if not readback.prepare(rd,shape,shared,interaction.feedback,elements.feedback_buffer(),visible_count,coupling):
 			error="GPU state transfer setup failed."
 			return
 		max_readbacks=rd.get_frame_delay()+1
@@ -406,7 +413,7 @@ class DeviceWork extends RefCounted:
 			interaction.water_end = maximum
 		# The dense path has no GPU worklist reset. A held form can crack a
 		# wall before launch, including a form made of water.
-		if impactor or int(cmd.get("form_style",0)) != 0:
+		if impactor or coupling or int(cmd.get("form_style",0)) != 0:
 			contact_groups=groups
 		if cmd.get("action", "") in ["impact", "launch", "launch_form", "earth_wave"]:
 			contact_groups = groups
@@ -448,10 +455,15 @@ class DeviceWork extends RefCounted:
 						constants.encode_s32(12,phase)
 						rd.compute_list_add_barrier(list)
 						dispatch(list,constants,solve_groups)
-			if step_index+1==steps:
+			var last:=step_index+1==steps
+			if coupling:
+				rd.compute_list_add_barrier(list)
+				coupling.exchange(list,last)
+			if last:
 				rd.compute_list_add_barrier(list)
 				pack(list)
 			rd.compute_list_end()
+			if coupling: coupling.advance(last)
 		if floor_surface: floor_surface.update()
 		# Limit outstanding callbacks to the frame ring. The next frame can
 		# submit a newer pose without waiting for the previous one to arrive.
@@ -461,7 +473,10 @@ class DeviceWork extends RefCounted:
 	func _on_reply(bytes: PackedByteArray, stamp: int) -> void:
 		pending_readbacks -= 1
 		if closed or bytes.size() < Readback.HEADER_BYTES: return
-		feedback.call_deferred(decode_state(bytes, stamp))
+		var data:=decode_state(bytes,stamp)
+		if coupling:
+			data.structure=coupling.work.decode(bytes.slice(Readback.HEADER_BYTES),stamp*GridExchange.GRID_RATIO)
+		feedback.call_deferred(data)
 
 	func decode_state(bytes: PackedByteArray, stamp: int) -> Dictionary:
 		var data := INTERACTIONS.decode(bytes)
@@ -517,6 +532,9 @@ class DeviceWork extends RefCounted:
 	func inspect(probes: PackedInt32Array) -> void:
 		var bytes := readback.snapshot(probes)
 		snapshot = decode_state(bytes, tick_id)
+		if coupling:
+			coupling.work.inspect(false)
+			snapshot.structure=coupling.work.snapshot
 		snapshot["capacity"]=maximum
 		snapshot["occupancy_bytes"] = paged.storage_bytes if paged else (PagedGrid.floor_storage_words(shape.x*shape.y*shape.z,shape) if floor_surface else shape.x*shape.y*shape.z)*4
 		if paged:
@@ -597,6 +615,7 @@ class DeviceWork extends RefCounted:
 		if draw_command.is_valid() and sets.size()>1 and rd.uniform_set_is_valid(sets[1]):
 			rd.free_rid(draw_command)
 		readback.release()
+		if coupling: coupling.release()
 		if paged: paged.release()
 		if floor_surface: floor_surface.release()
 		mixed.release()
@@ -614,6 +633,9 @@ class DeviceWork extends RefCounted:
 func initialize(grid: Vector3i, pitch: float, count: int, seed: Dictionary) -> bool:
 	shutdown()
 	last_error=""
+	if seed.has("structure") and not GridExchange.valid(seed):
+		last_error="Invalid resident structure, origin or coupling coefficients."
+		return false
 	var pos: PackedInt32Array=seed.get("positions",PackedInt32Array())
 	var kinds: PackedInt32Array=seed.get("kinds",PackedInt32Array())
 	var terrain: PackedInt32Array=seed.get("static_cells",PackedInt32Array())
@@ -723,6 +745,11 @@ func set_step_fraction(fraction: float) -> void:
 	if operational:
 		_material.set_shader_parameter("interpolation",clampf(fraction,0.,1.))
 
+func set_water_tint(side:Color,top:Color) -> void:
+	if not operational: return
+	_material.set_shader_parameter("water_side",Vector3(side.r,side.g,side.b))
+	_material.set_shader_parameter("water_top",Vector3(top.r,top.g,top.b))
+
 ## Use for small scenes with no camera culling, so the light can see all
 ## exposed faces. A positive course height enables a running bond pattern.
 func set_masonry(color: Color, course_height: float, cast_shadows := true) -> void:
@@ -789,6 +816,15 @@ func debug_snapshot(probes: PackedInt32Array=PackedInt32Array()) -> Dictionary:
 	var result := latest_state.duplicate()
 	result.merge(_work.snapshot,true)
 	return result
+
+## Full joint, chip and plasticity state. Ordinary frames carry both
+## domains together through state_updated and require no extra readback.
+func debug_structure(full:=true) -> Dictionary:
+	if not operational or not _work.coupling: return {}
+	var solids:=_work.coupling.work
+	RenderingServer.call_on_render_thread(solids.inspect.bind(full))
+	RenderingServer.force_sync()
+	return solids.snapshot
 
 func export_state() -> Dictionary:
 	if not operational: return {"error":last_error}
