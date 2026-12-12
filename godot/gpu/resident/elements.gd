@@ -230,6 +230,20 @@ static func moves_water(commands: Dictionary) -> bool:
 	return commands.get("field_active", false) and ((int(commands.get("pull_mask", 0)) & Pull.WATER) != 0 or
 			not vector(commands, "wind_direction", Vector3.ZERO).is_zero_approx())
 
+# A sealed, pure-water region can address the original ID interval
+# directly. No conversion or global page scan is needed for its motion.
+func move_water(first:int,end:int,tick:int,dt:float) -> void:
+	if end<=first: return
+	var push:=PackedInt32Array([dimensions.x,dimensions.y,dimensions.z,25,tick,first,0,end]).to_byte_array()
+	push.resize(128)
+	push.encode_float(76,cell_size)
+	push.encode_float(92,dt)
+	var list:=device.compute_list_begin()
+	device.compute_list_bind_compute_pipeline(list,pipeline)
+	device.compute_list_bind_uniform_set(list,uniform_set,0)
+	dispatch_items(list,push,25,end-first)
+	device.compute_list_end()
+
 func dispatch(commands: Dictionary, tick: int, dt: float) -> void:
 	var focus := vector(commands, "field_point", Vector3.INF)
 	var active := bool(commands.get("field_active", false)) and focus.is_finite()

@@ -169,6 +169,32 @@ class DeviceWork extends RefCounted:
 			snapshot.plasticity=rd.buffer_get_data(buffers[10]).to_float32_array().slice(0,links*12)
 			snapshot.chips=rd.buffer_get_data(buffers[7]).to_float32_array() if bodies>0 else PackedFloat32Array()
 
+	# Change the principal pose at a submission boundary. Do not reseed
+	# materials, weld detached parts, or discard any accumulated strains.
+	func _place(pos:Vector3,q:Quaternion) -> void:
+		var f:=rd.buffer_get_data(buffers[5],0,HEADER*4).to_float32_array()
+		snapshot={}
+		if f.size()!=HEADER or f[3]<=0.: return
+		for i in 3: f[i]=pos[i]
+		f[4]=q.x
+		f[5]=q.y
+		f[6]=q.z
+		f[7]=q.w
+		for i in range(8,Assembly.Compound.NODE):
+			if i!=15: f[i]=0.
+		var start:=Assembly.Compound.PATCH
+		var end:=start+4*Assembly.Compound.MAX_SUPPORTS
+		for i in range(start,end): f[i]=0.
+		rd.buffer_update(buffers[5],0,Assembly.Compound.NODE*4,f.slice(0,Assembly.Compound.NODE).to_byte_array())
+		rd.buffer_update(buffers[5],start*4,(end-start)*4,f.slice(start,end).to_byte_array())
+		snapshot={"rig":f,"tick":time}
+
+	func place(pos:Vector3,q:Quaternion) -> Dictionary:
+		if not pos.is_finite() or not q.is_normalized(): return {}
+		RenderingServer.call_on_render_thread(_place.bind(pos,q))
+		RenderingServer.force_sync()
+		return snapshot
+
 	func close() -> void:
 		closed=true
 
@@ -241,6 +267,10 @@ func step(steps:int,publish:=true,controls:=PackedVector3Array(),
 
 func _accept(data:Dictionary,epoch:int) -> void:
 	if operational and epoch==_epoch: state_updated.emit(data)
+
+## The returned stamp supersedes all earlier asynchronous pose packets.
+func place_compound(center_world:Vector3,q:Quaternion) -> Dictionary:
+	return _work.place(center_world,q) if operational else {}
 
 func debug_snapshot(full:=false) -> Dictionary:
 	if not operational: return {"error":last_error}

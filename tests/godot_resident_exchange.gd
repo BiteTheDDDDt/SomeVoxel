@@ -221,6 +221,101 @@ func region_roller(kind:int) -> void:
 		"Material and roller did not exchange momentum in the second region")
 	check((packet.rig[Compound.PATCH+2]>.06)==(kind==2),"Wet contact did not follow the actual material")
 
+func region_activation() -> void:
+	# Every boundary cuts through a workgroup. Repeating each material
+	# distinguishes a slab mask from a material mask or one broad ID span.
+	const SHAPE:=Vector3i(512,1024,512)
+	const COUNT:=131073
+	var ends:=PackedInt32Array([32765,65539,98299,COUNT])
+	var origins:=PackedVector3Array()
+	var columns:=PackedInt32Array()
+	var positions:=PackedInt32Array()
+	var kinds:=PackedInt32Array()
+	var velocities:=PackedFloat32Array()
+	columns.resize(SHAPE.x*SHAPE.z)
+	columns.fill(1)
+	positions.resize(COUNT)
+	kinds.resize(COUNT)
+	velocities.resize(COUNT*3)
+	var first:=0
+	for r in ends.size():
+		origins.append(Vector3(64.*r,0.,0.))
+		var z:=r*(SHAPE.z/ends.size())
+		if r>0:
+			for x in SHAPE.x: columns[x+(z-1)*SHAPE.x]=SHAPE.y
+		for id in range(first,ends[r]):
+			var i:=id-first
+			positions[id]=32+i%384+SHAPE.x*(z+16+i/384+SHAPE.z*104)
+			kinds[id]=1+r%2
+			velocities[3*id+1]=-3.
+		first=ends[r]
+	# This box rises through the first sleeping water sheet and clears it
+	# before activation. A gather ignoring the mask would give it a kick.
+	var a:=Assembly.new()
+	a.add_voxel(origins[1]+Vector3(3.25,10.27,1.65),.2,11.,Vector3(0.,6.,0.))
+	var small:={"regions":origins,"floor_columns":columns,"structure":a,"region_ends":PackedInt32Array([1,2,3,4]),
+		"positions":PackedInt32Array([positions[0],positions[ends[0]],positions[ends[1]],positions[ends[2]]]),
+		"kinds":PackedInt32Array([1,2,1,2])}
+	check(not world.initialize(SHAPE,.1,4,small),"Accepted region scheduling below the worklist threshold")
+	var seed:={"regions":origins,"floor_columns":columns,"structure":a,
+		"positions":positions,"kinds":kinds,"velocities":velocities}
+	for bad in [[32765,65539,COUNT],[0,65539,98299,COUNT],[32765,32765,98299,COUNT],
+			[32765,65539,65538,COUNT],[32765,65539,98299,COUNT-1],[32765,65539,98299,COUNT+1]]:
+		seed.region_ends=PackedInt32Array(bad)
+		check(not world.initialize(SHAPE,.1,COUNT,seed),"Accepted invalid region ends %s"%str(bad))
+	seed.region_ends=ends
+	var wrong:=positions.duplicate()
+	wrong[0]=positions[ends[1]]
+	wrong[ends[1]]=positions[0]
+	seed.positions=wrong
+	check(not world.initialize(SHAPE,.1,COUNT,seed),"Accepted swapped IDs in same-material slabs")
+	seed.positions=positions
+	var mixed:=kinds.duplicate()
+	mixed[ends[0]-1]=2
+	seed.kinds=mixed
+	check(not world.initialize(SHAPE,.1,COUNT,seed),"Accepted mixed materials in a region")
+	for i in ends[0]: mixed[i]=3
+	seed.kinds=mixed
+	check(not world.initialize(SHAPE,.1,COUNT,seed),"Accepted a region containing only stone")
+	seed.kinds=kinds
+	if not world.initialize(SHAPE,.1,COUNT,seed):
+		check(false,world.last_error)
+		return
+	var before:=world.export_state()
+	var height:float=a.bodies[1]
+	for mask:int in [9,0,2,4,9,-1]:
+		world.step(6,{} if mask<0 else {"active_regions":mask},Vector3.ZERO,false)
+		var after:=world.export_state()
+		var label:="Region mask %d at tick %d: "%[mask,world.tick]
+		check(after.kinds==kinds and not after.occupancy_exhausted,label+"inventory or page failure")
+		var probes:=PackedInt32Array()
+		var expected:=PackedInt32Array()
+		first=0
+		for r in ends.size():
+			var end:=ends[r]
+			var active:=(mask & (1<<r))!=0
+			if not active:
+				check(before.positions.slice(first,end)==after.positions.slice(first,end) and
+					before.velocities.slice(first*3,end*3)==after.velocities.slice(first*3,end*3) and
+					before.travel.slice(first*3,end*3)==after.travel.slice(first*3,end*3),
+					label+"sleeping region %d changed"%r)
+			for id:int in [first,end-1]:
+				var old:int=before.positions[id]
+				var cell:int=after.positions[id]
+				if active:
+					check(cell<old and (old-cell)%(SHAPE.x*SHAPE.z)==0,label+"ID %d did not fall in its column"%id)
+					probes.append(old)
+					expected.append(0)
+				probes.append(cell)
+				expected.append(id+1)
+			first=end
+		var state:=world.debug_snapshot(probes)
+		check(state.probe_cells==expected,label+"lost, duplicated or aliased occupancy")
+		check(state.structure.tick==world.tick*6 and state.structure.bodies[1]>height and
+			state.structure.exchange[5]==0,label+"structure stalled or touched a sleeping region")
+		height=state.structure.bodies[1]
+		before=after
+
 func run() -> void:
 	root.add_child(world)
 	world.state_updated.connect(func(data:Dictionary): packets.append(data))
@@ -233,6 +328,7 @@ func run() -> void:
 	reverse_strike()
 	external_drive()
 	for k in [1,2]: region_roller(k)
+	region_activation()
 	world.shutdown()
 	if not failed: print("Verified two-way material contacts and isolated compound")
 	quit(int(failed))

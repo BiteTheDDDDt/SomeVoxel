@@ -13,7 +13,10 @@ var shader:=RID()
 var workspace:=RID()
 var bindings:=RID()
 var push:=PackedByteArray()
-var groups:=PackedInt32Array()
+var load_groups:=0
+var gather_groups:=0
+var id_capacity:=0
+var region_count:=1
 var error:=""
 var packet_bytes:=0
 
@@ -62,7 +65,9 @@ func prepare(rd:RenderingDevice,grid:Vector3i,pitch:float,capacity:int,shared:Ar
 	var medium:Vector4=seed.get("coupling",Vector4(1550.,1000.,2450.,5.))
 	var colliders:=work.bodies+1+work.parts
 	var slots:=work.bodies+Structure.LOAD_COUNT
-	var particles:=ceili(capacity/64.)
+	id_capacity=capacity
+	var regions:PackedVector3Array=seed.get("regions",PackedVector3Array())
+	region_count=maxi(1,regions.size())
 	# Split the much larger swept profile across independent workgroups.
 	var extra:=0
 	var config:PackedFloat32Array=seed.structure.compound.config
@@ -70,25 +75,56 @@ func prepare(rd:RenderingDevice,grid:Vector3i,pitch:float,capacity:int,shared:Ar
 		var size:=Vector3(config[12]-config[8],config[13]-config[9],config[14]-config[10])
 		size=size/pitch
 		extra=clampi(ceili(size.x*size.y*size.z/256.),0,4096)
-	groups=PackedInt32Array([maxi(particles,ceili(slots/64.)),colliders+extra,particles,particles,1])
+	load_groups=(slots+63)>>6
+	gather_groups=colliders+extra
 	var base:int=2*interaction.PACK_LIMIT+interaction.column_side*interaction.column_side*interaction.column_height
 	push=PackedInt32Array([grid.x,grid.y,grid.z,0]).to_byte_array()
 	push.append_array(PackedFloat32Array([origin.x,origin.y,origin.z,pitch]).to_byte_array())
 	push.append_array(PackedInt32Array([work.bodies,colliders,slots,0]).to_byte_array())
 	push.append_array(PackedFloat32Array([medium.x,medium.y,medium.z,medium.w]).to_byte_array())
 	push.append_array(PackedInt32Array([base+4*interaction.Techniques.FORM_LIMIT,interaction.Techniques.HASH_SIZE-1,work.impulse_scale,extra]).to_byte_array())
+	push.resize(96)
 	return true
 
-func exchange(list:int,emit:bool) -> void:
+func _dispatch(list:int,phase:int,n:int,span:=Vector4i.ZERO) -> void:
+	# Balance the two dispatch dimensions when the ID span exceeds 65535
+	# groups. The shader rejects padding beyond n and the final partial ID group.
+	var rows:=ceili(n/65535.)
+	push.encode_s32(12,phase)
+	push.encode_s32(44,n)
+	push.encode_s32(80,span.x)
+	push.encode_s32(84,span.y)
+	push.encode_s32(88,span.z)
+	push.encode_s32(92,span.w)
+	device.compute_list_set_push_constant(list,push,push.size())
+	device.compute_list_dispatch(list,ceili(float(n)/rows),rows,1)
+
+func exchange(list:int,emit:bool,region_ends:=PackedInt32Array(),active_mask:=-1) -> void:
 	device.compute_list_bind_compute_pipeline(list,pipeline)
 	device.compute_list_bind_uniform_set(list,bindings,0)
-	for phase in (5 if emit else 4):
-		var n:=groups[phase]
-		var width:=mini(65535,n)
-		push.encode_s32(12,phase)
-		push.encode_s32(44,width)
-		device.compute_list_set_push_constant(list,push,push.size())
-		device.compute_list_dispatch(list,width,ceili(float(n)/width),1)
+	# Clear the entire external load buffer even when no patch is awake.
+	_dispatch(list,0,load_groups)
+	device.compute_list_add_barrier(list)
+	# One half-open ID interval and one physical slab interval per dispatch.
+	var spans:Array[Vector4i]=[]
+	if region_ends.is_empty() or active_mask==-1:
+		spans.append(Vector4i(0,id_capacity,0,region_count))
+	else:
+		var first:=0
+		for i in mini(region_count,region_ends.size()):
+			var after:=clampi(region_ends[i],first,id_capacity)
+			if after>first and (active_mask&(1<<i))!=0:
+				spans.append(Vector4i(first,after,i,i+1))
+			first=after
+	if not spans.is_empty():
+		# Finish every gather and all mass sums before applying any response.
+		for phase in range(1,4):
+			for span:Vector4i in spans:
+				var n:=gather_groups if phase==1 else ((span.y-span.x+63)>>6)
+				_dispatch(list,phase,n,span)
+			device.compute_list_add_barrier(list)
+	if emit:
+		_dispatch(list,4,1)
 		device.compute_list_add_barrier(list)
 
 func advance(emit:bool,commands:Dictionary) -> void:

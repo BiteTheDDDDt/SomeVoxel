@@ -65,6 +65,8 @@ class DeviceWork extends RefCounted:
 	var sets: Array[RID] = []
 	var texture: RID
 	var region_table: RID
+	var region_ends:=PackedInt32Array()
+	var region_kinds:=PackedInt32Array()
 	var visible_count: RID
 	var draw_command: RID
 	var view_planes := PackedFloat32Array()
@@ -306,6 +308,8 @@ class DeviceWork extends RefCounted:
 			var shift:Vector3=(regions[i]-origin)/pitch-Vector3(0,0,i*depth)
 			offsets.append(Vector4(shift.x,shift.y,shift.z,depth))
 		region_table=allocate(offsets.size()*16,offsets.to_byte_array())
+		region_ends=seed.get("region_ends",PackedInt32Array())
+		for last_id in region_ends: region_kinds.append(kinds[last_id-1])
 		if seed.has("structure"):
 			coupling=GridExchange.new()
 			if not coupling.prepare(rd,shape,pitch,maximum,shared,interaction,elements.motion_pages(),seed,region_table):
@@ -398,7 +402,7 @@ class DeviceWork extends RefCounted:
 	func contact_push(phase: int, field: Vector3, pull: bool, radius := 2.4, strength := 1.0) -> PackedByteArray:
 		var bytes := PackedInt32Array([shape.x,shape.y,shape.z,phase]).to_byte_array()
 		bytes.append_array(PackedFloat32Array([field.x,field.y,field.z,strength if pull else 0.0,pitch,DT,radius]).to_byte_array())
-		bytes.append_array(PackedInt32Array([sand_prefix,groups,int(schedule_contacts),0,0]).to_byte_array())
+		bytes.append_array(PackedInt32Array([sand_prefix,groups,int(schedule_contacts),0,0,0,0,0,0]).to_byte_array())
 		return bytes
 
 	func pack(list: int) -> void:
@@ -420,8 +424,56 @@ class DeviceWork extends RefCounted:
 			pack(list)
 			rd.compute_list_end()
 
+	# Each isolated deposit owns a contiguous ID range. Keep positions
+	# resident while dormant. Only the draw pass needs distant regions.
+	func advance_beds(steps:int,cmd:Dictionary,field:Vector3,pull:bool) -> void:
+		var active:=int(cmd.get("active_regions",-1))
+		var input:PackedByteArray=interaction.begin_batch(cmd,tick_id+1,DT)
+		var constants:=contact_push(0,field,pull)
+		for step_index in steps:
+			tick_id+=1
+			if tick_id%64==0: paged.recycle()
+			var last:=step_index+1==steps
+			for i in region_ends.size():
+				if (active&(1<<i))==0 or region_kinds[i]!=2: continue
+				var first:=region_ends[i-1] if i>0 else 0
+				interaction.water_start=first
+				interaction.water_end=region_ends[i]
+				interaction.dispatch_tick(cmd,input,tick_id,DT)
+				hydraulics.step(tick_id,first,region_ends[i])
+				elements.move_water(first,region_ends[i],tick_id,DT)
+			var list:=rd.compute_list_begin()
+			for i in region_ends.size():
+				if (active&(1<<i))==0 or region_kinds[i]!=1: continue
+				var first:=region_ends[i-1] if i>0 else 0
+				var jobs:=ceili((region_ends[i]-first+first%128)/128.)
+				constants.encode_s32(64,first)
+				constants.encode_s32(68,region_ends[i])
+				bind_program(list,0)
+				constants.encode_s32(12,9)
+				dispatch(list,constants,1)
+				rd.compute_list_add_barrier(list)
+				constants.encode_s32(12,0)
+				dispatch(list,constants,jobs)
+				for pass_index in 4:
+					constants.encode_s32(60,pass_index)
+					for phase in range(1,7):
+						constants.encode_s32(12,phase)
+						rd.compute_list_add_barrier(list)
+						dispatch(list,constants,mini(jobs,CONTACT_WORKERS >> pass_index))
+				rd.compute_list_add_barrier(list)
+			if coupling: coupling.exchange(list,last,region_ends,active)
+			if last: pack(list)
+			rd.compute_list_end()
+			if coupling: coupling.advance(last,cmd)
+		if pending_readbacks < max_readbacks and readback.request_state(_on_reply.bind(tick_id)) == OK:
+			pending_readbacks+=1
+
 	func advance(steps: int,cmd: Dictionary,field: Vector3,pull: bool) -> void:
 		if closed: return
+		if not region_ends.is_empty():
+			advance_beds(steps,cmd,field,pull)
+			return
 		# Water freezing and melting in an ordinary reservoir retains its ID.
 		# Authored ice/steam and atmospheric droplets can add different IDs.
 		if elements.seeded_elements:
@@ -648,6 +700,24 @@ class DeviceWork extends RefCounted:
 			for rid: RID in group:
 				if rid.is_valid(): rd.free_rid(rid)
 
+# Sleeping keeps the ID, occupancy, travel and velocity in place.
+# Only sealed single-material slabs admit a fixed scheduling interval.
+static func valid_beds(grid:Vector3i,count:int,pos:PackedInt32Array,kinds:PackedInt32Array,
+		regions:int,ends:PackedInt32Array) -> bool:
+	if regions<=0 or count<131072 or count!=pos.size() or ends.size()!=regions or ends[-1]!=count: return false
+	var first:=0
+	var plane:=grid.x*grid.z
+	var slab:=plane/regions
+	for i in regions:
+		var end:=ends[i]
+		if end<=first or end>count: return false
+		var material:=kinds[first]
+		if material!=1 and material!=2: return false
+		for id in range(first,end):
+			if kinds[id]!=material or (pos[id]%plane)/slab!=i: return false
+		first=end
+	return true
+
 func initialize(grid: Vector3i, pitch: float, count: int, seed: Dictionary) -> bool:
 	shutdown()
 	last_error=""
@@ -691,6 +761,10 @@ func initialize(grid: Vector3i, pitch: float, count: int, seed: Dictionary) -> b
 				if columns[first+x]<grid.y and columns[first+x-grid.x]<grid.y:
 					last_error="Region slabs must be separated by a full-height wall."
 					return false
+	if seed.has("region_ends"):
+		if not seed.region_ends is PackedInt32Array or not valid_beds(grid,count,pos,kinds,regions.size(),seed.region_ends):
+			last_error="Expected one ordered, nonempty ID interval of sand or water per isolated slab."
+			return false
 	if initialized > count or floor_layers < 0 or floor_layers > grid.y or boxes.size() % 8 != 0 or (volume >= PagedGrid.PAGE_THRESHOLD and not terrain.is_empty()) or (seed.get("editable_floor",false) and (floor_layers<1 or floor_layers>32)):
 		last_error = "Invalid GPU occupancy seed."
 		return false
@@ -883,6 +957,12 @@ func debug_structure(full:=true) -> Dictionary:
 	RenderingServer.call_on_render_thread(solids.inspect.bind(full))
 	RenderingServer.force_sync()
 	return solids.snapshot
+
+## Set only the carrier's COM and orientation, at rest. The result
+## supersedes pending packets up through the returned structure tick.
+func place_compound(center_world:Vector3,q:Quaternion) -> Dictionary:
+	if not operational or not _work.coupling: return {}
+	return _work.coupling.work.place(center_world,q)
 
 func export_state() -> Dictionary:
 	if not operational: return {"error":last_error}

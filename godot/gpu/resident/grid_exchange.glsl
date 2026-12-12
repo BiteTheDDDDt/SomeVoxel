@@ -25,9 +25,10 @@ layout(set=0,binding=15,std430) readonly buffer Regions { vec4 regions[]; };
 layout(push_constant,std430) uniform Params {
     ivec4 grid;         // shape and phase
     vec4 origin;        // lower corner in structure coordinates, pitch
-    uvec4 shape;        // voxel bodies, all colliders, load slots, dispatch width
+    uvec4 shape;        // voxel bodies, all colliders, load slots, logical groups
     vec4 density;       // sand, water, rock (kg/m3), stone failure speed
     ivec4 forms;
+    ivec4 span;         // [first ID, end ID), [first Z slab, end Z slab)
 } pc;
 #define GRID_SIZE pc.grid.xyz
 #define RESIDENT_MOTION
@@ -165,7 +166,7 @@ void gather(uint group) {
     vec3 end=start+DT*b.v/pc.origin.w;
     vec3 low=min(start,end)-radius/pc.origin.w;
     vec3 high=max(start,end)+radius/pc.origin.w;
-    for(int r=0;r<regions.length();r++) {
+    for(int r=pc.span.z;r<pc.span.w;r++) {
         vec3 shift=regions[r].xyz;
         ivec3 lo=max(ivec3(0,0,r*span),ivec3(floor(low-shift)));
         ivec3 hi=min(ivec3(GRID_SIZE.xy,(r+1)*span),ivec3(ceil(high-shift)));
@@ -178,10 +179,11 @@ void gather(uint group) {
             ivec3 coord=lo+ivec3(i%size.x,i/plane,(i/size.x)%size.z);
             int at=address(coord);
             int id=read_cell(coord,at)-1;
-            if(id<0 || uint(id)>=meta[0] || category(kind[id])>=3u || pos[id]!=at || held(id)) continue;
+            if(id<pc.span.x || id>=pc.span.y || uint(id)>=meta[0] || category(kind[id])>=3u || pos[id]!=at || held(id)) continue;
             vec3 n,slip;
             float depth;
-            vec3 arm=position(at)+clamp(get_travel(id),-pc.origin.w,pc.origin.w)-b.p;
+            vec3 center=pc.origin.xyz+(vec3(coord)+shift+.5)*pc.origin.w;
+            vec3 arm=center+clamp(get_travel(id),-pc.origin.w,pc.origin.w)-b.p;
             int support;
             float overlap=contact(b,arm,read_velocity(id),n,slip,depth,support);
             if(overlap<=1.e-6) continue;
@@ -204,6 +206,8 @@ void displace(int id,vec3 n,float depth) {
     for(int j=1;j<=steps;j++) {
         ivec3 next=c+ivec3(round(n*float(j)/abs(n[axis])));
         if(!inside(next)) return;
+        // Adjacent atlas slices can be hundreds of metres apart in the world.
+        if(regions.length()>1 && next.z/int(regions[0].w)!=c.z/int(regions[0].w)) return;
         int at=address(next);
         int dest=reserve_cell(at);
         if(dest<0) return;
@@ -336,22 +340,30 @@ void exchange_momentum(int id,uint owner) {
 }
 
 void main() {
-    uint i=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*pc.shape.w*64u;
+    uint group=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
+    if(group>=pc.shape.w) return;
+    uint i=group*64u+gl_LocalInvocationIndex;
     if(pc.grid.w==0) {
         if(i<pc.shape.z) loads[i]=Load(ivec4(0),ivec4(0));
-        if(i<meta[0]) best[16u+i]=0u;
     } else if(pc.grid.w==1) {
-        gather(gl_WorkGroupID.x);
+        gather(group);
     } else if(pc.grid.w==4) {
         if(i<4u) {
             uint k=4u*i;
             display[12u*pc.shape.x+i]=uintBitsToFloat(uvec4(best[k],best[k+1],best[k+2],best[k+3]));
         }
-    } else if(i<meta[0]) {
+    } else {
+        i+=uint(pc.span.x);
+        if(i>=uint(pc.span.y) || i>=meta[0]) return;
         uint winner=best[16u+i]&OWNER_MASK;
         if(winner==0u) return;
         if(pc.grid.w==2) {
             atomicAdd(loads[winner-1u].linear.w,max(1,int(round(QUANT*mass(kind[i])))));
-        } else exchange_momentum(int(i),winner-1u);
+        } else {
+            // Workspace starts zeroed. Only winners wrote these words in
+            // gather, and each has exactly one consumer after the mass sum.
+            best[16u+i]=0u;
+            exchange_momentum(int(i),winner-1u);
+        }
     }
 }

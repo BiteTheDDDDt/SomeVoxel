@@ -6,7 +6,11 @@ const uint HEADER_WORDS=13u;
 shared uint moving_axes;
 shared uint lanes[12];
 
+bool in_span(uint id) {
+    return pc.subset.y==0u || (id>=pc.subset.x && id<pc.subset.y);
+}
 uvec2 integration_span() {
+    if(pc.subset.y!=0u)return uvec2(pc.subset.x>>7u,(pc.subset.y+127u)>>7u);
     if(meta.length()<=34)return uvec2(0u,uint(pc.scheduling.x));
     return uvec2(meta[33],meta[34]);
 }
@@ -47,7 +51,7 @@ void integrate_group(int id,uint group) {
     if(lane<12u)lanes[lane]=0u;
     if(lane==0u)moving_axes=0u;
     barrier();
-    if(id<int(meta[0])){
+    if(id<int(meta[0]) && in_span(uint(id))){
         uint material=uint(id)<pc.sand_prefix && meta[1]==pc.sand_prefix ? 1u : kind[id];
         uint mask=0u;
         if(granular(material) && pos[id]>=0)mask=integrate(id,pos[id],material==1u);
@@ -88,7 +92,7 @@ void solve_scheduled(uint worker) {
         // Only complete groups within a still-pure sand prefix can skip
         // the material read. Test travel first for every other group.
         bool prefix=group<pc.sand_prefix/128u && pc.sand_prefix==meta[1];
-        if(grain<int(meta[0]) && abs(travel[address])>=pc.units.x && (prefix || granular(kind[grain])) && pos[grain]>=0){
+        if(grain<int(meta[0]) && in_span(uint(grain)) && abs(travel[address])>=pc.units.x && (prefix || granular(kind[grain])) && pos[grain]>=0){
             solve_face(grain,pos[grain],pc.shape.w,round_index);
             if(collect){
                 // A blocked allocation keeps its travel and can retry. Every

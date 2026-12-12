@@ -142,6 +142,10 @@ func strike(index:int) -> void:
 	var released := Vector3(r[part+8],r[part+9],r[part+10]).dot(axis)
 	check(released>body+2. and released<body+2.9,"Kick direction or release energy")
 	check(absf(r[3]*body+r[part+11]*released-(10000.-14.))<.04,"Lost momentum or applied the strike twice")
+	var reset:=sim.place_compound(Vector3(4,5,6),Quaternion.IDENTITY)
+	check(reset.tick==7 and reset.rig[3]==996. and reset.rig[part+3]==7. and reset.rig[health]==1.,
+		"Placement must preserve the compound history and free parts")
+	check(reset.rig[0]==4. and reset.rig[7]==1. and reset.rig[8]==0.,"Carrier pose after placement")
 	print("Breakaway side=",side," tick=",r[part+3]," relative speed=",released-body)
 
 func run() -> void:

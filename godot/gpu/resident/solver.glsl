@@ -18,6 +18,7 @@ layout(push_constant,std430) uniform Params {
     vec3 units;  // pitch, dt, pull radius
     uint sand_prefix;
     ivec4 scheduling; // group capacity, use worklist, reserved, round
+    uvec4 subset; // optional [begin,end) IDs in an isolated sand bed
 } pc;
 
 #define GRID_SIZE pc.shape.xyz

@@ -571,6 +571,7 @@ void run_material(int id,int phase,bool water_only){
 void main(){
     int id=int(gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*gl_WorkGroupSize.x);
     int phase=pc.dims_phase.w;
+    if(phase==25){run_material(pc.clock_flags.y+id,10,true);return;}
     if(phase==40){if(id==0)work[0]=0;return;}
     if(phase>=100){
         if(uint(id)*1024u<meta[0] && (page[id].x&phase_mask(phase-100))!=0u){

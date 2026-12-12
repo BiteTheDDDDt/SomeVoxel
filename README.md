@@ -327,6 +327,19 @@ receives recoil from the final velocity change of the same particle ID.
 `set_fine_surface(true)` uses motion and exposed faces to shade loose
 grains and spray. It does not change the physics or spawn particles.
 
+For isolated single-material deposits, also pass `seed.region_ends` as
+exclusive upper ID bounds. Each interval must contain only fine sand
+or only water in the corresponding slab, with at least 131,072 total
+IDs filling the allocated capacity. This opts into a stable inventory
+with region-limited settling, flow, support response and structure
+exchange. Global material edits and conversions require the ordinary
+solver. Set bit i in the step command `active_regions` to advance slab
+i. Omitting the mask advances every slab. Zero advances structures
+alone. Inactive material retains its velocity, fractional travel and
+occupancy, and remains available to the camera. `place_compound`
+repositions only the principal mass. Discard pending poses up to its
+returned structure stamp when using asynchronous delivery.
+
 `grid_origin` is the lower corner of the grid in assembly coordinates.
 Align the rendered grid node to this origin. The optional `coupling`
 vector defaults to `Vector4(1550,1000,2450,5)`. Its components specify
