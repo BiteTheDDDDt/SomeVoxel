@@ -255,6 +255,13 @@ fraction in [0,1]. World-space force (N) and torque about the centre of
 mass (N m) act for this batch only. The world solver accepts the same
 three optional fields in its command dictionary.
 
+For scene geometry outside the rigid assembly, `Structure.PlanarContact`
+provides stateless CPU contact queries for an oriented footprint against
+a moving plane or another box. Feed the resulting forces and moments into
+the next step. Applications own the obstacle geometry, trajectory and
+response settings. See the [actuation tests](tests/godot_resident_actuation.gd)
+for steering, braking, external force and contact symmetry examples.
+
 For material fields, pass `field_active`, `field_point`, `field_radius`,
 `field_strength`, a bitwise `pull_mask` of material IDs or a
 `wind_direction`. A heat command specifies a signed `heat_delta` and

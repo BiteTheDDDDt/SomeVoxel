@@ -93,8 +93,46 @@ func contact() -> void:
 		"Contact brake ignored per-support configuration")
 	print("Post-contact vx=",free[8]," with brake=",braked[8])
 
+func planar_contacts() -> void:
+	const Contact=Structure.PlanarContact
+	const HALF:=Vector3(.8,.4,.55)
+	const RESPONSE:=Vector4(20.,4.,500.,.5)
+	const DRAG:=Vector2(2.,.03)
+	var boundary:=Plane(Vector3.LEFT,-2.)
+	var v:=Vector3(4.,0.,1.)
+	var still:=Vector3.ZERO
+	var a:=Transform3D.IDENTITY
+	check(Contact.plane(a,HALF,10.,v,still,boundary,still,RESPONSE,DRAG)==null,
+		"Plane contact crossed empty space")
+	a.origin.x=1.4
+	var fixed:=Contact.plane(a,HALF,10.,v,still,boundary,still,RESPONSE,DRAG)
+	var moving:=Contact.plane(a,HALF,10.,v,still,boundary,Vector3.RIGHT,RESPONSE,DRAG)
+	check(fixed!=null and fixed.force.is_equal_approx(Vector3(-200.,0.,-6.)),
+		"Stationary boundary force or drag")
+	check(moving!=null and moving.force.is_equal_approx(Vector3(-160.,0.,-4.8)) and moving.closing==3.,
+		"Boundary motion did not change the closing velocity")
+	a.origin.x=-.65
+	var b:=Transform3D(Basis.IDENTITY,Vector3(3.,0.,0.))
+	v=Vector3.RIGHT*2.
+	check(Contact.boxes(a,HALF,10.,v,still,b,HALF,-v,RESPONSE,.2)==null,
+		"Separated footprints exchanged forces")
+	b.origin.x=.65
+	var ab:=Contact.boxes(a,HALF,10.,v,still,b,HALF,-v,RESPONSE,.2)
+	var ba:=Contact.boxes(b,HALF,10.,-v,still,a,HALF,v,RESPONSE,.2)
+	check(ab!=null and ba!=null and ab.force.is_equal_approx(Vector3.LEFT*220.)
+		and ba.force.is_equal_approx(ab.reaction()) and ab.closing==4.,
+		"Swapping two closing boxes did not reverse the contact force")
+	check(Contact.boxes(a,HALF,10.,-v,still,b,HALF,v,RESPONSE,.2)==null,
+		"Separating bodies attracted each other")
+	b.origin=Vector3(-.65,0.,1.25)
+	b.basis=Basis(Vector3.UP,PI*.5)
+	var crosswise:=Contact.boxes(a,HALF,10.,still,still,b,HALF,still,RESPONSE,.2)
+	check(crosswise!=null and crosswise.normal.z<-.99 and absf(crosswise.depth-.1)<.001,
+		"Rotated box failed the footprint projection")
+
 func run() -> void:
 	root.add_child(sim)
+	planar_contacts()
 	free_motion()
 	drive()
 	turn()

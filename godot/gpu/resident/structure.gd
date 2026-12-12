@@ -5,6 +5,7 @@ extends Node
 
 signal state_updated(data: Dictionary)
 const Assembly = preload("solid_assembly.gd")
+const PlanarContact = preload("planar_contact.gd")
 const SOURCE = preload("structure.glsl")
 const HZ := 720
 const MAX_BODIES := 4096
