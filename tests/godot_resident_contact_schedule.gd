@@ -50,13 +50,13 @@ func fixture(last: int) -> Array:
 
 	# Exercise a previously unused ID in the very last partial group.
 	var focus := (Vector3(28,12,28) + Vector3.ONE * 0.5) * PITCH
-	var cmd := {"spell": 1, "cast_active": true, "condense": true, "field_point": focus,
+	var cmd := {"pull_mask":Solver.ELEMENTS.Pull.WATER, "field_active": true, "condense": true, "field_point": focus,
 		"field_radius": 0.12, "field_strength": 0.1}
 	sim.step(11, cmd, focus, false)
 	var wet := sim.debug_snapshot()
 	check(wet.allocated == last+1 and wet.water == 1 and wet.sand == 2,
 		"Condensation must consume the one remaining ID")
-	sim.step(1, {"spell": 2, "cast_active": true, "field_point": focus,
+	sim.step(1, {"field_active": true, "field_point": focus,
 		"field_radius": 0.4, "heat_delta": -220.0}, focus, false)
 	var probe := PackedInt32Array([last])
 	var ice := sim.debug_particles(probe)

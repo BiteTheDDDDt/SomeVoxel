@@ -81,7 +81,7 @@ func wall(speed:float,z:float) -> Assembly:
 	for x:float in [-1.31,1.31]:
 		for offset:float in [-.77,.77]:
 			check(rig.roller(Vector3(x,.348,offset),.348,.114,Vector4(182.,17.,1500.,.12),
-				Vector4(.12,.14,32.,70.),Vector4(.96,8.,.25,0.)),"Invalid rolling support")
+				Vector4(.12,.14,32.,70.),Vector4(.96,8.,.25,0.),true),"Invalid rolling support")
 	for side:float in [-1.,1.]:
 		check(rig.part(Vector3(2.15,.58,.565*side),Vector3(.05,.09,.24),1.8,.09,
 			Vector3(.03,.28,side),.06,Vector3(13.*side,-19.*side,11.)),"Invalid mount")

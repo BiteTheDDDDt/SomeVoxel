@@ -57,7 +57,7 @@ func melted_water() -> void:
 			check(false,sim.last_error)
 			sim.queue_free()
 			continue
-		sim.step(1,{"spell":2,"cast_active":true,"field_point":Vector3(4.5,4.5,4.5)*0.04,
+		sim.step(1,{"field_active":true,"field_point":Vector3(4.5,4.5,4.5)*0.04,
 			"field_radius":0.12,"heat_delta":24.0},Vector3.ZERO,false)
 		sim.step(5,{},Vector3.ZERO,false)
 		var state := sim.export_state()

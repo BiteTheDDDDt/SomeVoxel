@@ -25,7 +25,7 @@ const uint HOT=1u<<24, NEAR_HEAT=1u<<25, MOTION=1u<<26;
 const uint UNLISTED=1u<<23, MATERIAL_MASK=HOT-1u, WATER_PAGE=1u<<31;
 layout(push_constant,std430) uniform Params {
     ivec4 dims_phase;
-    ivec4 clock_flags; // tick, spell, command flags, capacity
+    ivec4 clock_flags; // tick, material pull mask, command flags, capacity
     vec4 focus_radius;
     vec4 wind_force;
     vec4 nozzle_pitch;
@@ -47,6 +47,7 @@ const int JET_POS=32, BURN_POS=JET_POS+64*3;
 const ivec3 faces[6]=ivec3[6](ivec3(0,1,0),ivec3(1,0,0),ivec3(0,0,1),ivec3(-1,0,0),ivec3(0,0,-1),ivec3(0,-1,0));
 float pitch(){return pc.nozzle_pitch.w;}
 bool flag(int mask){return (pc.clock_flags.z & mask)!=0;}
+bool pulls(uint k){return (uint(pc.clock_flags.y)&(1u<<k))!=0u && (k!=WATER || !flag(8));}
 int tick(){return pc.clock_flags.x;}
 uint hash32(uint x){x^=x>>16; x*=0x7feb352du; x^=x>>15; x*=0x846ca68bu; return x^(x>>16);}
 bool inside(ivec3 p){return all(greaterThanEqual(p,ivec3(0))) && all(lessThan(p,GRID_SIZE));}
@@ -214,7 +215,7 @@ void pair_heat(int id,ivec3 p,uint k){
     if(fuel(k)&&fuel(other)){
         if((history[id].y&255)!=0 || (history[peer].y&255)!=0)rate=.16;
         vec3 dir=vec3(q-p);
-        float wind=flag(1)&&pc.clock_flags.y==4?dot(pc.wind_force.xyz,dir)*sign(-diff):0.;
+        float wind=flag(16)?dot(pc.wind_force.xyz,dir)*sign(-diff):0.;
         rate*=clamp(1.+wind*.85,.15,2.);
     }
     float e=diff*rate*min(capacity(k),capacity(other));
@@ -425,22 +426,22 @@ void join_neighbors(int id,ivec3 p,uint k){
         }
     }
 }
-// One command selects a single spell across every page of this dispatch.
-// Sand pull also acts on mud/lava, which only contribute to the total.
-int lane_moves=0;
-shared int group_moves;
-void count_field_moves(int count){
-    atomicAdd(s[FIELD_MOVES],count);
-    if(pc.clock_flags.y==4)atomicAdd(s[WIND_MOVES],count);
-    else if(pc.clock_flags.y==5)atomicAdd(s[VINE_MOVES],count);
-    else if(pc.clock_flags.y==1)atomicAdd(s[WATER_MOVES],count);
+// The pull mask may select several materials. Count actual displacements,
+// including only the affected material in each of the two pull counters.
+ivec3 lane_moves=ivec3(0);
+shared ivec3 group_moves;
+void count_field_moves(ivec3 count){
+    atomicAdd(s[FIELD_MOVES],count.x);
+    if(flag(16))atomicAdd(s[WIND_MOVES],count.x);
+    if(count.y>0)atomicAdd(s[WATER_MOVES],count.y);
+    if(count.z>0)atomicAdd(s[VINE_MOVES],count.z);
 }
 void move_element(int id,ivec3 p,uint k){
-    bool held=flag(1);int spell=pc.clock_flags.y;
+    bool held=flag(1);
     vec3 delta=pc.focus_radius.xyz-centre(p);
     float r=pc.focus_radius.w, response=held?max(0.,1.-dot(delta,delta)/(r*r)):0.;
-    bool wind=spell==4 && response>0.;
-    bool draw=response>0. && ((spell==1 && k==WATER && !flag(8))||(spell==5 && k==VINE)||(spell==0 && (k==LAVA||k==MUD)));
+    bool wind=flag(16) && response>0.;
+    bool draw=response>0. && pulls(k);
     bool fall=structural(k) && (history[id].y&256)!=0;
     if(k==SAND || (k>=7u&&k<=9u)){
         if(wind)for(int a=0;a<3;a++)vel[motion_index(id,a)]+=pc.wind_force[a]*response*pc.wind_force.w*24.*pc.stream_dt.w;
@@ -495,8 +496,9 @@ void move_element(int id,ivec3 p,uint k){
     }
     if(start!=pos[id]){
         if(draw||wind){
-            if(pc.dims_phase.w<0)lane_moves++;
-            else count_field_moves(1);
+            ivec3 moved=ivec3(1,int(draw && k==WATER),int(draw && k==VINE));
+            if(pc.dims_phase.w<0)lane_moves+=moved;
+            else count_field_moves(moved);
         }
         else if(fall)atomicAdd(s[FALLS],1);
     }
@@ -517,9 +519,9 @@ uint phase_mask(int phase){
     if(phase==18||phase==19)return 1u<<ASH;
     if(phase==10){
         uint mobile=MOTION;
-        if(flag(32)||(flag(1)&&((pc.clock_flags.y==1&&!flag(8))||pc.clock_flags.y==4)))mobile|=1u<<WATER;
+        if(flag(32)||pulls(WATER)||flag(16))mobile|=1u<<WATER;
         if(flag(64))mobile|=(1u<<STEAM)|(1u<<ASH)|(1u<<LAVA)|(1u<<MUD)|structures;
-        if(flag(1)&&pc.clock_flags.y==4)mobile|=(1u<<SAND)|(1u<<7u)|(1u<<8u)|(1u<<9u);
+        if(flag(16))mobile|=(1u<<SAND)|(1u<<7u)|(1u<<8u)|(1u<<9u);
         return mobile;
     }
     if(phase==13)return fuels;
@@ -598,11 +600,13 @@ void main(){
         // All lanes have finished their (possibly empty) list. Merge once
         // per workgroup, keeping the barriers outside divergent motion.
         if(phase==-10 && flag(1)){
-            if(gl_LocalInvocationIndex==0u)group_moves=0;
+            if(gl_LocalInvocationIndex==0u)group_moves=ivec3(0);
             barrier();
-            if(lane_moves>0)atomicAdd(group_moves,lane_moves);
+            if(lane_moves.x>0)atomicAdd(group_moves.x,lane_moves.x);
+            if(lane_moves.y>0)atomicAdd(group_moves.y,lane_moves.y);
+            if(lane_moves.z>0)atomicAdd(group_moves.z,lane_moves.z);
             barrier();
-            if(gl_LocalInvocationIndex==0u && group_moves>0)count_field_moves(group_moves);
+            if(gl_LocalInvocationIndex==0u && group_moves.x>0)count_field_moves(group_moves);
         }
         return;
     }

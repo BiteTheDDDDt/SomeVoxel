@@ -34,6 +34,9 @@ layout(set=0,binding=7,std430) buffer Chips { Chip chips[]; };
 layout(push_constant,std430) uniform Parameters {
     uvec4 sizes; // bodies, joints, tick, emit poses
     uvec4 pass;  // stage, masks per body, fixed-point units per N s
+    uvec2 rollers[8]; // drive acceleration, packed fp16 heading and brake
+    vec4 force;  // applied world force in N at the centre of mass
+    vec4 torque; // world moment about the centre of mass in N m
 } pc;
 uint tick() { return pc.sizes.z; }
 uint count() { return pc.sizes.x; }

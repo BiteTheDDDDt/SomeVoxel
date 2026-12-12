@@ -117,6 +117,30 @@ func reverse_strike() -> void:
 	check(snap.exchange[6]>0 and snap.exchange[5]==0 and r[8]<-.1 and r[13]>.1,"No off-centre grid reaction")
 	check(r[Compound.NODE+2]>0. and r[Compound.NODE+2]>r[Compound.NODE+10],"Missing localized panel load")
 
+func external_drive() -> void:
+	var a:=Assembly.new()
+	var box:=Compound.new()
+	check(box.initialize(Vector3(0.,.3,0.),Vector3.ZERO,Quaternion.IDENTITY,100.,Vector3.ZERO,Vector3.ONE),"Drive mass")
+	check(box.hull(PackedVector2Array([Vector2(-.4,-.1),Vector2(.4,-.1),Vector2(.4,.1),Vector2(-.4,.1)]),.3),"Drive shape")
+	check(box.roller(Vector3(0.,-.1,0.),.2,.08,Vector4(200.,20.,1200.,.1),Vector4(.1,.1,30.,60.),
+		Vector4(1.,10.,1.,0.)) and a.set_compound(box),"Drive support")
+	if not world.initialize(DENSE,.1,1,{"structure":a}):
+		check(false,world.last_error)
+		return
+	var standalone:=Solver.GridExchange.Structure.new()
+	root.add_child(standalone)
+	check(standalone.initialize(a),"Standalone control fixture")
+	var u:=PackedVector3Array([Vector3(.2,6.,0.)])
+	var f:=Vector3(50.,0.,0.)
+	var t:=Vector3(0.,10.,0.)
+	world.step(4,{"controls":u,"force":f,"torque":t},Vector3.ZERO,false)
+	standalone.step(24,false,u,f,t)
+	var rig:PackedFloat32Array=world.debug_structure().rig
+	check(rig==standalone.debug_snapshot().rig and rig[8]>.2 and rig[10]<0. and rig[13]>0.,
+		"Driven support or applied load differs across entry points")
+	standalone.shutdown()
+	standalone.queue_free()
+
 func run() -> void:
 	root.add_child(world)
 	world.state_updated.connect(func(data:Dictionary): packets.append(data))
@@ -126,6 +150,7 @@ func run() -> void:
 	for shape in [DENSE,PAGED]: boundary(shape)
 	fine_grid()
 	reverse_strike()
+	external_drive()
 	world.shutdown()
 	if not failed: print("Verified two-way material contacts and isolated compound")
 	quit(int(failed))

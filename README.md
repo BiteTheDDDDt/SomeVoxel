@@ -236,6 +236,31 @@ After a stronger field or explicit compaction, pressure history stays active
 until the world is reset. Expiring a site preserves the lookup chain for
 other grains that share its hash slot.
 
+### Installing an independent physics component
+
+Run `./godot/install-resident.ps1 -Module Structure -Destination <project>/addons/somevoxel/gpu/resident`
+for rigid structures, or choose `-Module World` for the material world.
+The installer follows local preloads and shader includes. Build output should
+go into a generated addon directory. The sources and tests require no
+application checkout. On Windows, `tests/verify-resident.ps1 -Module Structure`
+builds a blank Godot project and exercises the standalone module on Vulkan.
+
+Games own controller state, input bindings and action selection. A roller
+takes an optional final `contact_brake` flag, off by default. If enabled
+it applies the configured brake on first contact. For controlled motion
+pass `structure.step(steps, publish, controls, force, torque)`.
+`controls` is a PackedVector3Array in roller order. Each entry is steering
+angle around +Y in radians, signed drive acceleration in m/s² and brake
+fraction in [0,1]. World-space force (N) and torque about the centre of
+mass (N m) act for this batch only. The world solver accepts the same
+three optional fields in its command dictionary.
+
+For material fields, pass `field_active`, `field_point`, `field_radius`,
+`field_strength`, a bitwise `pull_mask` of material IDs or a
+`wind_direction`. A heat command specifies a signed `heat_delta` and
+optional `heat_period` in seconds. The application sets the magnitudes
+and timing of elemental actions.
+
 ### Coupling structures to the resident grid
 
 Give the resident [solver](godot/gpu/resident/solver.gd) an optional

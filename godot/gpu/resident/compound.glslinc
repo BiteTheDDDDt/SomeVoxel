@@ -175,6 +175,10 @@ void compound_step() {
     }
     for(int k=0;k<sensors;k++) if(rig[SENSOR_SLOT+k].w==0.) rig[SENSOR_SLOT+k]=readings[k];
     if(rig[3].w>0. && panel_count()>0) panel_step(load);
+    // A commanded wrench must not fire the contact sensors or latch
+    // brakes. Convert force to impulse exactly once per fixed substep.
+    j+=DT*pc.force.xyz;
+    torque+=DT*pc.torque.xyz;
 
     // A mounting point follows local strain until its fastener fails.
     // Spend a bounded share of the stored work on release and apply recoil.
@@ -219,8 +223,17 @@ void compound_step() {
         float normal=max(0.,-gravity.y+spring.x*compression-spring.y*heave+spring.z*max(0.,compression-spring.w));
         vec3 contact=vec3(r.x,-centre.y,r.z);
         vec3 u=v+cross(omega,contact);
-        float brake=grip.w+(rig[3].w>0.?grip.y:0.);
-        vec3 demand=-lateral*(limits.z*dot(lateral,u))-tangent*clamp(limits.w*dot(tangent,u),-brake,brake);
+        // The drive direction turns about +Y in the ground plane.
+        // Rolling, braking and side force share a single friction circle.
+        vec2 input_pair=unpackHalf2x16(pc.rollers[i].y);
+        float drive=uintBitsToFloat(pc.rollers[i].x);
+        float c=cos(input_pair.x), s=sin(input_pair.x);
+        vec3 along=c*tangent-s*lateral;
+        vec3 across=s*tangent+c*lateral;
+        float pressure=rig[3].w>0.?max(input_pair.y,cfg[k+1].y):input_pair.y;
+        float brake=grip.w+grip.y*pressure;
+        float resistance=clamp(drive+limits.w*dot(along,u),-brake,brake);
+        vec3 demand=-across*(limits.z*dot(across,u))+along*(drive-resistance);
         vec3 friction=demand*min(1.,grip.x*normal/max(.001,length(demand)));
         vec3 f=grip.z*m*DT*(friction+vec3(0.,normal,0.));
         j+=f;

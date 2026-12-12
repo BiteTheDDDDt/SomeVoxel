@@ -1,5 +1,10 @@
 extends RefCounted
 
+## Bits select mobile materials by their resident IDs. Sand uses the separate
+## contact integrator, so applications can combine its force with this mask.
+enum Pull { WATER = 1 << 2, LAVA = 1 << 14, VINE = 1 << 15, MUD = 1 << 16 }
+const PULLABLE := Pull.WATER | Pull.LAVA | Pull.VINE | Pull.MUD
+
 # All persistent material, water and thermal decisions are made by the compute
 # shader. The CPU only schedules phases and decodes bounded display feedback.
 const FEEDBACK_WORDS := 32 + 64 * 3 + 128 * 3
@@ -99,7 +104,7 @@ func prepare(rd: RenderingDevice, shared: Array[RID], dims: Vector3i, pitch: flo
 		error = "Invalid resident element dimensions or shared buffers."
 		return false
 	# Boxes and particle arrays can omit counts. Authored ice or steam can
-	# become water outside the initial liquid ID range even without a cast.
+	# become water outside the initial liquid ID range even without a field.
 	element_world = bool(seed.get("has_elements", false)) or has_source(seed, [5, 11, 12, 13, 14, 15, 16, 17], not seed.has("has_elements"))
 	seeded_elements = element_world
 	seeded_water = has_source(seed, [2], true)
@@ -221,47 +226,57 @@ static func vector(commands: Dictionary, key: String, fallback: Vector3) -> Vect
 	var value: Variant = commands.get(key, fallback)
 	return value if value is Vector3 and value.is_finite() else fallback
 
+static func moves_water(commands: Dictionary) -> bool:
+	return commands.get("field_active", false) and ((int(commands.get("pull_mask", 0)) & Pull.WATER) != 0 or
+			not vector(commands, "wind_direction", Vector3.ZERO).is_zero_approx())
+
 func dispatch(commands: Dictionary, tick: int, dt: float) -> void:
 	var focus := vector(commands, "field_point", Vector3.INF)
-	var cast := bool(commands.get("cast_active", false)) and focus.is_finite()
-	var spell := int(commands.get("spell", 0))
-	var condense := cast and bool(commands.get("condense", false))
-	var jet := cast and bool(commands.get("fire_jet", false))
+	var active := bool(commands.get("field_active", false)) and focus.is_finite()
+	var pull_mask := int(commands.get("pull_mask", 0)) & PULLABLE if active else 0
+	var condense := active and bool(commands.get("condense", false))
+	var jet := active and bool(commands.get("fire_jet", false))
+	var wind := vector(commands, "wind_direction", Vector3.ZERO) if active else Vector3.ZERO
+	var blowing := not wind.is_zero_approx()
+	if blowing: wind = wind.normalized()
 	var heat := float(commands.get("heat_delta", 0.0))
-	if not is_finite(heat):
+	if not is_finite(heat) or not focus.is_finite():
 		heat = 0.0
 	var strength := clampf(float(commands.get("field_strength", 1.0)), 0.05, 24.0)
 	var radius := clampf(float(commands.get("field_radius", 0.58)), cell_size, 12.0)
-	if cast and spell in [2, 3] and not jet and not commands.has("heat_delta"):
+	# A batch may span several ticks. Amplitude and cadence both come from
+	# the caller, while the fixed-step clock determines the exact fire tick.
+	var period := float(commands.get("heat_period", 0.0))
+	if heat != 0.0 and is_finite(period) and period > 0.0:
 		if tick >= next_pulse:
-			heat = strength * (-85.0 if spell == 2 else 175.0)
-			next_pulse = tick + maxi(1, roundi(0.12 / (dt * sqrt(maxf(1.0, strength)))))
+			next_pulse = tick + maxi(1, roundi(period / dt))
+		else:
+			heat = 0.0
 	else:
 		next_pulse = tick
-	if heat != 0.0 and focus.is_finite():
-		cast = true
+	if heat != 0.0:
+		active = true
 	if jet:
 		jet_deadline = tick + ceili(0.6 / dt)
 	var jets_in_flight := tick <= jet_deadline
 	element_world = element_world or heat != 0.0 or jet
 	extra_water = extra_water or condense
 	var chemistry := tick % 12 == 0
-	var motion := seeded_water or extra_water or element_world or (cast and spell in [1,4])
+	var motion := seeded_water or extra_water or element_world or blowing or pull_mask != 0
 	if weather_ready and not motion:
 		return
 	if not focus.is_finite():
 		focus = Vector3(-100000.0, -100000.0, -100000.0)
-	var wind := vector(commands, "wind_direction", Vector3.UP).normalized()
 	var nozzle := vector(commands, "jet_origin", focus)
 	var stream := vector(commands, "jet_direction", Vector3.ZERO).normalized()
 	var normal := vector(commands, "heat_incident", Vector3.ZERO).normalized()
-	var flags := int(cast) | (int(condense) << 1) | (int(jet) << 2) | (int(int(commands.get("form_style",0)) != 0) << 3)
+	var flags := int(active) | (int(condense) << 1) | (int(jet) << 2) | (int(int(commands.get("form_style",0)) != 0) << 3) | (int(blowing) << 4)
 	if inspect_external_motion or not str(commands.get("action","")).is_empty():
 		flags |= 32
 		inspect_external_motion = false
 	if element_world:
 		flags |= 64
-	var c := PackedInt32Array([dimensions.x, dimensions.y, dimensions.z, 0, tick, spell, flags, capacity]).to_byte_array()
+	var c := PackedInt32Array([dimensions.x, dimensions.y, dimensions.z, 0, tick, pull_mask, flags, capacity]).to_byte_array()
 	c.append_array(PackedFloat32Array([
 		focus.x, focus.y, focus.z, radius, wind.x, wind.y, wind.z, strength,
 		nozzle.x, nozzle.y, nozzle.z, cell_size, stream.x, stream.y, stream.z, dt

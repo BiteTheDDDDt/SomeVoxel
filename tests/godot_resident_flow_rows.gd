@@ -64,10 +64,10 @@ func command(tick: int) -> Dictionary:
 			return {"action":"impact", "action_id":1, "point":Vector3(15.5,15.5,48.5)*H,
 				"direction":Vector3.LEFT, "radius":0.012, "strength":0.2}
 		6:
-			return {"spell":1, "cast_active":true, "field_point":Vector3(87.5,34.5,45.5)*H,
+			return {"pull_mask":Solver.ELEMENTS.Pull.WATER, "field_active":true, "field_point":Vector3(87.5,34.5,45.5)*H,
 				"field_radius":H}
 		24:
-			return {"spell":1, "cast_active":true, "condense":true, "field_strength":0.1,
+			return {"pull_mask":Solver.ELEMENTS.Pull.WATER, "field_active":true, "condense":true, "field_strength":0.1,
 				"field_point":Vector3(177.5,58.5,22.5)*H, "field_radius":H}
 	return {}
 
@@ -98,7 +98,7 @@ func check_phase_change() -> void:
 		check(false,sim.last_error)
 		sim.queue_free()
 		return
-	var cold := {"spell":2,"cast_active":true,"field_point":Vector3(3.5,28.5,3.5)*.04,
+	var cold := {"field_active":true,"field_point":Vector3(3.5,28.5,3.5)*.04,
 		"field_radius":.07,"heat_delta":-90.0}
 	sim.step(1,cold,Vector3.ZERO,false)
 	var frozen := sim.export_state()

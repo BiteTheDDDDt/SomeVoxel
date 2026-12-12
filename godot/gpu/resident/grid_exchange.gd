@@ -91,8 +91,9 @@ func exchange(list:int,emit:bool) -> void:
 		device.compute_list_dispatch(list,width,ceili(float(n)/width),1)
 		device.compute_list_add_barrier(list)
 
-func advance(emit:bool) -> void:
-	work.advance(GRID_RATIO,false,emit)
+func advance(emit:bool,commands:Dictionary) -> void:
+	work.advance(GRID_RATIO,false,emit,commands.get("controls",PackedVector3Array()),
+		commands.get("force",Vector3.ZERO),commands.get("torque",Vector3.ZERO))
 
 func release() -> void:
 	if not device: return

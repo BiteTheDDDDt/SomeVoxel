@@ -1,4 +1,4 @@
-param([string]$Godot = 'godot')
+param([string]$Godot = 'godot', [ValidateSet('World','Structure')][string]$Module = 'World')
 
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT') { throw 'This runner requires a Windows desktop session.' }
@@ -10,6 +10,9 @@ $binary = if (Test-Path -LiteralPath $Godot -PathType Leaf) {
     (Get-Command -Name $Godot -CommandType Application | Select-Object -First 1).Source
 }
 $cases = @(Get-ChildItem -LiteralPath $PSScriptRoot -File -Filter 'godot_resident_*.gd' | Sort-Object Name)
+if ($Module -eq 'Structure') {
+    $cases = @($cases | Where-Object BaseName -in 'godot_resident_structure','godot_resident_lattice','godot_resident_actuation')
+}
 if (-not $cases.Count) { throw 'No resident tests found.' }
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -23,9 +26,14 @@ Write-Host "Resident test logs and results in $run"
 Set-Content -LiteralPath (Join-Path $project 'project.godot') -Encoding Ascii -Value @(
     'config_version=5', '[editor]', 'import/use_multiple_threads=false'
 )
-Get-ChildItem -LiteralPath (Join-Path $root 'godot\gpu\resident') -File |
-    Where-Object Extension -in '.gd','.glsl','.glslinc','.gdshader','.gdshaderinc' |
-    Copy-Item -Destination $assets.FullName
+& (Join-Path $root 'godot/install-resident.ps1') -Destination $assets.FullName -Module $Module
+$files = Get-ChildItem -LiteralPath $assets.FullName -File
+if ($Module -eq 'Structure' -and ($files.Name -contains 'solver.gd' -or @($files | Where-Object Extension -eq '.glsl').Count -ne 1)) {
+    throw 'The standalone structure component depends on unrelated grid passes.'
+}
+# No game scene, project path, input binding or spell selector is part of the runtime.
+$coupled = $files | Select-String -CaseSensitive -Pattern '\bInput\.|OS\.get_cmdline|res://|user://|\.tscn\b|["'']spell["'']|\bSome(?:Avatar|Car)\b'
+if ($coupled) { throw "Unexpected application dependency: $($coupled[0])" }
 $cases | Copy-Item -Destination $project
 
 function Invoke-ResidentStage([string]$Name, [string[]]$Options, [switch]$RetryImport) {

@@ -463,7 +463,7 @@ class DeviceWork extends RefCounted:
 				rd.compute_list_add_barrier(list)
 				pack(list)
 			rd.compute_list_end()
-			if coupling: coupling.advance(last)
+			if coupling: coupling.advance(last,cmd)
 		if floor_surface: floor_surface.update()
 		# Limit outstanding callbacks to the frame ring. The next frame can
 		# submit a newer pose without waiting for the previous one to arrive.

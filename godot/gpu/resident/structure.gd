@@ -93,20 +93,44 @@ class DeviceWork extends RefCounted:
 				return
 			sets.append(group)
 
-	func advance(steps:int,publish:bool,emit:=true) -> void:
+	# A packed (float, half, half) triple per rolling support leaves two
+	# vec4 slots for applied loads in Vulkan's guaranteed 128-byte range.
+	# Neutralise invalid inputs here, before any substep can propagate NaNs.
+	func parameters(controls:PackedVector3Array,force:Vector3,torque:Vector3) -> PackedByteArray:
+		var params:=PackedByteArray()
+		params.resize(128)
+		params.fill(0)
+		params.encode_s32(0,bodies)
+		params.encode_s32(4,links)
+		params.encode_s32(20,tiles)
+		params.encode_s32(24,impulse_scale)
+		for i in mini(controls.size(),Assembly.Compound.MAX_SUPPORTS):
+			var u:=controls[i]
+			if not u.is_finite(): continue
+			var offset:=32+8*i
+			params.encode_float(offset,u.y)
+			params.encode_half(offset+4,wrapf(u.x,-PI,PI))
+			params.encode_half(offset+6,clampf(u.z,0.,1.))
+		for axis in 3:
+			if force.is_finite(): params.encode_float(96+4*axis,force[axis])
+			if torque.is_finite(): params.encode_float(112+4*axis,torque[axis])
+		return params
+
+	func advance(steps:int,publish:bool,emit:=true,controls:=PackedVector3Array(),
+			force:=Vector3.ZERO,torque:=Vector3.ZERO) -> void:
+		var params:=parameters(controls,force,torque)
 		var list:=rd.compute_list_begin()
 		rd.compute_list_bind_compute_pipeline(list,pipeline)
 		var groups:=PackedInt32Array([ceili(maxi(links,bodies*tiles)/64.),ceili(bodies/64.),1])
-		var params:=PackedInt32Array([bodies,links,0,0,0,tiles,impulse_scale,0])
 		for i in steps:
 			rd.compute_list_bind_uniform_set(list,sets[time&1],0)
 			time+=1
-			params[2]=time
-			params[3]=int(emit and i==steps-1)
+			params.encode_s32(8,time)
+			params.encode_s32(12,int(emit and i==steps-1))
 			for phase in 3:
 				if groups[phase]==0: continue
-				params[4]=phase
-				rd.compute_list_set_push_constant(list,params.to_byte_array(),32)
+				params.encode_s32(16,phase)
+				rd.compute_list_set_push_constant(list,params,params.size())
 				rd.compute_list_dispatch(list,groups[phase],1,1)
 				if i+1<steps or phase<2: rd.compute_list_add_barrier(list)
 		rd.compute_list_end()
@@ -188,10 +212,17 @@ func initialize(seed:Assembly) -> bool:
 	operational=true
 	return true
 
-func step(steps:int,publish:=true) -> void:
+## Inputs last for these substeps only. Per roller in insertion order,
+## controls[i] = (steer in radians around +Y, signed drive acceleration
+## in m/s², brake fraction 0..1). Missing controls are neutral. Traction
+## is limited by normal load and the configured Coulomb coefficient.
+## Force (N) and torque about the centre of mass (N m) are world vectors.
+func step(steps:int,publish:=true,controls:=PackedVector3Array(),
+		force:=Vector3.ZERO,torque:=Vector3.ZERO) -> void:
 	if not operational or steps<=0: return
 	tick+=steps
-	RenderingServer.call_on_render_thread(_work.advance.bind(steps,publish))
+	var input:=controls.slice(0,Assembly.Compound.MAX_SUPPORTS)
+	RenderingServer.call_on_render_thread(_work.advance.bind(steps,publish,true,input,force,torque))
 
 func _accept(data:Dictionary,epoch:int) -> void:
 	if operational and epoch==_epoch: state_updated.emit(data)

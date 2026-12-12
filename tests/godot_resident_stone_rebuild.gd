@@ -108,7 +108,7 @@ func sorted_boxes(floating: bool) -> void:
 			check(draw_prefix(sim)==-1,"Detached stone kept a stale draw range")
 		else:
 			check(draw_prefix(sim)==1,"Supported stone lost the sorted draw range")
-			var cold := {"spell":2,"cast_active":true,"field_point":Vector3(4.5,2.5,4.5)*PITCH,
+			var cold := {"field_active":true,"field_point":Vector3(4.5,2.5,4.5)*PITCH,
 					"field_radius":.07,"heat_delta":-90.0}
 			sim.step(1,cold,Vector3.ZERO,false)
 			check(sim.debug_snapshot().ice==1 and draw_prefix(sim)==-1,"Frozen water kept a stale draw range")

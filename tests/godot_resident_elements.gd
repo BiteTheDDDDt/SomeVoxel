@@ -123,14 +123,40 @@ func audit() -> void:
 		check(counted[k] == meta[k], "Material %d inventory differs from actual occupancy" % k)
 	rules.release()
 
-func field(spell: int, location: Vector3i, radius: float = 0.6) -> Dictionary:
-	return {"spell":spell, "cast_active":true, "field_point":point(location), "field_radius":radius, "field_strength":1.0}
+func field(pull_mask: int, location: Vector3i, radius: float = 0.6) -> Dictionary:
+	return {"pull_mask":pull_mask, "field_active":true, "field_point":point(location), "field_radius":radius, "field_strength":1.0}
+
+func field_parameters() -> void:
+	# Arbitrary brush cadence and amplitude must work inside a batch.
+	fresh()
+	var p := Vector3i(6, 1, 6)
+	box(p, Vector3i.ONE, 2)
+	if not upload(): return
+	var cmd := field(0, p)
+	cmd.heat_delta = -30.0
+	cmd.heat_period = 3.0 / 120.0
+	advance(3, cmd)
+	check(meta[2]==1, "Repeated thermal pulse before its period elapsed")
+	advance(1, cmd)
+	check(meta[5]==1, "Second thermal pulse failed to freeze the cell")
+	audit()
+
+	# Count a combined field by the material actually displaced. Both
+	# particles have sufficient initial speed to move one cell on tick 1.
+	fresh()
+	box(p, Vector3i.ONE, 2)
+	box(p+Vector3i.RIGHT, Vector3i.ONE, 15)
+	if not upload(true, PackedFloat32Array([0.,14.,0.,0.,14.,0.])): return
+	var moved := advance(1,field(ElementRules.Pull.WATER | ElementRules.Pull.VINE, p+Vector3i.UP))
+	check(moved.element_field_moves==2 and moved.water_field_moves==1 and moved.vine_moves==1 and
+		moved.wind_moves==0, "A combined field misattributed material movement")
+	audit()
 
 func phases() -> void:
 	fresh()
 	box(Vector3i(10, 1, 10), Vector3i(3, 2, 3), 2)
 	if not upload(): return
-	var cmd := field(2, Vector3i(11, 2, 11))
+	var cmd := field(0, Vector3i(11, 2, 11))
 	cmd.heat_delta = -100.0
 	var cold := advance(1, cmd)
 	check(meta[5] == 18 and cold.frozen == 18, "Cooling must freeze actual resident water")
@@ -140,7 +166,7 @@ func phases() -> void:
 	cmd.heat_delta = 290.0
 	advance(1, cmd)
 	check(meta[13] == 18, "Boiling must populate the steam material")
-	cmd = field(1, Vector3i(11, 2, 11))
+	cmd = field(ElementRules.Pull.WATER, Vector3i(11, 2, 11))
 	cmd.condense = true
 	var recovered := advance(9, cmd)
 	check(recovered.steam_collected > 0 and recovered.air_collected == 0 and meta[2]+meta[13]==18, "Visible steam takes precedence over the climate reserve")
@@ -156,11 +182,11 @@ func wetting() -> void:
 	var wet := advance(72)
 	check(meta[16]==1 and meta[1]==1 and wet.mud_formed==1, "One supported grain must absorb exactly one adjacent donor")
 	check(wet.boiled > 0, "Molten rock exchanges heat with adjacent water")
-	var cmd := field(3, Vector3i(12, 1, 12), .20)
+	var cmd := field(0, Vector3i(12, 1, 12), .20)
 	cmd.heat_delta = 200
 	var dry := advance(1, cmd)
 	check(dry.mud_dried==1 and meta[1]==2 and meta[2]+meta[5]+meta[13]+meta[16]==2, "Drying returns retained sand and water mass")
-	cmd = field(2, Vector3i(25, 1, 12), .6)
+	cmd = field(0, Vector3i(25, 1, 12), .6)
 	cmd.heat_delta = -1000
 	advance(1, cmd)
 	check(meta[14]==0 and meta[3]>0, "Cooling molten rock yields a real solid")
@@ -173,7 +199,7 @@ func jet_and_wind() -> void:
 	box(Vector3i(13,1,15),Vector3i(1,12,6),-3)
 	box(Vector3i(4,1,7),Vector3i(1,1,2),12)
 	if not upload(): return
-	var cmd := field(3,Vector3i(17,4,8),.4)
+	var cmd := field(0,Vector3i(17,4,8),.4)
 	cmd.fire_jet=true
 	cmd.jet_direction=Vector3.RIGHT
 	cmd.jet_origin=point(Vector3i(5,3,8))
@@ -190,7 +216,7 @@ func jet_and_wind() -> void:
 			for z in range(15,21):
 				var raw := wood_at[flat(Vector3i(x,y,z))]
 				check(raw>0 and kind_at[raw-1]==4, "The stone wall must stop a jet before it reaches covered wood")
-	var wind := field(4,Vector3i(5,1,7),1.5)
+	var wind := field(0,Vector3i(5,1,7),1.5)
 	wind.wind_direction=Vector3.RIGHT
 	var off := advance(75,wind)
 	check(off.jet_count==0 and off.wind_moves>0 and meta[12]>=2, "Released jets expire, and wind moves live ash")
@@ -206,15 +232,15 @@ func climate_and_support() -> void:
 	box(Vector3i(3,14,23),Vector3i(38,1,1),4)
 	if not upload(): return
 	var before := advance(1)
-	var cmd := field(1,Vector3i(5,6,6),.21)
+	var cmd := field(ElementRules.Pull.WATER,Vector3i(5,6,6),.21)
 	cmd.condense=true
 	var gathered := advance(60,cmd)
 	check(gathered.air_collected>0 and gathered.air_water+gathered.air_collected==before.air_water, "Condensed droplets debit the coarse atmosphere")
 	check(gathered.support_falls>0, "Unsupported timber falls")
-	var vine := field(5,Vector3i(31,12,9),1.3)
+	var vine := field(ElementRules.Pull.VINE,Vector3i(31,12,9),1.3)
 	var pulled := advance(60,vine)
 	check(pulled.vine_moves>0 and meta[15]==3, "Vine manipulation moves actual segments")
-	var water := field(1,Vector3i(35,8,11),1.2)
+	var water := field(ElementRules.Pull.WATER,Vector3i(35,8,11),1.2)
 	var liquid := advance(40,water)
 	check(liquid.water_field_moves>0 and meta[2]==4+liquid.air_collected, "Water manipulation lifts real liquid")
 	var occ := rd.buffer_get_data(shared[3]).to_int32_array()
@@ -230,7 +256,7 @@ func fire_and_shield() -> void:
 	box(Vector3i(28,1,6),Vector3i(1,6,4),-3)
 	box(Vector3i(29,1,6),Vector3i(1,3,4),4)
 	if not upload(): return
-	var heat := field(3,Vector3i(10,1,6),.40)
+	var heat := field(0,Vector3i(10,1,6),.40)
 	heat.heat_delta=118.0
 	advance(1,heat)
 	heat.field_point=point(Vector3i(10,1,15))
@@ -319,13 +345,13 @@ func frozen_tail() -> void:
 	# Leave a full unused page. Partial final pages already reserve storage.
 	if not upload(true,PackedFloat32Array(),seed,1024): return
 	var p := Vector3i(5,9,16)
-	var gather := field(1,p,.11)
+	var gather := field(ElementRules.Pull.WATER,p,.11)
 	gather.condense=true
 	gather.field_strength=.1
 	advance(12,gather)
 	var pages := rd.buffer_get_data(rules.motion_pages()).to_int32_array()
 	check(pages[1]!=pages[3], "Tail ice must have its own support storage")
-	var cold := field(2,p,.15)
+	var cold := field(0,p,.15)
 	cold.heat_delta=-140.0
 	advance(1,cold)
 	var history := rd.buffer_get_data(rules.structural_history()).to_int32_array()
@@ -339,7 +365,7 @@ func ordinary_motion() -> void:
 	box(Vector3i(8,1,4),Vector3i.ONE,2)
 	if not upload(false,PackedFloat32Array([2.0,0.0,0.0])): return
 	advance(9)
-	check(rd.buffer_get_data(shared[0]).decode_s32(0) > ids[0], "Initial water velocity must coast without a spell")
+	check(rd.buffer_get_data(shared[0]).decode_s32(0) > ids[0], "Initial water velocity must coast without a field")
 	audit()
 
 	fresh()
@@ -348,7 +374,7 @@ func ordinary_motion() -> void:
 	if not upload(false): return
 	advance(72)
 	check(meta[16]==1, "Supported sand must retain its water donor in an ordinary world")
-	var mud := advance(18,field(0,Vector3i(17,1,12),1.0))
+	var mud := advance(18,field(ElementRules.Pull.MUD | ElementRules.Pull.LAVA,Vector3i(17,1,12),1.0))
 	check(rd.buffer_get_data(shared[0]).decode_s32(0) > ids[0], "New mud must respond to sand pull without a prior water cast")
 	check(mud.element_field_moves>0 and mud.water_field_moves==0, "Mud movement was counted as water")
 	audit()
@@ -371,7 +397,7 @@ func ordinary_motion() -> void:
 	var front := first+1
 	check(rd.buffer_get_data(shared[0]).decode_s32(4*front) == ids[front]+1, "The front must spill one cell off the sill")
 	advance(55)
-	check(rd.buffer_get_data(shared[0]).decode_s32(4*front) > ids[front]+1, "Hydraulic spill velocity must coast without a spell")
+	check(rd.buffer_get_data(shared[0]).decode_s32(4*front) > ids[front]+1, "Hydraulic spill velocity must coast without a field")
 	heads.release()
 	audit()
 
@@ -379,7 +405,7 @@ func ordinary_motion() -> void:
 	box(Vector3i(8,1,4),Vector3i.ONE,2)
 	box(Vector3i(9,1,4),Vector3i.ONE,-3)
 	if not upload(false): return
-	advance(3,field(1,Vector3i(11,1,4)))
+	advance(3,field(ElementRules.Pull.WATER,Vector3i(11,1,4)))
 	check(rd.buffer_get_data(rules.buffers[6]).decode_u32(0)==1, "Water pull must schedule the live page")
 	advance(40)
 	check(rd.buffer_get_data(rules.buffers[6]).decode_u32(0)==0, "Stopped water must retire from the motion page list")
@@ -405,7 +431,7 @@ func wetting_sources() -> void:
 	fresh()
 	box(Vector3i(12,1,12),Vector3i.ONE,1)
 	if not upload(false): return
-	var cmd := field(1,Vector3i(12,1,13),.12)
+	var cmd := field(ElementRules.Pull.WATER,Vector3i(12,1,13),.12)
 	cmd.condense=true
 	cmd.field_strength=.1
 	advance(12,cmd)
@@ -465,7 +491,7 @@ func released_water() -> void:
 		forms.release()
 		rules.release()
 		return
-	var cmd := field(1,Vector3i(8,7,4),.9)
+	var cmd := field(ElementRules.Pull.WATER,Vector3i(8,7,4),.9)
 	cmd.merge({"form_style":1,"form_kind":2,"form_point":cmd.field_point,"form_radius":.9})
 	forms.dispatch(cmd,1,1.0/120.0)
 	advance(1,cmd)
@@ -490,14 +516,14 @@ func water_page_conversion() -> void:
 	if not upload(false): return
 	# The first complete page contains only water. The partial second
 	# page also admits future debris. Their order in the list is arbitrary.
-	advance(1,field(1,Vector3i(46,1,26),.1))
+	advance(1,field(ElementRules.Pull.WATER,Vector3i(46,1,26),.1))
 	var list := rd.buffer_get_data(rules.buffers[6],0,20).to_int32_array()
 	check(list[0]==2 and mini(list[3],list[4])<0 and maxi(list[3],list[4])==1,
 			"Only a complete water page can omit material reads")
-	var cold := field(2,anchor,.1)
+	var cold := field(0,anchor,.1)
 	cold.heat_delta=-140.0
 	advance(1,cold)
-	var draw := field(1,Vector3i(2,10,2),1.2)
+	var draw := field(ElementRules.Pull.WATER,Vector3i(2,10,2),1.2)
 	draw.field_strength=2.0
 	advance(15,draw)
 	list=rd.buffer_get_data(rules.buffers[6],0,20).to_int32_array()
@@ -514,7 +540,7 @@ func partial_material_ranges() -> void:
 	# Only the water span was supplied. The last ID is stone.
 	var seed := {"counts":{2:1023,3:1},"id_count":1024,"kind_ranges":{2:Vector2i(0,1023)}}
 	if not upload(false,PackedFloat32Array(),seed): return
-	var draw := field(1,Vector3i(2,10,2),1.2)
+	var draw := field(ElementRules.Pull.WATER,Vector3i(2,10,2),1.2)
 	draw.field_strength=2.0
 	advance(15,draw)
 	var list := rd.buffer_get_data(rules.buffers[6],0,16).to_int32_array()
@@ -531,7 +557,7 @@ func field_move_totals() -> void:
 	speed.resize(3*ids.size())
 	for i in ids.size(): speed[3*i+1]=14.0
 	if not upload(false,speed): return
-	var moved := advance(1,field(1,Vector3i(24,12,14),6.0))
+	var moved := advance(1,field(ElementRules.Pull.WATER,Vector3i(24,12,14),6.0))
 	check(moved.element_field_moves==1040 and moved.water_field_moves==1040
 		and moved.wind_moves==0 and moved.vine_moves==0, "Water counters must sum full and partial workgroups exactly")
 	var after := rd.buffer_get_data(shared[0]).to_int32_array()
@@ -547,6 +573,7 @@ func _initialize() -> void:
 		return
 	for paged in [false,true]:
 		use_pages=paged
+		field_parameters()
 		phases()
 		wetting()
 		jet_and_wind()

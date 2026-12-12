@@ -4,6 +4,7 @@ const BODY_RADIUS := 0.21
 const BODY_HEIGHT := 1.48
 const PACK_LIMIT := 128
 const Techniques = preload("techniques.gd")
+const Elements = preload("elements.gd")
 const INPUT_WORDS := Techniques.INPUT_WORDS
 const STATE_WORDS := Techniques.STATE_WORDS + 6 # Linear impact state at words 200..205.
 const ACTIONS := {"compact": 1, "release": 2, "launch": 3, "impact": 4, "launch_form": 5, "earth_wave": 6}
@@ -228,7 +229,7 @@ func dispatch_tick(commands: Dictionary, input: PackedByteArray, tick: int, dt: 
 		form_until_tick = maxi(form_until_tick, tick + (ceili(1.6 / dt) if act == "launch_form" else 2))
 	# Larger spans (new water or several seed boxes) use unrestricted flow.
 	var rows := water_rows.x > 0 and water_start == first_water_id and water_end == water_start + water_rows.x*water_rows.z
-	if commands.get("cast_active",false) and commands.get("spell",0) in [1,4]: rows = false
+	if Elements.moves_water(commands): rows = false
 	var constants := push_constants(tick,dt,rows)
 	var list := device.compute_list_begin()
 	var phases := PackedInt32Array([0])
