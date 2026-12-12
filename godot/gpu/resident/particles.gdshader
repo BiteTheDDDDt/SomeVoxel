@@ -8,6 +8,9 @@ uniform int texture_shift;
 uniform ivec4 corner_codes;
 uniform int batch_size;
 uniform float interpolation : hint_range(0,1) = 1.0;
+uniform vec3 stone_tint = vec3(0.36,0.28,0.24);
+uniform float course_height = 0.0;
+varying vec3 masonry_position;
 varying flat vec3 tint;
 varying flat float finish;
 
@@ -69,6 +72,7 @@ void vertex() {
     if(material==2u || material==3u) VERTEX=(cell_position+VERTEX)*cell_size;
     else VERTEX=material==0u ? vec3(0.0) : point+VERTEX*cell_size*size;
     finish=0.88;
+    masonry_position=(material==3u && course_height>0.) ? VERTEX : vec3(-1.);
     if(material==1u || extent>1.0) tint=mix(vec3(0.51,0.32,0.16),vec3(0.39,0.23,0.12),min((extent-1.0)/8.0,1.0))*shade;
     else if(material==2u) {
         float crest=0.5+0.5*sin(point.x*9.0+sin(point.z*5.0)+point.z*3.0);
@@ -76,7 +80,7 @@ void vertex() {
         tint=mix(vec3(0.023,0.18,0.18),vec3(0.055,0.285,0.235),top*(0.55+0.35*crest));
         finish=0.34;
     }
-    else if(material==3u || material==8u) tint=vec3(0.36,0.28,0.24)*shade;
+    else if(material==3u || material==8u) tint=stone_tint*shade;
     else if(material==4u || material==7u) tint=vec3(0.38,0.15,0.055)*shade;
     else if(material==5u || material==9u) { tint=vec3(0.34,0.72,0.82)*shade; finish=0.26; }
     else if(material==11u || material==15u) tint=(material==11u?vec3(.18,.36,.11):vec3(.08,.25,.07))*shade;
@@ -88,4 +92,12 @@ void vertex() {
 }
 void fragment() {
     ALBEDO=tint; ROUGHNESS=finish;
+    if(course_height>0. && masonry_position.y>=0.) {
+        float row=masonry_position.y/course_height;
+        float column=(masonry_position.z+masonry_position.x)/(course_height*2.25)+.5*mod(floor(row),2.);
+        vec2 edge=abs(fract(vec2(row,column)+.5)-.5)*vec2(1.,2.25);
+        float tone=fract(52.982*fract(dot(floor(vec2(row,column)),vec2(.06711,.00584))));
+        float seam=min(edge.x,edge.y);
+        ALBEDO=mix(vec3(.35,.314,.26),tint*(.76+.44*tone),smoothstep(.019,.043,seam));
+    }
 }

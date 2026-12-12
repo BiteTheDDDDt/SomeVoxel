@@ -14,6 +14,7 @@ const MIXED = preload("mixed_grains.gd")
 const ELEMENTS = preload("elements.gd")
 const HYDRAULICS = preload("hydraulic_heads.gd")
 const STONE_SUPPORT = preload("stone_support.gd")
+const LinearImpact = preload("linear_impact.gd")
 const FloorSurface = preload("floor_surface.gd")
 const TEXTURE_SHIFT := 11
 const WIDTH := 1<<TEXTURE_SHIFT
@@ -70,6 +71,7 @@ class DeviceWork extends RefCounted:
 	var elements := ELEMENTS.new()
 	var hydraulics := HYDRAULICS.new()
 	var stone_support := STONE_SUPPORT.new()
+	var impactor: LinearImpact
 	var floor_surface: RefCounted
 	var floor_layers := 0
 	var feedback: Callable
@@ -298,6 +300,11 @@ class DeviceWork extends RefCounted:
 		if not stone_support.prepare(rd,shared,interaction.feedback,workspace,shape,edit_floor):
 			error="GPU structural stone support setup failed."
 			return
+		if seed.has("linear_impactor"):
+			impactor = LinearImpact.new()
+			if not impactor.prepare(rd,shared,interaction.feedback,shape,pitch,DT,seed.linear_impactor):
+				error="Invalid linear impactor or unavailable compute pipeline."
+				return
 		inputs.append(binding(8,interaction.feedback))
 		inputs.append(binding(9,stone_support.counters))
 		sets.append(rd.uniform_set_create(inputs,shaders[0],0))
@@ -399,7 +406,7 @@ class DeviceWork extends RefCounted:
 			interaction.water_end = maximum
 		# The dense path has no GPU worklist reset. A held form can crack a
 		# wall before launch, including a form made of water.
-		if int(cmd.get("form_style",0)) != 0:
+		if impactor or int(cmd.get("form_style",0)) != 0:
 			contact_groups=groups
 		if cmd.get("action", "") in ["impact", "launch", "launch_form", "earth_wave"]:
 			contact_groups = groups
@@ -413,6 +420,7 @@ class DeviceWork extends RefCounted:
 			mixed.action(cmd,DT)
 			interaction.dispatch_tick(cmd,input,tick_id,DT)
 			hydraulics.step(tick_id,interaction.water_start,interaction.water_end)
+			if impactor: impactor.advance(tick_id)
 			stone_support.step(tick_id)
 			elements.dispatch(cmd,tick_id,DT)
 			mixed.automatic_pressure(tick_id,cmd,field,pull,DT)
@@ -457,6 +465,7 @@ class DeviceWork extends RefCounted:
 
 	func decode_state(bytes: PackedByteArray, stamp: int) -> Dictionary:
 		var data := INTERACTIONS.decode(bytes)
+		if impactor: impactor.decode(bytes,data)
 		decode_body(bytes, data)
 		data.merge(inventory(bytes.slice(Readback.INVENTORY_AT, Readback.ELEMENTS_AT)), true)
 		data.merge(ELEMENTS.decode(bytes.slice(Readback.ELEMENTS_AT, Readback.DRAW_AT)), true)
@@ -592,6 +601,7 @@ class DeviceWork extends RefCounted:
 		if floor_surface: floor_surface.release()
 		mixed.release()
 		stone_support.release()
+		if impactor: impactor.release()
 		hydraulics.release()
 		if interaction: interaction.release()
 		elements.release()
@@ -706,6 +716,21 @@ func step(steps: int, commands: Dictionary, field: Vector3, pull: bool) -> void:
 
 func floor_material() -> ShaderMaterial:
 	return _floor_material
+
+## Blend the most recent step for slow-motion playback. Collision positions
+## and feedback still refer to the end of the step.
+func set_step_fraction(fraction: float) -> void:
+	if operational:
+		_material.set_shader_parameter("interpolation",clampf(fraction,0.,1.))
+
+## Use for small scenes with no camera culling, so the light can see all
+## exposed faces. A positive course height enables a running bond pattern.
+func set_masonry(color: Color, course_height: float, cast_shadows := true) -> void:
+	if not operational: return
+	_material.set_shader_parameter("stone_tint",Vector3(color.r,color.g,color.b))
+	_material.set_shader_parameter("course_height",maxf(0.,course_height))
+	RenderingServer.instance_geometry_set_cast_shadows_setting(_instance,
+		RenderingServer.SHADOW_CASTING_SETTING_ON if cast_shadows else RenderingServer.SHADOW_CASTING_SETTING_OFF)
 
 # Explicit opt-in for games presenting a world through one active viewport.
 # Without a current camera all exposed grains remain available to every view.

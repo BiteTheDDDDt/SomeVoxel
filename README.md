@@ -236,6 +236,25 @@ After a stronger field or explicit compaction, pressure history stays active
 until the world is reset. Expiring a site preserves the lookup chain for
 other grains that share its hash slot.
 
+A resident seed may include one optional `linear_impactor` for a straight
+positive-X masonry impact. Specify a local front point `front`, `speed`
+(m/s), `mass` (kg), `length` (m), optional `max_crush` (m) and `brake`
+(m/s² after contact). Each of the one to three `bands` is a Vector4 of
+bottom height, top height, half width and front setback in metres.
+`density` (kg/m³) and `fracture_work` (J/kg) describe the stone.
+The solver sweeps the body each 1/120 s, deducts fracture work and shares
+longitudinal momentum with newly detached cells. Existing rubble can be
+pushed again without a second fracture charge. The solver keeps the original
+stone IDs and sends the pieces through ordinary support and contact passes.
+This is a one-axis demonstration model with approximate fragment scatter,
+braking and crush. It does not model vehicle structures or occupant safety.
+
+Feedback adds `impact_front` (local X before crush), `impact_speed`,
+`impact_crush`, `impact_tick` (first contact, zero before impact),
+`impact_broken` (direct fractures) and `impact_work` (joules).
+Use `set_step_fraction` to render between the last two steps. For small
+unculled scenes, `set_masonry` can set a stone tint, brick courses and shadows.
+
 The [resident regression runner](tests/godot_resident_interactions.md) runs
 these GPU tests on inactive Windows desktops and writes logs and a CSV report.
 
