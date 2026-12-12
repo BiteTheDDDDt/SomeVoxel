@@ -80,6 +80,10 @@ before integration. Arbitrary particle seeds start with the full range.
 
 Large pools schedule grain contacts by axis and only look up a neighbour when
 the particle can cross the active face. Each mover consumes its own displacement.
+If all sand IDs form a prefix and no authored mud or coarse grains can supply
+other IDs, the GPU can identify a fine neighbour by ID while the live fine
+count covers the entire prefix. Wetting or packing reduces that count and
+restores ordinary material lookups. Debris always uses its current material.
 When two particles meet head-on, an immutable direction mask gives the positive
 mover sole responsibility for the impulse. The four rounds preserve the dense
 solver's parity order. The GPU stores velocity and remaining displacement in
@@ -93,6 +97,9 @@ slot plus three words for alignment and the live contact count. Only an explicit
 export gathers XYZ triples into this buffer, in at most three batches per field.
 
 Initial velocity, spills, fields and released water shapes activate motion.
+Gravity still checks the grid every tick. For water already at its interpolation
+origin, the flow pass reads velocity and form membership only for a possible
+transfer. Mobile droplets reset an old origin even if the next cell is blocked.
 Releasing or breaking a shape marks the ID pages of its water droplets, including
 on ticks with no new input. The next integration consumes the pending page flags
 and marks pages again only if needed. Field movement totals are reduced per
@@ -106,8 +113,13 @@ next check processes the current live IDs and detaches unsupported components
 on that same check. Loose stone participates in contacts even without any sand.
 When box-seeded stone occupies one contiguous ID span and has more interior
 cells than surface cells, the draw pass visits a list of boundary IDs for those
-boxes. The first fracture or loss of support restores the full scan before the
-next draw. The physics passes always retain every cell.
+boxes. Fracture or lost support restores the full scan before the next draw.
+On large pools the next pack with no further damage rebuilds the list on the
+GPU. Only intact stones surrounded on all six sides by other intact stones
+from the original range can be omitted. The list reserves up to 1 MiB for
+debris and newly exposed surfaces. Overflow keeps the full scan. The counter
+`stone_interior_skipped` reports the number of IDs eligible to skip on the
+next pack. Physics always retains every cell.
 
 For a single viewport, call `set_draw_camera(camera)` with the active `Camera3D`.
 The GPU rejects off-screen grains during packing, including a conservative bound for

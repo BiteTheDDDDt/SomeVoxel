@@ -44,6 +44,7 @@ class DeviceWork extends RefCounted:
 	var pitch: float
 	var maximum: int
 	var groups: int
+	var sand_prefix := 0
 	var contact_groups: int
 	var integration_workers: int
 	var schedule_contacts := false
@@ -125,6 +126,19 @@ class DeviceWork extends RefCounted:
 			end = (boxes[i+7]+volume+127)>>7
 		return Vector2i(mini(first,end),end)
 
+	# Only fine sand can occupy this prefix. Authored mud or coarse
+	# grains could create new fine sand IDs elsewhere when they dry or
+	# split, so a matching live count would no longer prove purity.
+	static func fine_sand_prefix(boxes: PackedInt32Array) -> int:
+		var end := 0
+		for i in range(0,boxes.size(),8):
+			var k := boxes[i+6]
+			if k in [16,18,19,20]: return 0
+			if k!=1: continue
+			if boxes[i+7]!=end: return 0
+			end+=(boxes[i+3]-boxes[i])*(boxes[i+4]-boxes[i+1])*(boxes[i+5]-boxes[i+2])
+		return end
+
 	# First stone ID, number of surface IDs, number of interior IDs.
 	# Only replace a contiguous interval. Each box keeps its own boundary,
 	# including faces touching other boxes or an editable floor.
@@ -193,6 +207,7 @@ class DeviceWork extends RefCounted:
 				error="Could not prepare the editable stone floor."
 				return
 		var shell := stone_shell(boxes)
+		sand_prefix = fine_sand_prefix(boxes)
 		var span := granular_span(boxes,groups)
 		# If the range expands on the device, the same workers stride over
 		# additional groups. An initially empty interval must still dispatch.
@@ -237,9 +252,12 @@ class DeviceWork extends RefCounted:
 		fmt.texture_type=RenderingDevice.TEXTURE_TYPE_2D
 		fmt.usage_bits=RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
 		texture=rd.texture_create(fmt,RDTextureView.new())
-		# The display packet still reads just word zero. Seed writes a stable
-		# surface ID list after the count and compact interval bounds.
-		visible_count=allocate((3+shell.y)*4,PackedInt32Array([0,shell.x,shell.x+shell.y]).to_byte_array())
+		# The display packet still reads just word zero. For large pools
+		# reserve up to 1 MiB for debris and the new walls of excavations.
+		var reserve := mini(shell.z,clampi(shell.y>>2,4096,262144)) if schedule_contacts else 0
+		var end := shell.x+shell.y+shell.z if reserve>0 else 0
+		var header := PackedInt32Array([0,shell.x,shell.x+shell.y,end,0,0,0])
+		visible_count=allocate((header.size()+shell.y+reserve)*4,header.to_byte_array())
 		if not texture.is_valid() or not visible_count.is_valid() or not draw_command.is_valid():
 			error="GPU draw setup failed (texture %s, count %s, indirect command %s)." % [texture.is_valid(),visible_count.is_valid(),draw_command.is_valid()]
 			return
@@ -332,8 +350,8 @@ class DeviceWork extends RefCounted:
 
 	func contact_push(phase: int, field: Vector3, pull: bool, radius := 2.4, strength := 1.0) -> PackedByteArray:
 		var bytes := PackedInt32Array([shape.x,shape.y,shape.z,phase]).to_byte_array()
-		bytes.append_array(PackedFloat32Array([field.x,field.y,field.z,strength if pull else 0.0,pitch,DT,radius,float(maximum)]).to_byte_array())
-		bytes.append_array(PackedInt32Array([groups,int(schedule_contacts),CONTACT_WORKERS,0]).to_byte_array())
+		bytes.append_array(PackedFloat32Array([field.x,field.y,field.z,strength if pull else 0.0,pitch,DT,radius]).to_byte_array())
+		bytes.append_array(PackedInt32Array([sand_prefix,groups,int(schedule_contacts),CONTACT_WORKERS,0]).to_byte_array())
 		return bytes
 
 	func pack(list: int) -> void:

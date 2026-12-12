@@ -167,6 +167,34 @@ func verify_centimeter_support() -> void:
 	print("1 cm GPU foot clearance: ", state.body_position, ", water ", state.water, ", displaced ", state.displaced_water)
 	release_fixture()
 
+func verify_flow_origins() -> void:
+	reset_fixture(Vector3i(12, 6, 8), 0.04)
+	fill_box(Vector3i.ZERO, Vector3i(12, 1, 8), -3)
+	for x in [2, 5, 8]:
+		fill_box(Vector3i(x, 2, 4), Vector3i.ONE, 2)
+	if not upload():
+		return
+	# The first droplet can fall. The other two are still under field
+	# motion, one with a matching interpolation origin and one without.
+	var layer := shape.x * shape.z
+	var old := positions.slice(0, 3)
+	old[2] += layer
+	device.buffer_update(shared[5], 0, 12, old.to_byte_array())
+	device.buffer_update(shared[1], 12, 24, PackedFloat32Array([1,0,0, 0,0.2,0]).to_byte_array())
+	var state := step({})
+	var landed := positions.slice(0, 3)
+	landed[0] -= layer
+	expect(state.water_moves == 1 and device.buffer_get_data(shared[0], 0, 12).to_int32_array() == landed,
+		"Gravity must only transfer the mobile droplet")
+	expect(device.buffer_get_data(shared[5], 0, 12).to_int32_array() == old,
+		"Flow overwrote the origin of a droplet under field motion")
+	old[0] = landed[0]
+	step({})
+	expect(device.buffer_get_data(shared[5], 0, 12).to_int32_array() == old,
+		"A resting droplet must stop interpolating after landing")
+	check_inventory()
+	release_fixture()
+
 func verify_sealed_water() -> void:
 	reset_fixture(Vector3i(15, 42, 15), 0.04)
 	fill_box(Vector3i.ZERO, Vector3i(15, 2, 15), -3)
@@ -193,6 +221,7 @@ func execute() -> void:
 		return
 	verify_interactions()
 	verify_centimeter_support()
+	verify_flow_origins()
 	verify_sealed_water()
 	device.free()
 	quit(int(failed))

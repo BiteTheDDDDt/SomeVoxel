@@ -15,7 +15,8 @@ layout(set=0,binding=9,std430) readonly buffer Support { uint support_events[]; 
 layout(push_constant,std430) uniform Params {
     ivec4 shape; // dimensions and phase, zero is integration
     vec4 field;  // local metres, pull enabled
-    vec4 units;  // pitch, dt, pull radius, ID capacity
+    vec3 units;  // pitch, dt, pull radius
+    uint sand_prefix;
     ivec4 scheduling; // group capacity, use worklist, workers
 } pc;
 
@@ -26,6 +27,13 @@ layout(push_constant,std430) uniform Params {
 #include "storage_pages.glslinc"
 #include "grain_extent.glslinc"
 bool granular(uint k) { return k == 1u || (k >= 7u && k <= 9u); }
+// Packing and wetting retain the original sand IDs. A full inventory
+// therefore proves every ID in a verified prefix is still a fine grain.
+// Always consult the current material for debris and mixed layouts.
+bool peer_grain(int raw) {
+    if(uint(raw)<=pc.sand_prefix && meta[1]==pc.sand_prefix)return true;
+    return granular(kind[raw-1]);
+}
 float get_speed(int a){return uintBitsToFloat(speed_bits[a]);}
 void put_speed(int a,float v){speed_bits[a]=floatBitsToUint(v);}
 // Several fine-grain faces can touch one large cube in the same phase.
@@ -70,7 +78,7 @@ uint integrate(int id, int p) {
     if (v.y<=0 && a.y<=0) {
         ivec3 below=loc-ivec3(0,1,0);
         int support=occupant(below);
-        bool peer=support>0 && granular(kind[support-1]);
+        bool peer=support>0 && peer_grain(support);
         if (support!=0 && !(pulled && peer)) {
             bool impact=peer && v.y< -0.3;
             d.y=impact ? -h : 0;
@@ -116,7 +124,7 @@ void solve_face(int id, int p, int phase,uint round_index) {
     target[k]+=dir;
     int slot=(target[k]<0 || target[k]>=pc.shape[k]) ? -3 : existing_slot(target,q);
     int other=slot>=0 ? cell[slot] : (slot==-3 ? -3 : 0);
-    if (other>0 && granular(kind[other-1])) {
+    if (other>0 && peer_grain(other)) {
         int b=motion_index(other-1,k);
         if(pc.scheduling.y==0) {
             // In the dense path the lower endpoint handles both grains.

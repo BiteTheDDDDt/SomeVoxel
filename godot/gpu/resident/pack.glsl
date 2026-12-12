@@ -7,7 +7,8 @@ layout(set=0,binding=2,std430) readonly buffer Materials { uint kind[]; };
 layout(set=0,binding=3,std430) readonly buffer Occupancy { int cell[]; };
 layout(set=0,binding=4,std430) buffer Meta { uint meta[]; };
 layout(set=0,binding=5,std430) buffer Visible {
-    uint visible_count, stone_first, stone_limit, stone_ids[];
+    uint visible_count, stone_first, stone_limit, stone_end;
+    uint last_fracture, last_detach, rebuild, stone_ids[];
 };
 layout(set=0,binding=6,std430) buffer Draw { uint command[]; };
 layout(rgba16ui,set=0,binding=7) uniform writeonly uimage2D packed_cells;
@@ -18,6 +19,7 @@ layout(push_constant,std430) uniform Params { ivec4 shape; vec4 view; vec4 plane
 #include "storage_pages.glslinc"
 #include "grain_extent.glslinc"
 shared uint n, base, singles, single_base;
+shared uint candidates, candidate_base;
 uint last_slot() {
     ivec2 size=imageSize(packed_cells);
     return uint(size.x*size.y)-1u;
@@ -33,6 +35,19 @@ uint shade_key(uint id) {
 // Positive IDs are opaque cubes. -3 is static scenery.
 // Air and undrawn proxies expose a face.
 bool empty_face(int raw) { return raw<=0 && raw!=-3; }
+// Only a surviving stone from the original contiguous ID interval can
+// permanently hide another. Neither loose debris nor the floor qualifies.
+bool original_stone(int p) {
+    int raw=read_cell(p);
+    return raw>int(stone_first) && raw<=int(stone_end) && kind[raw-1]==3u;
+}
+bool stone_core(int p,ivec3 q) {
+    if(any(equal(q,ivec3(0))) || any(equal(q,pc.shape.xyz-1)))return false;
+    int x=pc.shape.x, layer=x*pc.shape.z;
+    return original_stone(p+1) && original_stone(p-1) &&
+           original_stone(p+x) && original_stone(p-x) &&
+           original_stone(p+layer) && original_stone(p-layer);
+}
 bool in_view(ivec3 q,uint material,ivec3 delta) {
     float width=float(grain_extent(material));
     vec3 point=vec3(q)+vec3(.5*width);
@@ -100,10 +115,13 @@ void main() {
             // No indirect draw runs until the third dispatch has published
             // the instance count. Temporarily count single faces here.
             command[1]=0u;
-            // All impacts, projectiles, waves and large grain contacts
-            // increment FRACTURES. Support loss can also detach stone on
-            // the first tick. Either permanently invalidates the box core.
-            if (events[15]!=0u || support[2]!=0u) meta[29]=0u;
+            // Invalidate before packing the event frame. Wait for a quiet
+            // frame so a sustained fracture rebuilds only after it ends.
+            bool changed=events[15]!=last_fracture || support[2]!=last_detach;
+            last_fracture=events[15]; last_detach=support[2];
+            if(changed)meta[29]=0u;
+            rebuild=uint(!changed && stone_end!=0u && meta[29]==0u);
+            if(rebuild!=0u)stone_limit=stone_first;
         }
         return;
     }
@@ -115,6 +133,12 @@ void main() {
             uint cubes=(n+group_size-1u)/group_size, last=last_slot();
             command[1]=cubes+(singles+faces-1u)/faces;
             visible_count=n+singles;
+            // Never publish a partial list. Once full, keep scanning every
+            // ID because the original stone interior can only shrink.
+            if(rebuild!=0u) {
+                if(stone_limit>=stone_end || stone_limit-stone_first>uint(stone_ids.length()))stone_end=0u;
+                else meta[29]=stone_end-stone_limit;
+            }
             // One texture, one indirect command. The first batches read
             // complete cubes forwards. The rest read quads backwards.
             write_slot(0u,uvec4(cubes&65535u,cubes>>16u,last&65535u,last>>16u));
@@ -130,14 +154,21 @@ void main() {
     if(id-lane>=count-skipped)return; // whole workgroup, before all barriers
     if(skipped!=0u && id>=stone_first)
         id=id<stone_limit ? stone_ids[id-stone_first] : id+skipped;
-    if(lane==0u) {n=0u;singles=0u;}
+    if(lane==0u) {n=0u;singles=0u;candidates=0u;}
     barrier();
     bool live=false; int p=-1; uint material=0u, slot=0u;
+    uint entry=0xffffffffu;
     ivec3 xyz=ivec3(0);
     if(id<count) {
         p=pos[id]; material=kind[id];
         int row=p/pc.shape.x;
         xyz=ivec3(p%pc.shape.x,row/pc.shape.z,row%pc.shape.z);
+        // This dispatch still draws the entire world. Build the next list
+        // before any exposure, camera or interpolation test.
+        if(rebuild!=0u && id>=stone_first && id<stone_end) {
+            if(material==3u && p>=0 && stone_core(p,xyz))material=0u;
+            else entry=atomicAdd(candidates,1u);
+        }
         // A compacted projectile protrudes beyond its single occupancy cell.
         live=p>=0 && material>0u && (material==6u || grain_extent(material)>1 || exposed(p,xyz));
     }
@@ -163,7 +194,10 @@ void main() {
     barrier();
     if(lane==0u && n>0u) base=atomicAdd(visible_count,n);
     if(lane==0u && singles>0u) single_base=atomicAdd(command[1],singles);
+    if(lane==0u && candidates>0u) candidate_base=atomicAdd(stone_limit,candidates)-stone_first;
     barrier();
+    if(entry!=0xffffffffu && candidate_base+entry<uint(stone_ids.length()))
+        stone_ids[candidate_base+entry]=id;
     if(live) {
         // X:11, Z:11, Y:10 avoids integer division in every vertex.
         // Unusually shaped grids use their full linear world index.

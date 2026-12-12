@@ -4,7 +4,8 @@ layout(local_size_x=128) in;
 layout(set=0,binding=0,std430) buffer Positions { int pos[]; };
 layout(set=0,binding=1,std430) buffer Materials { uint kind[]; };
 layout(set=0,binding=2,std430) writeonly buffer Visible {
-    uint visible_count, stone_first, stone_limit, stone_ids[];
+    uint visible_count, stone_first, stone_limit, stone_end;
+    uint last_fracture, last_detach, rebuild, stone_ids[];
 };
 layout(push_constant,std430) uniform Box { ivec4 lo_kind; ivec4 size_base; ivec4 world; } b;
 #include "grain_extent.glslinc"

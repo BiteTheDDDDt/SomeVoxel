@@ -40,6 +40,44 @@ func touch_masks(sim, tail: int, write: bool) -> void:
 				rd.buffer_get_data(scratch,(13+tail)*4,4).decode_s32(0)))
 	RenderingServer.force_sync()
 
+func sand_prefix() -> void:
+	var boxes := PackedInt32Array([14,2,8,16,4,10,1,0, 13,2,8,14,3,10,1,8,
+			15,8,9,16,9,10,1,10, 24,2,24,25,3,25,3,11])
+	check(Solver.DeviceWork.fine_sand_prefix(boxes)==11, "Adjacent sand ranges must form one prefix")
+	for k in [1,16,18,19,20]:
+		var more := boxes.duplicate()
+		more.append_array(PackedInt32Array([32,8,8,40,16,16,k,12]))
+		check(Solver.DeviceWork.fine_sand_prefix(more)==0, "An external sand source was ignored")
+
+	# The eleventh grain lands on a newly packed body inside the prefix.
+	# Compare all four state arrays with material lookups forced on.
+	var seed := {"boxes":boxes, "id_count":12, "floor_layers":2}
+	var sim := Solver.new()
+	var reference := Solver.new()
+	for world in [sim,reference]:
+		root.add_child(world)
+		if not world.initialize(Vector3i(64,40,48),0.04,SMALL_CAP,seed):
+			check(false,world.last_error)
+			return
+	RenderingServer.call_on_render_thread(func() -> void: reference._work.sand_prefix=0)
+	var target := Vector3(15,3,9)*0.04
+	var cmds := [{}, {"action":"compact","action_id":1,"point":target,"compact_extent":2,"radius":0.15},
+			{}, {"action":"release","action_id":2,"point":target,"radius":0.2}, {}]
+	for i in cmds.size():
+		for world in [sim,reference]:
+			world.step([1,1,22,1,8][i],cmds[i],Vector3.ZERO,false)
+		var state := sim.export_state()
+		var full := reference.export_state()
+		check(state.sand==[11,1,1,11,11][i] and state.sand_mass==11, "Unexpected fine sand inventory")
+		if i==2:
+			check(state.positions[10]==15+64*(9+48*4) and state.velocities[31]==0.0,
+				"The falling grain did not come to rest on the packed body")
+		for key in ["positions","kinds","velocities","travel"]:
+			check(state[key]==full[key], "Sand prefix changed %s at stage %d" % [key,i])
+	for world in [sim,reference]:
+		world.shutdown()
+		world.queue_free()
+
 func nonprefix() -> void:
 	# The first block is a single stone resting on the 128-cube below.
 	# The sand interval begins one ID into group 16384. After invalidation,
@@ -160,6 +198,7 @@ func excavated_floor() -> void:
 	sim.queue_free()
 
 func run() -> void:
+	sand_prefix()
 	nonprefix()
 	floating_stone()
 	excavated_floor()

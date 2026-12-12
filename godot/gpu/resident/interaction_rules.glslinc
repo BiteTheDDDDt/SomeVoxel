@@ -65,12 +65,13 @@ void flow(int id,int phase) {
     if(id>=min(pc.clock_span.y,int(meta[0])))return;
     if(kind[id]!=2u || pos[id]<0)return;
     int at=pos[id], plane=dims().x*dims().z;
-    if(phase==8){
+    // A stationary ID already has the right interpolation origin. Only
+    // check velocity and form membership for movers or a possible transfer.
+    bool reset_origin=phase==8 && previous[id]!=at;
+    if(reset_origin){
         if(!flow_mobile(id))return;
         previous[id]=at;
     }
-    // Only the first vertical sweep updates interpolation for stationary
-    // water. In later sweeps fetch motion and form data only for candidates.
     int y=at/plane;
     if(phase==8 || phase==9) {
         int parity=(phase-8+(tick()&1))&1;
@@ -78,7 +79,7 @@ void flow(int id,int phase) {
         if(y+dy<0 || y+dy>=dims().y)return;
         int dest=at+dy*plane,raw=read_cell(dest);
         if(dy<0 ? raw!=0 : (raw<=0 || kind[raw-1]!=1u || member(raw-1)))return;
-        if(phase==9 && !flow_mobile(id))return;
+        if(!reset_origin && !flow_mobile(id))return;
         if(swap_with_target(id,dest))atomicAdd(s[dy<0 ? WATER_MOVES : SWAPS],1);
         return;
     }
