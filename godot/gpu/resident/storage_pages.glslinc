@@ -12,6 +12,13 @@ bool editable_floor(){
 }
 int floor_mask_start(){return cell.length()-2-FLOOR_QUEUE_SIZE-GRID_SIZE.x*GRID_SIZE.z;}
 bool intact_virtual_floor(int index){
+    // Static column counts follow the page pool. Keep the marker positive
+    // so editable-floor passes skip this layout and pack uses read_cell().
+    if(cell[2]==0x7fffffff) {
+        if(index<0)return true;
+        int area=GRID_SIZE.x*GRID_SIZE.z;
+        return index/area<cell[cell.length()-area+index%area];
+    }
     if(cell[2]>=0)return index<cell[2];
     if(index>=-cell[2])return false;
     int layer=GRID_SIZE.x*GRID_SIZE.z;

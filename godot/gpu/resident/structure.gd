@@ -10,7 +10,7 @@ const SOURCE = preload("structure.glsl")
 const HZ := 720
 const MAX_BODIES := 4096
 const HEADER := Assembly.Compound.WORDS
-const LOAD_COUNT := 1+8+32
+const LOAD_COUNT := 1+8+32+8
 const DIAGNOSTICS := 16
 var operational := false
 var last_error := ""
@@ -72,12 +72,14 @@ class DeviceWork extends RefCounted:
 		parts=seed.compound.part_count
 		storage(maxi(1,bodies*(1+parts))*32)
 		storage((HEADER+48*bodies+DIAGNOSTICS)*4)
-		storage(maxi(1,bodies*tiles)*4)
+		storage(maxi(1,(bodies+1+parts)*tiles)*4)
 		storage(slots*3*64)
 		storage(HEADER*4,seed.compound.config.to_byte_array())
 		storage((bodies+LOAD_COUNT)*32)
 		storage(maxi(1,links)*48,seed.constitutive.to_byte_array())
 		storage(slots*16,seed.surfaces.to_byte_array())
+		storage(seed.terrain.size()*4,seed.terrain.to_byte_array())
+		storage(8*16)
 		if not error.is_empty(): return
 		rd.buffer_update(buffers[5],0,HEADER*4,seed.compound.state.to_byte_array())
 		for parity in 2:
@@ -118,8 +120,18 @@ class DeviceWork extends RefCounted:
 		return params
 
 	func advance(steps:int,publish:bool,emit:=true,controls:=PackedVector3Array(),
-			force:=Vector3.ZERO,torque:=Vector3.ZERO) -> void:
+			force:=Vector3.ZERO,torque:=Vector3.ZERO,strikes:=PackedVector4Array()) -> void:
 		var params:=parameters(controls,force,torque)
+		if not strikes.is_empty():
+			var contacts:=PackedVector4Array()
+			for hit in strikes:
+				if hit.is_finite() and hit.w>0.: contacts.append(hit)
+				if contacts.size()==8: break
+			strikes=contacts
+		if not strikes.is_empty():
+			var buffer:=strikes.to_byte_array()
+			rd.buffer_update(buffers[13],0,buffer.size(),buffer)
+			params.encode_s32(28,strikes.size())
 		var list:=rd.compute_list_begin()
 		rd.compute_list_bind_compute_pipeline(list,pipeline)
 		var groups:=PackedInt32Array([ceili(maxi(links,bodies*tiles)/64.),ceili(bodies/64.),1])
@@ -218,12 +230,14 @@ func initialize(seed:Assembly) -> bool:
 ## in m/s², brake fraction 0..1). Missing controls are neutral. Traction
 ## is limited by normal load and the configured Coulomb coefficient.
 ## Force (N) and torque about the centre of mass (N m) are world vectors.
+## Optional contacts already included in the wrench are (local xyz, dissipated
+## watts). These excite the panel and fasteners without applying force twice.
 func step(steps:int,publish:=true,controls:=PackedVector3Array(),
-		force:=Vector3.ZERO,torque:=Vector3.ZERO) -> void:
+		force:=Vector3.ZERO,torque:=Vector3.ZERO,strikes:=PackedVector4Array()) -> void:
 	if not operational or steps<=0: return
 	tick+=steps
 	var input:=controls.slice(0,Assembly.Compound.MAX_SUPPORTS)
-	RenderingServer.call_on_render_thread(_work.advance.bind(steps,publish,true,input,force,torque))
+	RenderingServer.call_on_render_thread(_work.advance.bind(steps,publish,true,input,force,torque,strikes.duplicate()))
 
 func _accept(data:Dictionary,epoch:int) -> void:
 	if operational and epoch==_epoch: state_updated.emit(data)

@@ -13,9 +13,22 @@ var bodies := PackedFloat32Array()
 var links := PackedFloat32Array()
 var compound:=Compound.new()
 var constitutive:=PackedFloat32Array()
+var terrain:=PackedFloat32Array([0.,0.,0.,0.,1.,0.,0.,0.])
 var surfaces:=PackedFloat32Array()
 var _edges := {}
 var _neighbours := []
+
+## Row-major (height, loose fraction, water depth, friction scale) per vertex.
+## The optional height field is immutable for the lifetime of the device work.
+func set_terrain(origin:Vector2,pitch:float,size:Vector2i,cells:PackedFloat32Array,particle_bed:=false) -> bool:
+	if not origin.is_finite() or not is_finite(pitch) or pitch<=0. or mini(size.x,size.y)<2: return false
+	if cells.size()!=size.x*size.y*4: return false
+	for i in range(0,cells.size(),4):
+		var v:=Vector4(cells[i],cells[i+1],cells[i+2],cells[i+3])
+		if not v.is_finite() or v.y<0. or v.y>1. or minf(v.z,v.w)<0.: return false
+	terrain=PackedFloat32Array([size.x,size.y,origin.x,origin.y,pitch,float(particle_bed),0.,0.])
+	terrain.append_array(cells)
+	return true
 
 func add_voxel(center: Vector3, side: float, kg: float,
 		velocity:=Vector3.ZERO, spin:=Vector3.ZERO) -> int:
@@ -52,7 +65,7 @@ func bond(a:int,b:int,limits:=MORTAR,internal:=false,overburden:=0.) -> bool:
 		var tolerance:=s*.001
 		if absf(d.length()-2.*s)>tolerance or absf(d[d.max_axis_index()]-2.*s)>tolerance: return false
 		inv=maxf(inv,bodies[b*STRIDE+3])
-	elif internal or b== -1 and not is_equal_approx(_position(a).y,s): return false
+	elif internal or b== -1 and terrain[0]==0. and not is_equal_approx(_position(a).y,s): return false
 	_edges[key]=_edges.size()+1
 	# Bound explicit translation and bending stiffness by the lighter
 	# element's mass and angular inertia at this integration cadence.
@@ -68,6 +81,7 @@ func bond(a:int,b:int,limits:=MORTAR,internal:=false,overburden:=0.) -> bool:
 	return true
 
 func valid_layout() -> bool:
+	if terrain.size()<8 or terrain[4]<=0. or terrain.size()!=8+4*int(terrain[0])*int(terrain[1]): return false
 	if bodies.size()!=_neighbours.size()*STRIDE or links.size()!=_edges.size()*LINK or surfaces.size()!=_neighbours.size()*4:
 		return false
 	if constitutive.size()!=_edges.size()*12 or compound==null:

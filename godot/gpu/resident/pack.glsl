@@ -14,6 +14,8 @@ layout(set=0,binding=6,std430) buffer Draw { uint command[]; };
 layout(rgba16ui,set=0,binding=7) uniform writeonly uimage2D packed_cells;
 layout(set=0,binding=8,std430) readonly buffer Events { uint events[]; };
 layout(set=0,binding=9,std430) readonly buffer Support { uint support[]; };
+layout(set=0,binding=10,std430) readonly buffer Regions { vec4 regions[]; };
+vec3 mapped(ivec3 p) { return vec3(p)+regions[p.z/int(regions[0].w)].xyz; }
 layout(push_constant,std430) uniform Params { ivec4 shape; vec4 view; vec4 planes[6]; } pc;
 #define GRID_SIZE pc.shape.xyz
 #include "storage_pages.glslinc"
@@ -53,7 +55,7 @@ bool stone_core(int p,ivec3 q) {
 }
 bool in_view(ivec3 q,uint material,ivec3 delta) {
     float width=float(grain_extent(material));
-    vec3 point=vec3(q)+vec3(.5*width);
+    vec3 point=mapped(q)+vec3(.5*width);
     // Conservative half extents for particles.gdshader, in cells. Reject a
     // swept box only if both interpolation endpoints miss the same plane.
     float radius=material==6u ? 1.076 : width*.501;
@@ -202,7 +204,7 @@ void main() {
         if(live && pc.view.w>=0. && (material==2u || material==3u) &&
            all(greaterThan(xyz,ivec3(0))) && all(lessThan(xyz,GRID_SIZE-1))) {
             uint mask=7u;
-            vec3 center=vec3(xyz)+.5;
+            vec3 center=mapped(xyz)+.5;
             if(pc.view.w==0.) {
                 // A shared draw list must support either sign on each axis.
                 // Internal quads meeting an outer edge can win a depth tie.

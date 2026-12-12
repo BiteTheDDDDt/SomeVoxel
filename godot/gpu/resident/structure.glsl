@@ -55,6 +55,19 @@ vec3 external_torque(uint i) { return vec3(loads[i].angular.xyz)*(1./(float(pc.p
 struct History { vec4 rule; vec4 slip; vec4 bend; };
 layout(set=0,binding=10,std430) buffer Plasticity { History memory[]; };
 layout(set=0,binding=11,std430) readonly buffer Surfaces { vec4 surface[]; };
+layout(set=0,binding=12,std430) readonly buffer Terrain {
+    vec4 dims; // width, rows, origin X and Z
+    vec4 spacing;
+    vec4 samples[];
+} soil;
+layout(set=0,binding=13,std430) readonly buffer Contacts { vec4 strikes[]; };
+// Sparse, stable-order reduction of reactions. One bit per touching
+// voxel saves scanning every reaction separately for each released box.
+uint hit_tile(uint index,uint tile) { return (count()+index)*pc.pass.y+tile; }
+void mark_hit(uint index,uint id) {
+    atomicOr(masks[hit_tile(index,id>>5u)],1u<<(id&31u));
+}
+#include "terrain.glslinc"
 #include "compound_shape.glslinc"
 #include "compound.glslinc"
 #include "solid_contact.glslinc"
@@ -187,9 +200,11 @@ void spall(uint i,inout Body b,float closing,vec3 normal) {
             c.v.xyz*=1.-.55*DT;
             c.p.xyz+=DT*c.v.xyz;
             c.q=integrate(c.q,c.w.xyz);
-            if(c.p.y<c.p.w) {
-                c.p.y=c.p.w;
-                c.v.xyz*=vec3(.69,-.34,.69);
+            vec3 n;
+            float h=surface_at(c.p.xz,n).x+c.p.w;
+            if(c.p.y<h) {
+                c.p.y=h;
+                c.v.xyz=.69*c.v.xyz-1.03*min(0.,dot(c.v.xyz,n))*n;
                 c.w.xyz*=.59;
                 if(dot(c.v.xyz,c.v.xyz)<.009) c.w.w=1.;
             }
@@ -236,7 +251,6 @@ void body_step(uint i) {
     }
     float closing=0.;
     vec3 normal=vec3(0.);
-    hits[i]=Reaction(vec4(0.),vec4(0.));
     if(rig[0].w>0.) compound_contact(i,a,impulse,torque,closing,normal);
     if(!anchored) ground_contact(a,surface[i].x,impulse,torque,closing,normal);
     for(uint tile=0u;tile<pc.pass.y;tile++) {
@@ -272,6 +286,8 @@ void main() {
     if(pc.pass.x==0u) {
         if(i<pc.sizes.y) joint_step(i);
         if(i<count()*pc.pass.y) candidates(i);
+        for(uint k=i;k<(1u+uint(cfg[1].z))*pc.pass.y;k+=64u*gl_NumWorkGroups.x)
+            masks[count()*pc.pass.y+k]=0u;
     } else if(pc.pass.x==1u) {
         if(i<count()) body_step(i);
     } else if(i==0u && rig[0].w>0.) compound_step();

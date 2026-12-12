@@ -7,14 +7,26 @@ uniform float cell_size;
 uniform int texture_shift;
 uniform ivec4 corner_codes;
 uniform int batch_size;
+uniform int region_depth=0;
+uniform vec3 region_shift[16];
 uniform float interpolation : hint_range(0,1) = 1.0;
 uniform vec3 stone_tint = vec3(0.36,0.28,0.24);
 uniform vec3 water_side = vec3(0.023,0.18,0.18);
 uniform vec3 water_top = vec3(0.055,0.285,0.235);
 uniform float course_height = 0.0;
-varying vec3 masonry_position;
+uniform bool fine_surface = false;
+varying vec3 surface_data;
+varying flat uint fine_kind;
 varying flat vec3 tint;
 varying flat float finish;
+
+// The three clockwise quads of a complete particle can also form the
+// upper, middle and lower strips of an octagon. No cutout or depth write.
+vec2 drop_corner(uint strip, int corner) {
+    int row=int(strip)+(corner>=2 ? 1 : 0);
+    vec2 rim=(row==0 || row==3) ? vec2(.382683,.923880) : vec2(.923880,.382683);
+    return rim*vec2((corner==0 || corner==3) ? -1. : 1.,row<2 ? 1. : -1.);
+}
 
 vec3 grid_center(uint p) {
     if (grid_size.x<=2048 && grid_size.z<=2048 && grid_size.y<=1024)
@@ -36,9 +48,11 @@ void vertex() {
     float extent=material>=18u && material<=20u ? float(2u<<(material-18u)) :
         (material>=22u && material<=24u ? float(2u<<(material-22u)) : 1.0);
     vec3 cell_position=grid_center(a);
+    if(region_depth>0) cell_position+=region_shift[clamp(int(cell_position.z)/region_depth,0,15)];
     bool masked=(b&0x80000000u)!=0u;
-    if(!single && interpolation!=1.0) {
-        vec3 previous_offset=masked ?
+    vec3 previous_offset=vec3(0.);
+    if(!single && (interpolation!=1.0 || fine_surface)) {
+        previous_offset=masked ?
             vec3(float((b>>10u)&31u),float((b>>15u)&31u),float((b>>20u)&31u))-vec3(15.0) :
             vec3(float((b>>10u)&127u),float((b>>17u)&127u),float((b>>24u)&127u))-vec3(63.0);
         cell_position+=previous_offset*(1.0-interpolation);
@@ -71,11 +85,62 @@ void vertex() {
     }
     // Shared water and stone corners must round to the same world position.
     // Add integer grid offsets before scaling to avoid subpixel depth ties.
+    vec3 local_corner=VERTEX;
     if(material==2u || material==3u) VERTEX=(cell_position+VERTEX)*cell_size;
     else VERTEX=material==0u ? vec3(0.0) : point+VERTEX*cell_size*size;
     finish=0.88;
-    masonry_position=(material==3u && course_height>0.) ? VERTEX : vec3(-1.);
-    if(material==1u || extent>1.0) tint=mix(vec3(0.51,0.32,0.16),vec3(0.39,0.23,0.12),min((extent-1.0)/8.0,1.0))*shade;
+    fine_kind=0u;
+    surface_data=(material==3u && course_height>0.) ? VERTEX : vec3(-1.);
+    if(fine_surface && material==1u) {
+        // Both size and colour follow the original ID, even after a page move.
+        float grain=float(id_shade)/15.;
+        float moving=smoothstep(.25,1.65,length(previous_offset));
+        float width=mix(.94+.048*grain,.32+.35*grain,moving);
+        VERTEX=point+local_corner*(cell_size*width);
+        surface_data=local_corner-.5*NORMAL;
+        NORMAL=normalize(NORMAL+(1.17+moving)*surface_data);
+        tint=mix(vec3(.50,.251,.086),vec3(.86,.505,.191),grain);
+        finish=.92-.11*grain;
+        fine_kind=1u;
+    }
+    else if(fine_surface && material==2u) {
+        // A complete, unmasked record exposes all three camera-facing
+        // sides. During interpolation the packer omits cover information.
+        if(!single && !masked && interpolation==1.0) {
+            vec2 rim=drop_corner(side,VERTEX_ID&3);
+            // Stretch an airborne drop along the last GPU cell crossing
+            // in camera space. Use a shorter exposure near the camera.
+            vec2 flow=-(MODELVIEW_NORMAL_MATRIX*previous_offset).xy;
+            float speed=length(flow);
+            vec2 axis=speed>.001?flow/speed:vec2(1.,0.);
+            float grain=float(id_shade)/15.;
+            float spray=smoothstep(.01,.93,length(previous_offset));
+            float width=mix(.32+.09*grain,.084+.105*grain,spray);
+            vec2 span=width*rim+axis*dot(rim,axis)*min(.54,.234*speed);
+            span*=mix(.32,1.,smoothstep(.26,2.05,-center_view.z));
+            VERTEX=point+transpose(MODELVIEW_NORMAL_MATRIX)*vec3(span*cell_size,0.);
+            surface_data=vec3(rim,spray);
+            tint=mix(water_top,vec3(.80,.964,1.),.26+spray*(.31+.34*grain))*shade;
+            finish=.19;
+            fine_kind=3u;
+        } else {
+            // Evaluate at the exact shared grid corners. Only normals and
+            // colour change, so the top meets every exposed side without gaps.
+            float top=max(NORMAL.y,0.);
+            vec2 ripple=sin(vec2(dot(VERTEX.xz,vec2(6.2,11.7)),
+                                 dot(VERTEX.xz,vec2(13.9,-4.8)))+VERTEX.y*4.3);
+            float crest=dot(ripple,vec2(.61,.39));
+            vec2 slopes=.064*vec2(ripple.x+ripple.y,ripple.x-ripple.y);
+            NORMAL=normalize(NORMAL+vec3(slopes.x,.14*(local_corner.y+.5),slopes.y));
+            float film=mix(.17+.21*local_corner.y,.48+.21*crest,top);
+            float foam=top*.32*smoothstep(.80,.99,crest);
+            surface_data=mix(mix(water_side,water_top,film),vec3(.82,.96,1.),foam);
+            tint=vec3(1.);
+            finish=.29;
+            fine_kind=2u;
+        }
+    }
+    else if(material==1u || extent>1.0) tint=mix(vec3(0.51,0.32,0.16),vec3(0.39,0.23,0.12),min((extent-1.0)/8.0,1.0))*shade;
     else if(material==2u) {
         float crest=0.5+0.5*sin(point.x*9.0+sin(point.z*5.0)+point.z*3.0);
         float top=step(0.7,NORMAL.y);
@@ -94,9 +159,23 @@ void vertex() {
 }
 void fragment() {
     ALBEDO=tint; ROUGHNESS=finish;
-    if(course_height>0. && masonry_position.y>=0.) {
-        float row=masonry_position.y/course_height;
-        float column=(masonry_position.z+masonry_position.x)/(course_height*2.25)+.5*mod(floor(row),2.);
+    if(fine_surface && fine_kind!=0u) {
+        if(fine_kind==1u) {
+            float corner=dot(surface_data,surface_data);
+            ALBEDO*=1.035-.62*corner*corner;
+        } else if(fine_kind==2u) {
+            ALBEDO=surface_data;
+        } else {
+            vec2 uv=surface_data.xy;
+            float r2=dot(uv,uv);
+            NORMAL=normalize(vec3(uv*.63,sqrt(max(0.,1.-r2))+.24));
+            EMISSION=tint*(.15+.29*surface_data.z);
+            ALBEDO=mix(tint,vec3(.79,.96,1.),.48*r2*r2);
+        }
+    }
+    else if(course_height>0. && surface_data.y>=0.) {
+        float row=surface_data.y/course_height;
+        float column=(surface_data.z+surface_data.x)/(course_height*2.25)+.5*mod(floor(row),2.);
         vec2 edge=abs(fract(vec2(row,column)+.5)-.5)*vec2(1.,2.25);
         float tone=fract(52.982*fract(dot(floor(vec2(row,column)),vec2(.06711,.00584))));
         float seam=min(edge.x,edge.y);

@@ -21,6 +21,7 @@ layout(set=0,binding=11,std430) readonly buffer Config { vec4 cfg[]; };
 layout(set=0,binding=12,std430) buffer External { Load loads[]; };
 layout(set=0,binding=13,std430) buffer Workspace { uint best[]; };
 layout(set=0,binding=14,std430) readonly buffer Held { int scratch[]; };
+layout(set=0,binding=15,std430) readonly buffer Regions { vec4 regions[]; };
 layout(push_constant,std430) uniform Params {
     ivec4 grid;         // shape and phase
     vec4 origin;        // lower corner in structure coordinates, pitch
@@ -45,7 +46,9 @@ vec3 rotate3(vec4 q,vec3 v) { return v+2.*cross(q.xyz,cross(q.xyz,v)+q.w*v); }
 vec4 conj(vec4 q) { return q*vec4(-1,-1,-1,1); }
 vec3 position(int index) {
     int row=index/pc.grid.x;
-    return pc.origin.xyz+(vec3(index%pc.grid.x,row/pc.grid.z,row%pc.grid.z)+.5)*pc.origin.w;
+    ivec3 ijk=ivec3(index%pc.grid.x,row/pc.grid.z,row%pc.grid.z);
+    vec3 shift=regions[ijk.z/int(regions[0].w)].xyz;
+    return pc.origin.xyz+(vec3(ijk)+shift+.5)*pc.origin.w;
 }
 int address(ivec3 c) { return c.x+pc.grid.x*(c.z+pc.grid.z*c.y); }
 bool inside(ivec3 c) { return all(greaterThanEqual(c,ivec3(0))) && all(lessThan(c,GRID_SIZE)); }
@@ -104,12 +107,15 @@ Collider body(uint index) {
     }
     return b;
 }
-float distance_to(Collider b,vec3 arm,out vec3 n,out float retreat) {
+float distance_to(Collider b,vec3 arm,out vec3 n,out float retreat,out int support) {
     vec3 p=rotate3(conj(b.q),arm);
     float distance;
     retreat=0.;
+    support=-1;
     if(b.profile) {
-        distance=compound_sdf(p+cfg[0].xyz,n,retreat);
+        vec3 local=p+cfg[0].xyz;
+        distance=profile_distance(local,n,support);
+        if(support<0 && panel_face(local,n)) retreat=panel_state(local).y;
     } else {
         vec3 d=abs(p)-b.extent;
         vec3 outside=max(d,vec3(0.));
@@ -128,10 +134,17 @@ float distance_to(Collider b,vec3 arm,out vec3 n,out float retreat) {
 
 // Select the largest predicted overlap. The distance field is evaluated
 // before crossing the surface so fast impacts keep their incoming normal.
-float contact(Collider b,vec3 arm,vec3 v,out vec3 n,out vec3 slip,out float depth) {
+float contact(Collider b,vec3 arm,vec3 v,out vec3 n,out vec3 slip,out float depth,out int support) {
     float retract;
-    float d=distance_to(b,arm,n,retract);
+    float d=distance_to(b,arm,n,retract,support);
     slip=v-b.v-cross(b.w,arm)+rotate3(b.q,vec3(retract,0.,0.));
+    if(support>=0) {
+        vec4 roller=cfg[80+support*5];
+        float spin=rotate3(conj(b.q),b.v).x/roller.w;
+        vec3 r=rotate3(conj(b.q),arm)+cfg[0].xyz-roller.xyz;
+        r.y-=support_offset(support);
+        slip-=rotate3(b.q,cross(vec3(0.,0.,-spin),r));
+    }
     depth=.5*pc.origin.w-d;
     return depth+DT*max(0.,-dot(slip,n));
 }
@@ -147,27 +160,34 @@ void gather(uint group) {
         abs(rotate3(b.q,vec3(0,0,h.z)));
     // The material solver permits speeds up to 32.4 m/s per axis.
     radius+=vec3(1.5*pc.origin.w+DT*(32.4+length(b.w)*length(h)));
-    vec3 p=b.p-pc.origin.xyz;
-    vec3 end=p+DT*b.v;
-    ivec3 lo=max(ivec3(0),ivec3(floor((min(p,end)-radius)/pc.origin.w)));
-    ivec3 hi=min(GRID_SIZE,ivec3(ceil((max(p,end)+radius)/pc.origin.w)));
-    ivec3 size=hi-lo;
-    if(any(lessThanEqual(size,ivec3(0)))) return;
-    int plane=size.x*size.z;
-    int lane=group<pc.shape.y?0:int(group-pc.shape.y)+1;
-    int stride=b.profile?64*(pc.forms.w+1):64;
-    for(int i=64*lane+int(gl_LocalInvocationIndex);i<plane*size.y;i+=stride) {
-        ivec3 coord=lo+ivec3(i%size.x,i/plane,(i/size.x)%size.z);
-        int at=address(coord);
-        int id=read_cell(coord,at)-1;
-        if(id<0 || uint(id)>=meta[0] || category(kind[id])>=3u || pos[id]!=at || held(id)) continue;
-        vec3 n,slip;
-        float depth;
-        vec3 arm=position(at)+clamp(get_travel(id),-pc.origin.w,pc.origin.w)-b.p;
-        float overlap=contact(b,arm,read_velocity(id),n,slip,depth);
-        if(overlap<=1.e-6) continue;
-        uint rank=uint(clamp(overlap*100000.,1.,524287.));
-        atomicMax(best[16+id],(rank<<13u)|(index+1u));
+    int span=int(regions[0].w);
+    vec3 start=(b.p-pc.origin.xyz)/pc.origin.w;
+    vec3 end=start+DT*b.v/pc.origin.w;
+    vec3 low=min(start,end)-radius/pc.origin.w;
+    vec3 high=max(start,end)+radius/pc.origin.w;
+    for(int r=0;r<regions.length();r++) {
+        vec3 shift=regions[r].xyz;
+        ivec3 lo=max(ivec3(0,0,r*span),ivec3(floor(low-shift)));
+        ivec3 hi=min(ivec3(GRID_SIZE.xy,(r+1)*span),ivec3(ceil(high-shift)));
+        ivec3 size=hi-lo;
+        if(any(lessThanEqual(size,ivec3(0)))) continue;
+        int plane=size.x*size.z;
+        int lane=group<pc.shape.y?0:int(group-pc.shape.y)+1;
+        int stride=b.profile?64*(pc.forms.w+1):64;
+        for(int i=64*lane+int(gl_LocalInvocationIndex);i<plane*size.y;i+=stride) {
+            ivec3 coord=lo+ivec3(i%size.x,i/plane,(i/size.x)%size.z);
+            int at=address(coord);
+            int id=read_cell(coord,at)-1;
+            if(id<0 || uint(id)>=meta[0] || category(kind[id])>=3u || pos[id]!=at || held(id)) continue;
+            vec3 n,slip;
+            float depth;
+            vec3 arm=position(at)+clamp(get_travel(id),-pc.origin.w,pc.origin.w)-b.p;
+            int support;
+            float overlap=contact(b,arm,read_velocity(id),n,slip,depth,support);
+            if(overlap<=1.e-6) continue;
+            uint rank=uint(clamp(overlap*100000.,1.,524287.));
+            atomicMax(best[16+id],(rank<<13u)|(index+1u));
+        }
     }
 }
 
@@ -210,7 +230,24 @@ void exchange_momentum(int id,uint owner) {
     vec3 p=position(at)+clamp(get_travel(id),-pc.origin.w,pc.origin.w);
     vec3 v=read_velocity(id), arm=p-b.p, n, slip;
     float depth;
-    contact(b,arm,v,n,slip,depth);
+    int support;
+    contact(b,arm,v,n,slip,depth,support);
+    if(support>=0 && k==2u) {
+        vec4 roller=cfg[80+support*5];
+        float h=rotate3(conj(b.q),arm).y+cfg[0].y-roller.y-support_offset(support);
+        // Exclude airborne spray. A submerged patch needs a wet column
+        // reaching the bed, not just a single drop hitting the tyre.
+        float immersion=clamp(h+roller.w+.5*pc.origin.w,0.,roller.w*2.);
+        int plane=pc.grid.x*pc.grid.z;
+        int down=at-plane;
+        for(int layer=0;layer<16 && down>=0;layer++,down-=plane) {
+            int raw=read_cell(down);
+            if(raw<0) break;
+            if(raw==0) { immersion=0.; break; }
+            if(kind[raw-1]!=2u) break;
+        }
+        atomicMax(loads[pc.shape.x+41u+uint(support)].linear.x,int(immersion*1000.));
+    }
     float approach=-dot(n,slip);
     float m=mass(k);
     float total=float(loads[owner].linear.w)/QUANT;
@@ -231,6 +268,26 @@ void exchange_momentum(int id,uint owner) {
         float wet=clamp(depth/pc.origin.w,0.,1.);
         dv-=wet*share*(.085*tangent+vec3(0.,9.81*DT,0.));
     }
+    // A rolling contact compresses loose media against the bed. Resolve
+    // the displaced material toward the free surface and tread shoulders
+    // instead of repeatedly pushing the same ID into a blocked down face.
+    // Redirect only energy already in the collision. The recoil below uses
+    // the final particle velocity, including its lateral and vertical terms.
+    bool drainage=false;
+    if(support>=0 && (k==1u || k==2u) && approach>1. && n.y<.05) {
+        vec4 roller=cfg[80+support*5];
+        vec3 local=rotate3(conj(b.q),arm)+cfg[0].xyz-roller.xyz;
+        float side=local.z>=0.?1.:-1.;
+        float edge=clamp(abs(local.z)/cfg[81+support*5].x,0.,1.);
+        float lift=k==2u?.84:.53;
+        vec3 out_dir=rotate3(b.q,vec3(0.,0.,side));
+        vec3 stream=normalize(out_dir*(.59+.58*edge)+vec3(0.,lift,0.)+vec3(n.x,0.,n.z)*.56);
+        vec3 redirected=.87*length(dv)*stream;
+        vec3 flow=b.v+cross(b.w,arm)-v;
+        float available=max(0.,2.*dot(flow,stream));
+        dv=stream*min(length(redirected),available);
+        drainage=dv.y*DT>.15*pc.origin.w;
+    }
     bool intact=k==3u;
     if(intact && speed>pc.density.w) {
         atomicExchange(kind[id],8u);
@@ -244,7 +301,8 @@ void exchange_momentum(int id,uint owner) {
     if(!intact) {
         for(int axis=0;axis<3;axis++) velocity[motion_index(id,axis)]=out_v[axis];
         if(k==2u) atomicOr(page[id>>10u].x,MOTION);
-        if(depth>pc.origin.w*.28) displace(id,n,depth);
+        if(drainage) displace(id,normalize(dv+vec3(0.,dv.y*.68,0.)),max(4.*pc.origin.w,depth));
+        else if(depth>pc.origin.w*.28) displace(id,n,depth);
     }
     // Fixed-point additions are independent of lane order. A non-yielding
     // stone's support carries the opposite impulse into the terrain.
@@ -267,6 +325,10 @@ void exchange_momentum(int id,uint owner) {
     if(any(notEqual(j,ivec3(0)))) {
         uint type=category(k);
         atomicAdd(best[type],1u);
+        if(b.profile && type<2u) {
+            atomicAdd(best[13u+type],1u);
+            atomicAdd(best[15],uint(round(length(impulse)*256.)));
+        }
         atomicAdd(best[owner<pc.shape.x?5:6],1u);
         atomicAdd(best[7u+type],uint(round(length(impulse)*256.)));
         for(int axis=0;axis<3;axis++) atomicAdd(best[10+axis],uint(int(round(impulse[axis]*4096.))));

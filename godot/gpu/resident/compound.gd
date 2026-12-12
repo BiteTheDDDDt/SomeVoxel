@@ -8,6 +8,8 @@ const NODE := 24
 const PART := 152
 const SENSOR := 280
 const DISTANCE := 312
+const DAMAGE := 320 # per mount: fraction, absorbed J, peak N s, last tick
+const PATCH := 400 # per support: load N, slip m/s, water depth m, sink m
 const WORDS := 128*4
 const MAX_NODES := 32
 const MAX_PARTS := 8
@@ -127,12 +129,18 @@ func roller(center:Vector3,radius:float,half_width:float,spring:Vector4,
 
 ## A breakaway box releases at the specified local permanent shortening.
 ## Its launch energy is a fraction of plastic work at the mounting point.
+## Optional failure = absorbed J at rupture, load spreading distance,
+## minimum closing speed and absorbed fraction of local impact work.
 func part(p:Vector3,half:Vector3,kg:float,limit:float,direction:Vector3,
-		energy:float,spin:Vector3) -> bool:
+		energy:float,spin:Vector3,failure:=Vector4.ZERO) -> bool:
+	if failure!=Vector4.ZERO:
+		if not failure.is_finite() or minf(failure.x,failure.y)<=0. or failure.z<0.: return false
+		if failure.w<=0. or failure.w>1.: return false
 	if part_count>=MAX_PARTS or not p.is_finite() or not half.is_finite() or half[half.min_axis_index()]<=0.: return false
 	if not is_finite(kg) or kg<=0. or kg+_attached_mass>=state[3]: return false
 	if not is_finite(limit) or limit<=0. or not spin.is_finite() or not direction.is_finite(): return false
 	if not is_finite(energy) or energy<0. or energy>1. or (energy>0. and direction.is_zero_approx()): return false
+	_store(120+part_count,failure)
 	var k:=48+4*part_count
 	var d:=direction.normalized()
 	_store(k,Vector4(p.x,p.y,p.z,limit))

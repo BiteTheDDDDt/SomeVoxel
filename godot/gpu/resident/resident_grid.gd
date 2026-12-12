@@ -3,11 +3,29 @@ extends RefCounted
 const PAGE_THRESHOLD := 0x10000000
 const TILE := 8
 const PAGE_CELLS := 512
+# Larger than any valid row-major position (the grid limit is 2^30 cells).
+const COLUMN_FLOOR := 0x7fffffff
 var directory_prefix := PackedInt32Array()
 var initial_pages := 0
 var reserve_pages := 0
 var storage_bytes := 0
 const FLOOR_QUEUE_SIZE := 4096
+
+static func valid_columns(shape:Vector3i, seed:Dictionary) -> bool:
+	if shape.x*shape.y*shape.z < PAGE_THRESHOLD or seed.has("floor_layers") or seed.has("editable_floor"):
+		return false
+	if typeof(seed.floor_columns) != TYPE_PACKED_INT32_ARRAY: return false
+	var columns:PackedInt32Array = seed.floor_columns
+	if columns.size() != shape.x*shape.z: return false
+	for height:int in columns:
+		if height<0 or height>shape.y: return false
+	return true
+
+func upload_columns(rd:RenderingDevice, grid:RID, columns:PackedInt32Array) -> bool:
+	# Last X*Z words, indexed by x + X*z. The tail starts after any
+	# alignment padding, beyond all initial pages and recycling slots.
+	var bytes := columns.to_byte_array()
+	return rd.buffer_update(grid,storage_bytes-bytes.size(),bytes.size(),bytes)==OK
 
 static func floor_extra_words(shape: Vector3i) -> int:
 	return shape.x*shape.z + FLOOR_QUEUE_SIZE + 2
@@ -102,8 +120,12 @@ func configure(shape: Vector3i, seed: Dictionary) -> void:
 	var tag_start := 8 + directory.size()
 	var page_data_start := tag_start + reserve_pages
 	storage_bytes = (page_data_start + (initial_pages + reserve_pages) * PAGE_CELLS) * 4
-	if editable_floor:
+	var floor_code := -floor_end if editable_floor else floor_end
+	if seed.has("floor_columns"):
+		floor_code = COLUMN_FLOOR
+		storage_bytes = (storage_bytes+4*shape.x*shape.z+15)&~15
+	elif editable_floor:
 		storage_bytes = 4*floor_storage_words(storage_bytes/4,shape)
-	directory_prefix = PackedInt32Array([directory_size.x, directory_size.z, -floor_end if editable_floor else floor_end, tag_start,
+	directory_prefix = PackedInt32Array([directory_size.x, directory_size.z, floor_code, tag_start,
 		page_data_start, initial_pages, reserve_pages, 0])
 	directory_prefix.append_array(directory)

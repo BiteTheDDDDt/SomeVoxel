@@ -11,7 +11,7 @@ $binary = if (Test-Path -LiteralPath $Godot -PathType Leaf) {
 }
 $cases = @(Get-ChildItem -LiteralPath $PSScriptRoot -File -Filter 'godot_resident_*.gd' | Sort-Object Name)
 if ($Module -eq 'Structure') {
-    $cases = @($cases | Where-Object BaseName -in 'godot_resident_structure','godot_resident_lattice','godot_resident_actuation')
+    $cases = @($cases | Where-Object BaseName -in 'godot_resident_structure','godot_resident_lattice','godot_resident_actuation','godot_resident_terrain')
 }
 if (-not $cases.Count) { throw 'No resident tests found.' }
 

@@ -64,6 +64,7 @@ class DeviceWork extends RefCounted:
 	var pipelines: Array[RID] = []
 	var sets: Array[RID] = []
 	var texture: RID
+	var region_table: RID
 	var visible_count: RID
 	var draw_command: RID
 	var view_planes := PackedFloat32Array()
@@ -195,8 +196,15 @@ class DeviceWork extends RefCounted:
 		if shape.x * shape.y * shape.z >= PagedGrid.PAGE_THRESHOLD:
 			paged = PagedGrid.new()
 			paged.configure(shape, seed)
+			if paged.storage_bytes>0xffffffff:
+				error="GPU occupancy storage exceeds the addressable buffer size."
+				return
 			shared.append(allocate(paged.storage_bytes, paged.directory_prefix.to_byte_array(), true))
 			paged.directory_prefix = PackedInt32Array()
+			if seed.has("floor_columns") and shared[3].is_valid():
+				if not paged.upload_columns(rd,shared[3],seed.floor_columns):
+					error="Could not upload the static column floor."
+					return
 		else:
 			var words:=shape.x*shape.y*shape.z
 			if edit_floor: words=PagedGrid.floor_storage_words(words,shape)
@@ -289,9 +297,18 @@ class DeviceWork extends RefCounted:
 		if not interaction.prepare(rd,shared,shape,pitch,maximum,elements.motion_pages(),boxes):
 			error="GPU material interaction setup failed. " + str(interaction.error)
 			return
+		var regions:PackedVector3Array=seed.get("regions",PackedVector3Array())
+		var origin:Vector3=seed.get("grid_origin",Vector3.ZERO)
+		if regions.is_empty(): regions.append(origin)
+		var offsets:=PackedVector4Array()
+		var depth:=shape.z/regions.size()
+		for i in regions.size():
+			var shift:Vector3=(regions[i]-origin)/pitch-Vector3(0,0,i*depth)
+			offsets.append(Vector4(shift.x,shift.y,shift.z,depth))
+		region_table=allocate(offsets.size()*16,offsets.to_byte_array())
 		if seed.has("structure"):
 			coupling=GridExchange.new()
-			if not coupling.prepare(rd,shape,pitch,maximum,shared,interaction,elements.motion_pages(),seed):
+			if not coupling.prepare(rd,shape,pitch,maximum,shared,interaction,elements.motion_pages(),seed,region_table):
 				error="GPU structure exchange setup failed. "+coupling.error
 				return
 		if not readback.prepare(rd,shape,shared,interaction.feedback,elements.feedback_buffer(),visible_count,coupling):
@@ -321,6 +338,7 @@ class DeviceWork extends RefCounted:
 		draw_inputs.append(binding(7,texture,true))
 		draw_inputs.append(binding(8,interaction.feedback))
 		draw_inputs.append(binding(9,stone_support.counters))
+		draw_inputs.append(binding(10,region_table))
 		sets.append(rd.uniform_set_create(draw_inputs,shaders[1],0))
 		if not sets[0].is_valid() or not sets[1].is_valid():
 			error="Material compute bindings are incompatible with this renderer."
@@ -626,7 +644,7 @@ class DeviceWork extends RefCounted:
 		elements.release()
 		for rid: RID in sets:
 			if rid.is_valid() and rd.uniform_set_is_valid(rid): rd.free_rid(rid)
-		for group: Array in [pipelines,shaders,[texture,visible_count,workspace],shared]:
+		for group: Array in [pipelines,shaders,[texture,visible_count,workspace,region_table],shared]:
 			for rid: RID in group:
 				if rid.is_valid(): rd.free_rid(rid)
 
@@ -648,6 +666,31 @@ func initialize(grid: Vector3i, pitch: float, count: int, seed: Dictionary) -> b
 	var initialized := int(seed.get("id_count", pos.size()))
 	var particle_spans: Array[Vector3i] = []
 	var floor_layers := int(seed.get("floor_layers", 0))
+	if seed.has("regions") and not seed.regions is PackedVector3Array:
+		last_error="Expected a PackedVector3Array of region origins."
+		return false
+	var regions:PackedVector3Array=seed.get("regions",PackedVector3Array())
+	if not regions.is_empty():
+		if regions.size()>16 or grid.z%regions.size()!=0 or not seed.has("floor_columns"):
+			last_error="Regions need equal depth slabs with solid floor columns."
+			return false
+		for offset in regions:
+			if not offset.is_finite():
+				last_error="Invalid region origin."
+				return false
+	if seed.has("floor_columns") and not PagedGrid.valid_columns(grid,seed):
+		last_error = "Expected a paged world with one floor_columns height per XZ cell, exclusive of uniform or editable floors."
+		return false
+	if regions.size()>1:
+		# The occupancy solver sees consecutive slabs. A solid boundary
+		# prevents ordinary flow between nonadjacent physical regions.
+		var columns:PackedInt32Array=seed.floor_columns
+		for i in range(1,regions.size()):
+			var first:=i*grid.x*(grid.z/regions.size())
+			for x in grid.x:
+				if columns[first+x]<grid.y and columns[first+x-grid.x]<grid.y:
+					last_error="Region slabs must be separated by a full-height wall."
+					return false
 	if initialized > count or floor_layers < 0 or floor_layers > grid.y or boxes.size() % 8 != 0 or (volume >= PagedGrid.PAGE_THRESHOLD and not terrain.is_empty()) or (seed.get("editable_floor",false) and (floor_layers<1 or floor_layers>32)):
 		last_error = "Invalid GPU occupancy seed."
 		return false
@@ -695,7 +738,19 @@ func initialize(grid: Vector3i, pitch: float, count: int, seed: Dictionary) -> b
 	for i in range(0,transforms.size(),12):
 		transforms[i]=1; transforms[i+5]=1; transforms[i+10]=1
 	RenderingServer.multimesh_set_buffer(_multimesh,transforms)
-	RenderingServer.multimesh_set_custom_aabb(_multimesh,AABB(Vector3.ZERO,Vector3(grid)*pitch).grow(pitch*2))
+	var bounds:=AABB(Vector3.ZERO,Vector3(grid)*pitch)
+	if not regions.is_empty():
+		var origin:Vector3=seed.get("grid_origin",Vector3.ZERO)
+		var depth:=grid.z/regions.size()
+		var offsets:=PackedVector3Array()
+		offsets.resize(16)
+		bounds=AABB(regions[0]-origin,Vector3.ZERO)
+		for i in regions.size():
+			offsets[i]=(regions[i]-origin)/pitch-Vector3(0,0,i*depth)
+			bounds=bounds.merge(AABB(regions[i]-origin,Vector3(grid.x,grid.y,depth)*pitch))
+		_material.set_shader_parameter("region_shift",offsets)
+		_material.set_shader_parameter("region_depth",depth)
+	RenderingServer.multimesh_set_custom_aabb(_multimesh,bounds.grow(pitch*2))
 	_work=DeviceWork.new()
 	_work.mixed.authored=particle_spans
 	_work.shape=grid; _work.pitch=pitch; _work.maximum=count; _work.interaction=INTERACTIONS.new()
@@ -744,6 +799,9 @@ func floor_material() -> ShaderMaterial:
 func set_step_fraction(fraction: float) -> void:
 	if operational:
 		_material.set_shader_parameter("interpolation",clampf(fraction,0.,1.))
+
+func set_fine_surface(enabled:bool) -> void:
+	if operational: _material.set_shader_parameter("fine_surface",enabled)
 
 func set_water_tint(side:Color,top:Color) -> void:
 	if not operational: return

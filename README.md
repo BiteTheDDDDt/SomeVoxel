@@ -248,12 +248,28 @@ builds a blank Godot project and exercises the standalone module on Vulkan.
 Games own controller state, input bindings and action selection. A roller
 takes an optional final `contact_brake` flag, off by default. If enabled
 it applies the configured brake on first contact. For controlled motion
-pass `structure.step(steps, publish, controls, force, torque)`.
+pass `structure.step(steps, publish, controls, force, torque, strikes)`.
 `controls` is a PackedVector3Array in roller order. Each entry is steering
 angle around +Y in radians, signed drive acceleration in m/s² and brake
 fraction in [0,1]. World-space force (N) and torque about the centre of
 mass (N m) act for this batch only. The world solver accepts the same
-three optional fields in its command dictionary.
+four optional fields in its command dictionary. Use at most eight
+`strikes` (PackedVector4Array of model-space xyz and dissipated watts)
+to attribute contact work already included in that wrench. A drive
+force alone never damages a mount. `Compound.part` accepts an optional
+failure rule in joules, spread in metres, minimum speed in m/s and
+absorbed fraction. `rig[Compound.DAMAGE+4*i .. +3]` reports failure
+fraction, absorbed work, peak impulse and most recent hit tick.
+
+`Assembly.set_terrain(origin, pitch, size, cells, particle_bed)` takes
+a row-major XZ field with height in metres, loose fraction, water depth
+and friction scale per vertex. Rolling patches, profiles, loose parts,
+rigid voxels and chips use its bilinear surface. Each support writes
+load in N, slip in m/s, water depth and sink in metres to four floats
+starting at `Compound.PATCH+4*i`. On a coupled particle bed set the last
+argument true. Roller immersion then comes from contacting water IDs
+and the grid supplies the fluid drag. A standalone field uses analytical
+water resistance. See [terrain tests](tests/godot_resident_terrain.gd).
 
 For scene geometry outside the rigid assembly, `Structure.PlanarContact`
 provides stateless CPU contact queries for an oriented footprint against
@@ -295,6 +311,21 @@ func build_sample() -> void:
     if world.initialize(Vector3i(32,32,32), .1, 1, seed):
         world.step(1, {}, Vector3.ZERO, false)
 ```
+
+For paged worlds with relief, `seed.floor_columns` optionally supplies
+a PackedInt32Array of solid layer counts indexed by x + grid.x * z.
+Counts range from zero to grid.y. Use this in place of the uniform or
+editable floor fields. Match these steps to the continuous surface on
+the assembly when simulating rolling supports on a granular bed.
+For separated material deposits, `seed.regions` can assign 1–16 physical
+lower corners to equal Z slabs of a single paged grid. Supply origins in
+assembly coordinates, and seal adjacent slabs with full-height columns.
+The solver's material IDs, cell indices and fields use storage coordinates.
+Coupling, camera culling and drawing translate to physical coordinates.
+A rolling support can redirect material toward the free surface. It
+receives recoil from the final velocity change of the same particle ID.
+`set_fine_surface(true)` uses motion and exposed faces to shade loose
+grains and spray. It does not change the physics or spawn particles.
 
 `grid_origin` is the lower corner of the grid in assembly coordinates.
 Align the rendered grid node to this origin. The optional `coupling`
@@ -338,7 +369,9 @@ The three chip poses per body each hold a centre, radius and quaternion.
 `exchange` includes cumulative contact counts by medium (0–2), rock
 failures (3), successful displacements (4), voxel and compound contacts
 (5–6), impulse magnitudes by medium (7–9, units of 1/256 N s) and signed
-total body impulse (10–12, units of 1/4096 N s). The latter counters are
+total body impulse (10–12, units of 1/4096 N s). Slots 13–14 count sand
+and water reactions on the primary compound only. Slot 15 sums their
+absolute impulses in units of 1/256 N s. The counters are
 quantized separately from solver loads. Use `debug_structure()` to
 inspect the full bond, plasticity and chip state synchronously.
 

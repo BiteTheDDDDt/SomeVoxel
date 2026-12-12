@@ -45,10 +45,15 @@ void free_part(int index,inout vec3 reaction,inout vec3 moment) {
     uint item=count()+1u+uint(index);
     vec3 j=external_impulse(item), t=external_torque(item);
     uint base=count()*uint(index+1);
-    for(uint i=0u;i<count();i++) {
-        Reaction hit=hits[base+i];
-        j+=hit.impulse.xyz;
-        t+=cross(hit.point.xyz,hit.impulse.xyz);
+    for(uint tile=0u;tile<pc.pass.y;tile++) {
+        uint mask=masks[hit_tile(uint(index+1),tile)];
+        while(mask!=0u) {
+            uint i=32u*tile+uint(findLSB(mask));
+            mask&=mask-1u;
+            Reaction hit=hits[base+i];
+            j+=hit.impulse.xyz;
+            t+=cross(hit.point.xyz,hit.impulse.xyz);
+        }
     }
     float mass=rig[b+2].w;
     // A released part can be trapped between the carrier and debris.
@@ -80,21 +85,23 @@ void free_part(int index,inout vec3 reaction,inout vec3 moment) {
     vec4 q=integrate(old,rotate3(half_q,rotate3(conj(half_q),momentum)/inertia));
     spin=rotate3(q,rotate3(conj(q),momentum)/inertia);
     p+=DT*v;
-    vec3 up=rotate3(conj(q),vec3(0.,1.,0.));
+    vec3 n;
+    vec4 ground=surface_at(p.xz,n);
+    vec3 up=rotate3(conj(q),n);
     vec3 corner=-sign(up)*size;
-    float penetration=-p.y-dot(up,corner);
+    float penetration=(ground.x-p.y)*n.y-dot(up,corner);
     if(penetration>0.) {
-        p.y+=penetration;
+        p+=n*penetration;
         vec3 r=rotate3(q,corner);
         vec3 slip=v+cross(spin,r);
-        vec3 lateral=vec3(slip.x,0.,slip.z);
+        vec3 lateral=slip-dot(slip,n)*n;
         float speed=length(lateral);
         vec3 tangent=lateral/max(speed,1e-6);
-        vec3 normal_arm=rotate3(conj(q),cross(r,vec3(0.,1.,0.)));
-        float jn=1.15*max(-slip.y,0.)/(1.+dot(normal_arm,normal_arm/inertia));
+        vec3 normal_arm=rotate3(conj(q),cross(r,n));
+        float jn=1.15*max(-dot(slip,n),0.)/(1.+dot(normal_arm,normal_arm/inertia));
         vec3 friction_arm=rotate3(conj(q),cross(r,tangent));
-        float jt=min(.58*jn,speed/(1.+dot(friction_arm,friction_arm/inertia)));
-        vec3 impulse=vec3(0.,jn,0.)-jt*tangent;
+        float jt=min(.58*ground.w*jn,speed/(1.+dot(friction_arm,friction_arm/inertia)));
+        vec3 impulse=n*jn-jt*tangent;
         v+=impulse;
         spin+=rotate3(q,rotate3(conj(q),cross(r,impulse))/inertia);
         spin*=.97;
@@ -116,13 +123,15 @@ void profile_ground(vec3 centre,vec4 q,vec3 v,vec3 omega,float mass,inout vec3 j
         for(int side=-1;side<=1;side+=2) {
             float z=width*float(side);
             vec3 r=rotate3(q,vec3(profile_point(i,z),z)-cfg[0].xyz);
-            float penetration=-centre.y-r.y;
+            vec3 n;
+            vec4 ground=surface_at(centre.xz+r.xz,n);
+            float penetration=(ground.x-centre.y-r.y)*n.y;
             if(penetration<=0.) continue;
             vec3 u=v+cross(omega,r);
-            vec3 arm=rotate3(conj(q),cross(r,vec3(0.,1.,0.)));
-            float normal=mass*max(0.,min(2.,.16*penetration/DT)-u.y)/(1.+dot(arm,inv*arm));
-            vec3 slip=vec3(u.x,0.,u.z);
-            vec3 f=vec3(0.,normal,0.)-slip*min(.25*mass,cfg[0].w*normal/max(length(slip),1e-6));
+            vec3 arm=rotate3(conj(q),cross(r,n));
+            float normal=mass*max(0.,min(2.,.16*penetration/DT)-dot(u,n))/(1.+dot(arm,inv*arm));
+            vec3 slip=u-dot(u,n)*n;
+            vec3 f=n*normal-slip*min(.25*mass,ground.w*cfg[0].w*normal/max(length(slip),1e-6));
             force+=f;
             moment+=cross(r,f);
             contacts++;
@@ -131,6 +140,30 @@ void profile_ground(vec3 centre,vec4 q,vec3 v,vec3 omega,float mass,inout vec3 j
     float scale=1./max(1.,.5*float(contacts));
     j+=scale*force;
     torque+=scale*moment;
+}
+
+// Apportion contact work by proximity to the still attached boxes. The
+// denominator caps total absorbed work even where several mounts overlap.
+void absorb(vec3 p,float impulse,float speed,float work) {
+    float weights[8];
+    float sum=0.;
+    for(int i=0;i<int(cfg[1].z);i++) {
+        vec4 rule=cfg[120+i];
+        weights[i]=0.;
+        if(rule.x<=0. || speed<rule.z || rig[PART_SLOT+4*i].w>0.) continue;
+        vec3 d=max(vec3(0.),abs(p-cfg[48+4*i].xyz)-cfg[49+4*i].xyz);
+        float w=max(0.,1.-length(d)/rule.y);
+        weights[i]=w*w;
+        sum+=weights[i];
+    }
+    if(sum==0.) return;
+    for(int i=0;i<int(cfg[1].z);i++) {
+        if(weights[i]<=0.) continue;
+        vec4 rule=cfg[120+i], prev=rig[80+i];
+        float share=weights[i]/max(1.,sum);
+        float joules=prev.y+work*share*rule.w;
+        rig[80+i]=vec4(min(1.,joules/rule.x),joules,max(prev.z,impulse*share),float(tick()));
+    }
 }
 
 void compound_step() {
@@ -151,26 +184,49 @@ void compound_step() {
     vec4 readings[MAX_SENSORS];
     int sensors=int(cfg[1].w);
     for(int i=0;i<sensors;i++) readings[i]=vec4(0.);
-    for(uint i=0u;i<count();i++) {
-        vec4 hit=hits[i].impulse;
-        float j2=dot(hit.xyz,hit.xyz);
-        if(j2<1.e-12) continue;
-        vec3 arm=hits[i].point.xyz-centre;
-        vec3 p=rotate3(conj(q),arm)+cfg[0].xyz;
-        j+=hit.xyz;
-        torque+=cross(arm,hit.xyz);
-        if(rig[3].w==0.) rig[3].w=float(tick());
-        if(hit.w>0.) {
-            ivec4 index;
-            vec4 shape=panel_weights(p,index);
-            vec4 f=-dot(hit.xyz,forward)*shape;
-            for(int k=0;k<4;k++) load[index[k]]+=f[k];
+    for(uint tile=0u;tile<pc.pass.y;tile++) {
+        uint mask=masks[hit_tile(0u,tile)];
+        while(mask!=0u) {
+            uint i=32u*tile+uint(findLSB(mask));
+            mask&=mask-1u;
+            vec4 hit=hits[i].impulse;
+            float j2=dot(hit.xyz,hit.xyz);
+            if(j2<1.e-12) continue;
+            vec3 arm=hits[i].point.xyz-centre;
+            vec3 p=rotate3(conj(q),arm)+cfg[0].xyz;
+            float closing=hits[i].point.w;
+            absorb(p,sqrt(j2),closing,.5*sqrt(j2)*closing);
+            j+=hit.xyz;
+            torque+=cross(arm,hit.xyz);
+            if(rig[3].w==0.) rig[3].w=float(tick());
+            if(hit.w>0.) {
+                ivec4 index;
+                vec4 shape=panel_weights(p,index);
+                vec4 f=-dot(hit.xyz,forward)*shape;
+                for(int k=0;k<4;k++) load[index[k]]+=f[k];
+            }
+            for(int k=0;k<sensors;k++) {
+                vec4 low=cfg[32+2*k], high=cfg[33+2*k];
+                float threshold=max(readings[k].w,low.w);
+                if(j2>threshold*threshold && all(greaterThanEqual(p,low.xyz)) && all(lessThan(p,high.xyz)))
+                    readings[k]=vec4(p,sqrt(j2));
+            }
         }
-        for(int k=0;k<sensors;k++) {
-            vec4 low=cfg[32+2*k], high=cfg[33+2*k];
-            float threshold=max(readings[k].w,low.w);
-            if(j2>threshold*threshold && all(greaterThanEqual(p,low.xyz)) && all(lessThan(p,high.xyz)))
-                readings[k]=vec4(p,sqrt(j2));
+    }
+    for(uint i=0u;i<pc.pass.w;i++) {
+        vec3 p=strikes[i].xyz;
+        float joules=strikes[i].w*DT;
+        // The force already includes the reaction. Use the dissipated
+        // work and contact-point velocity only for the internal load.
+        vec3 u=v+cross(omega,rotate3(q,p-cfg[0].xyz));
+        float speed=max(1.,length(u));
+        float impulse=min(2.*joules/speed,DT*length(pc.force.xyz));
+        absorb(p,impulse,speed,joules);
+        if(panel_count()>0 && p.x>cfg[6].z) {
+            ivec4 index;
+            vec4 f=panel_weights(p,index)*min(impulse,DT*max(0.,-dot(pc.force.xyz,forward)));
+            for(int k=0;k<4;k++) load[index[k]]+=f[k];
+            if(rig[3].w==0.) rig[3].w=float(tick());
         }
     }
     for(int k=0;k<sensors;k++) if(rig[SENSOR_SLOT+k].w==0.) rig[SENSOR_SLOT+k]=readings[k];
@@ -190,12 +246,16 @@ void compound_step() {
         }
         int k=48+4*i;
         vec4 mount=panel_state(cfg[k].xyz);
-        if(mount.z<cfg[k].w) continue;
+        bool local_failure=cfg[120+i].x>0.;
+        if(local_failure && cfg[k].x<=cfg[6].z) mount=vec4(0.);
+        if(mount.z<cfg[k].w && rig[80+i].x<1.) continue;
+        if(local_failure) rig[80+i].x=1.;
         float mass=cfg[k+1].w;
         vec3 arm=rotate3(q,cfg[k].xyz-vec3(mount.x,0.,0.)-cfg[0].xyz);
         vec3 inertia=box_inertia(cfg[k+1].xyz);
         vec3 spin=cfg[k+3].xyz;
-        float budget=2.*cfg[k+2].w*mount.w/mass;
+        float energy=local_failure?min(rig[80+i].y,cfg[120+i].x):mount.w;
+        float budget=2.*cfg[k+2].w*energy/mass;
         float rotation=dot(spin,spin*inertia);
         spin*=min(1.,sqrt(budget/max(1.e-8,rotation)));
         vec3 kick=rotate3(q,cfg[k+2].xyz)*sqrt(max(0.,budget-rotation));
@@ -216,12 +276,28 @@ void compound_step() {
         int k=80+5*i;
         vec3 r=rotate3(q,cfg[k].xyz-cfg[0].xyz);
         vec4 spring=cfg[k+2], limits=cfg[k+3], grip=cfg[k+4];
-        float compression=cfg[k].w-centre.y-r.y;
+        vec3 up;
+        vec4 road=surface_at(centre.xz+r.xz,up);
+        vec4 previous=rig[100+i];
+        // A coupled bed supplies actual submerged depth and reaction
+        // impulses. Do not add the analytical water drag a second time.
+        bool sampled=soil.spacing.y>0.;
+        if(sampled) {
+            Load interaction=loads[count()+41u+uint(i)];
+            road.z=max(float(interaction.linear.x)*.001,previous.z*max(0.,1.-DT*23.));
+        }
+        // Granular yield builds with footprint pressure and shear. On
+        // unloading, the next patch loses memory of the previous sink.
+        float bearing=clamp(previous.x/(grip.z*m*9.81),0.,2.);
+        float sink=road.y*min(.102,.015+.028*bearing+.009*min(previous.y,5.));
+        sink=mix(previous.w,sink,min(1.,DT*18.));
+        float compression=road.x-sink+cfg[k].w-centre.y-r.y;
+        rig[100+i]=vec4(0.,0.,0.,sink);
         rig[4+i/4][i%4]=clamp(compression,-limits.x,limits.y);
         if(compression< -limits.x) continue;
-        float heave=v.y+cross(omega,r).y;
-        float normal=max(0.,-gravity.y+spring.x*compression-spring.y*heave+spring.z*max(0.,compression-spring.w));
-        vec3 contact=vec3(r.x,-centre.y,r.z);
+        float heave=dot(v+cross(omega,r),up);
+        float normal=max(0.,-gravity.y*up.y+spring.x*compression-spring.y*heave+spring.z*max(0.,compression-spring.w));
+        vec3 contact=vec3(r.x,road.x-sink-centre.y,r.z);
         vec3 u=v+cross(omega,contact);
         // The drive direction turns about +Y in the ground plane.
         // Rolling, braking and side force share a single friction circle.
@@ -229,13 +305,21 @@ void compound_step() {
         float drive=uintBitsToFloat(pc.rollers[i].x);
         float c=cos(input_pair.x), s=sin(input_pair.x);
         vec3 along=c*tangent-s*lateral;
-        vec3 across=s*tangent+c*lateral;
+        along-=dot(along,up)*up;
+        along/=max(.001,length(along));
+        vec3 across=cross(along,up);
         float pressure=rig[3].w>0.?max(input_pair.y,cfg[k+1].y):input_pair.y;
-        float brake=grip.w+grip.y*pressure;
+        float wet=clamp(road.z/cfg[k].w,0.,1.);
+        float brake=grip.w+grip.y*pressure+sink*(19.+.58*length(u));
         float resistance=clamp(drive+limits.w*dot(along,u),-brake,brake);
         vec3 demand=-across*(limits.z*dot(across,u))+along*(drive-resistance);
-        vec3 friction=demand*min(1.,grip.x*normal/max(.001,length(demand)));
-        vec3 f=grip.z*m*DT*(friction+vec3(0.,normal,0.));
+        float capacity=grip.x*normal*road.w*(1.-.22*road.y)*(1.-.48*wet);
+        vec3 friction=demand*min(1.,capacity/max(.001,length(demand)));
+        float slip=length(vec2(dot(across,u),(dot(along,demand-friction))*.1));
+        vec3 flow=u-up*dot(up,u);
+        vec3 drag=sampled?vec3(0.):-flow*wet*min(.95,.022*length(flow));
+        rig[100+i]=vec4(grip.z*m*normal,slip,road.z,sink);
+        vec3 f=grip.z*m*DT*(friction+up*normal+drag);
         j+=f;
         torque+=cross(contact,f);
     }

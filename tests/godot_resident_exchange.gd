@@ -74,6 +74,55 @@ func boundary(shape:Vector3i) -> void:
 	check(world.export_state().positions==PackedInt32Array([old+1]) and d.sand_mass==1,"Lost grain at tile edge")
 	print("Displaced grain across tile boundary ",shape," cells ",d.probe_cells)
 
+func floor_columns() -> void:
+	# Odd footprint forces padding before the X-fastest column table.
+	var shape:=Vector3i(2049,128,1025)
+	var area:=shape.x*shape.z
+	var base:=7+5*shape.x
+	var old:=base+3*area
+	var columns:=PackedInt32Array()
+	columns.resize(DENSE.x*DENSE.z)
+	check(not world.initialize(DENSE,.1,1,{"floor_columns":columns}),"Dense grid accepted a column floor")
+	check(not world.initialize(shape,.1,1,{"floor_columns":columns}),"Accepted too few floor columns")
+	check(not world.initialize(shape,.1,1,{"floor_columns":[0]}),"Accepted unpacked floor columns")
+	columns.resize(area)
+	for h in [-1,shape.y+1]:
+		columns[area-1]=h
+		check(not world.initialize(shape,.1,1,{"floor_columns":columns}),"Accepted column height %d"%h)
+	columns[area-1]=1
+	for dz in range(-1,2):
+		columns[base+dz*shape.x]=3
+		columns[base+dz*shape.x-1]=3
+	columns[base+1]=shape.y
+	check(not world.initialize(shape,.1,1,{"floor_columns":columns,"floor_layers":1}),"Mixed uniform and column floors")
+	check(not world.initialize(shape,.1,1,{"floor_columns":columns,"editable_floor":false}),"Mixed editable and column layouts")
+	check(not world.initialize(shape,.1,1,{"floor_columns":columns,"positions":PackedInt32Array([old-area]),
+		"kinds":PackedInt32Array([1])}),"Seed occupied a column")
+	check(not world.initialize(shape,.1,1,{"floor_columns":columns,"boxes":PackedInt32Array([7,2,5,8,3,6,1,0]),
+		"id_count":1}),"Box seed occupied a column")
+
+	# Same kick as boundary(), now blocked by a full-height neighbour.
+	var a:=Assembly.new()
+	a.add_voxel(ORIGIN+Vector3(.65,.35,.55),.2,11.,Vector3(4.,0.,0.))
+	if not launch(shape,{"structure":a,"floor_columns":columns,"positions":PackedInt32Array([old]),
+			"kinds":PackedInt32Array([1])}): return
+	world.step(1,{},Vector3.ZERO,false)
+	var d:=world.debug_snapshot(PackedInt32Array([old-area,old,old+area,old+1,base+1+(shape.y-1)*area,
+		base+2,area-1,2*area-1]))
+	check(d.probe_cells==PackedInt32Array([-3,1,0,-3,-3,0,-3,0]),"Column boundary mismatch %s"%str(d.probe_cells))
+	check(d.structure.exchange[4]==0 and d.structure.exchange[5]==1 and d.sand_mass==1 and
+		d.initial_pages==1 and not d.occupancy_exhausted,"Blocked displacement allocated a page or lost a grain")
+
+	# Drop from a box seed across the Y tile edge, then recycle the pool.
+	if not world.initialize(shape,.1,1,{"floor_columns":columns,"boxes":PackedInt32Array([7,8,5,8,9,6,1,0]),
+			"id_count":1}):
+		check(false,world.last_error)
+		return
+	world.step(65,{},Vector3.ZERO,false)
+	d=world.debug_snapshot(PackedInt32Array([old-area,old,base+8*area,area-1]))
+	check(d.probe_cells==PackedInt32Array([-3,1,0,-3]) and d.sand_mass==1 and not d.occupancy_exhausted,
+		"Column support changed across page recycling %s"%str(d.probe_cells))
+
 func fine_grid() -> void:
 	# A 1 cm water cell changing speed by 6 cm/s transfers less than
 	# half an ordinary 1/4096 N s unit. It still has to slow the box.
@@ -141,6 +190,37 @@ func external_drive() -> void:
 	standalone.shutdown()
 	standalone.queue_free()
 
+# Use the second slab of a paged world. A displaced local grain must
+# react on the roller in world space, never on the first (empty) slab.
+func region_roller(kind:int) -> void:
+	var shape:=Vector3i(1024,512,512)
+	var floor_map:=PackedInt32Array()
+	floor_map.resize(shape.x*shape.z)
+	for i in shape.x: floor_map[i+255*shape.x]=shape.y
+	var a:=Assembly.new()
+	var mat:=PackedFloat32Array([0.,0.,0.,1.])
+	var terrain:=PackedFloat32Array()
+	for i in 4: terrain.append_array(mat)
+	check(a.set_terrain(Vector2.ZERO,200.,Vector2i(2,2),terrain,true),"Coupled surface")
+	var box:=Compound.new()
+	var base:=Vector3(100.,0.,37.)
+	check(box.initialize(base+Vector3(.50,.3,.55),Vector3(9.,0.,0.),Quaternion.IDENTITY,100.,Vector3.ZERO,Vector3.ONE),"Mapped roller")
+	check(box.hull(PackedVector2Array([Vector2(-.13,-.04),Vector2(.13,-.04),Vector2(.13,.1),Vector2(-.13,.1)]),.17),"Mapped hull")
+	check(box.roller(Vector3(0.,-.1,0.),.2,.08,Vector4(200.,20.,1200.,.1),Vector4(.1,.1,30.,60.),
+		Vector4(1.,10.,1.,0.)) and a.set_compound(box),"Mapped support")
+	var cell:=6+shape.x*(256+5)
+	var seed:={"regions":PackedVector3Array([Vector3.ZERO,base]),"floor_columns":floor_map,
+		"structure":a,"positions":PackedInt32Array([cell]),"kinds":PackedInt32Array([kind])}
+	if not world.initialize(shape,.1,1,seed):
+		check(false,world.last_error)
+		return
+	world.step(1,{},Vector3.ZERO,false)
+	var packet:=world.debug_structure()
+	var material:=world.export_state()
+	check(packet.exchange[12+kind]==1 and packet.exchange[15]>0 and packet.rig[8]<9. and material.velocities[0]>0.,
+		"Material and roller did not exchange momentum in the second region")
+	check((packet.rig[Compound.PATCH+2]>.06)==(kind==2),"Wet contact did not follow the actual material")
+
 func run() -> void:
 	root.add_child(world)
 	world.state_updated.connect(func(data:Dictionary): packets.append(data))
@@ -148,9 +228,11 @@ func run() -> void:
 	for k in [1,2,3]: await strike(k,12.)
 	await strike(3,4.)
 	for shape in [DENSE,PAGED]: boundary(shape)
+	floor_columns()
 	fine_grid()
 	reverse_strike()
 	external_drive()
+	for k in [1,2]: region_roller(k)
 	world.shutdown()
 	if not failed: print("Verified two-way material contacts and isolated compound")
 	quit(int(failed))

@@ -27,7 +27,7 @@ static func valid(seed:Dictionary) -> bool:
 	return origin.is_finite() and media.is_finite() and media[media.min_axis_index()]>0.
 
 func prepare(rd:RenderingDevice,grid:Vector3i,pitch:float,capacity:int,shared:Array[RID],
-		interaction,motion:RID,seed:Dictionary) -> bool:
+		interaction,motion:RID,seed:Dictionary,region_table:RID) -> bool:
 	device=rd
 	# Preserve sub-millinewton-second impulses at centimetre resolution.
 	work.impulse_scale=65536 if pitch<.025 else 4096
@@ -49,7 +49,7 @@ func prepare(rd:RenderingDevice,grid:Vector3i,pitch:float,capacity:int,shared:Ar
 	# always holds the live input on entry, even across frame batches.
 	var resources:=shared.duplicate()
 	resources.append_array([interaction.feedback,motion,work.buffers[0],work.buffers[5],
-		work.buffers[8],work.buffers[9],workspace,interaction.scratch])
+		work.buffers[8],work.buffers[9],workspace,interaction.scratch,region_table])
 	for item:RID in resources:
 		var u:=RDUniform.new()
 		u.binding=values.size()
@@ -93,7 +93,8 @@ func exchange(list:int,emit:bool) -> void:
 
 func advance(emit:bool,commands:Dictionary) -> void:
 	work.advance(GRID_RATIO,false,emit,commands.get("controls",PackedVector3Array()),
-		commands.get("force",Vector3.ZERO),commands.get("torque",Vector3.ZERO))
+		commands.get("force",Vector3.ZERO),commands.get("torque",Vector3.ZERO),
+		commands.get("strikes",PackedVector4Array()))
 
 func release() -> void:
 	if not device: return
