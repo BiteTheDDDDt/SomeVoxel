@@ -48,7 +48,7 @@ bool plan_head(vec3 old,vec3 goal){
     for(int i=0;i<count;i++){
         int id=scratch_words[head_base()+i],e=head_extent(kind[id]);ivec3 q=xyz(pos[id]);
         float w=head_density(kind[id])*pow(h()*float(e),3.);
-        mass+=w;momentum+=w*velocity[3*id+1];
+        mass+=w;momentum+=w*velocity[motion_index(id,1)];
         if(mass*13.*h()>=energy || q.y+e>=dims().y)return false;
         for(int z=0;z<e;z++)for(int x=0;x<e;x++){
             int at=flat_cell(q+ivec3(x,e,z));
@@ -74,7 +74,7 @@ void commit_head(){
             write_cell(flat_cell(q+ivec3(x,pass==0?0:e,z)),pass==0?0:id+1);
         if(pass==1){
             previous[id]=pos[id];pos[id]+=dims().x*dims().z;
-            velocity[3*id+1]=intBitsToFloat(s[HEAD_SPEED]);travel[3*id+1]=0.;
+            velocity[motion_index(id,1)]=intBitsToFloat(s[HEAD_SPEED]);travel[motion_index(id,1)]=0.;
         }
     }
 }

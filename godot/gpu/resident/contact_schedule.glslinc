@@ -70,7 +70,7 @@ void solve_scheduled(uint worker) {
             if(lane==0u)moving_axes=0u;
             barrier();
         }
-        int address=grain*3+int(axis);
+        int address=motion_index(grain,int(axis));
         if(grain<int(meta[0]) && granular(kind[grain]) && abs(travel[address])>=pc.units.x && pos[grain]>=0){
             solve_face(grain,pos[grain],pc.shape.w,round_index);
             if(collect){

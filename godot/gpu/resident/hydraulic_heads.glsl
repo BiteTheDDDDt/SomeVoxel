@@ -18,6 +18,7 @@ const uint MOTION=1u<<26; // elements.glsl, one bit per 1024 stable IDs
 layout(push_constant,std430) uniform Params { ivec4 grid; uvec4 span; } pc;
 #define GRID_SIZE pc.grid.xyz
 #define STORAGE_WRITE
+#include "motion_layout.glslinc"
 #include "storage_pages.glslinc"
 
 bool water(int raw) { return raw > 0 && kind[raw-1] == 2u; }
@@ -71,8 +72,8 @@ void balance(uint slot, int plane) {
     previous[id] = high;
     pos[id] = low;
     for (int axis=0; axis<3; ++axis) {
-        velocity[id*3+axis] = 0.0;
-        travel[id*3+axis] = 0.0;
+        velocity[motion_index(id,axis)] = 0.0;
+        travel[motion_index(id,axis)] = 0.0;
     }
 }
 void spill(uint id,int p,int plane,int axis) {
@@ -92,7 +93,7 @@ void spill(uint id,int p,int plane,int axis) {
     write_cell(p,0);
     pos[id]=dst; previous[id]=p;
     int a = axis==0 ? 0 : 2;
-    velocity[3u*id+uint(a)] = float(dir)*max(0.28,float(dir)*velocity[3u*id+uint(a)]);
+    velocity[motion_index(int(id),a)] = float(dir)*max(0.28,float(dir)*velocity[motion_index(int(id),a)]);
     atomicOr(page[id>>10u].x,MOTION);
 }
 void main() {
@@ -122,7 +123,7 @@ void main() {
             if (n>=plane && read_cell(n)==0 && read_cell(n-plane)!=0) { outlet=n; break; }
         }
         if (outlet < 0) return;
-        vec3 v = vec3(velocity[3*id],velocity[3*id+1],velocity[3*id+2]);
+        vec3 v = vec3(velocity[motion_index(int(id),0)],velocity[motion_index(int(id),1)],velocity[motion_index(int(id),2)]);
         if (dot(v,v) > 0.25) return;
         // The previous dispatch completed all unions. Readers can share
         // the cached root instead of serializing on an atomic add of zero.

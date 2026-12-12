@@ -200,7 +200,37 @@ func compare_traffic() -> void:
 	dense.queue_free()
 	scheduled.queue_free()
 
+func check_motion_handoff() -> void:
+	# Cross both export batch boundaries, including a short final batch.
+	# Use different signs and magnitudes so no two components can alias.
+	for capacity in [1, 2, 389]:
+		var size: int = capacity if capacity < 3 else capacity - 2
+		var pos := PackedInt32Array()
+		var kinds := PackedInt32Array()
+		var speeds := PackedFloat32Array()
+		var zero := PackedFloat32Array()
+		zero.resize(size*3)
+		for id in size:
+			pos.append(SHAPE.x * SHAPE.z * 8 + id)
+			kinds.append(1)
+			speeds.append_array(PackedFloat32Array([id+0.25, -id-0.5, id+0.75]))
+		var sim := Solver.new()
+		root.add_child(sim)
+		if sim.initialize(SHAPE, PITCH, capacity, {"positions":pos, "kinds":kinds, "velocities":speeds}):
+			var state := sim.export_state()
+			check(state.velocities == speeds and state.travel == zero,
+				"Motion upload/export reordered XYZ or leaked staging data at capacity %d" % capacity)
+			var last := size-1
+			var particles := sim.debug_particles(PackedInt32Array([last]))
+			check(particles.size() == 1 and particles[0].velocity == Vector3(last+0.25,-last-0.5,last+0.75),
+				"Particle probe and export disagree at capacity %d" % capacity)
+		else:
+			check(false, sim.last_error)
+		sim.shutdown()
+		sim.queue_free()
+
 func run() -> void:
+	check_motion_handoff()
 	var dense := fixture(3)
 	var scheduled := fixture(4096 * 128 + 1)
 	check(dense == scheduled, "Scheduled contacts diverged from the dense GPU pass")

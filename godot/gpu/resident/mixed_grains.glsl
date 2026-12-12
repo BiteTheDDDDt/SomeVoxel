@@ -20,6 +20,7 @@ layout(push_constant,std430) uniform Parameters {
 } pc;
 #define GRID_SIZE pc.shape_phase.xyz
 #define STORAGE_WRITE
+#include "motion_layout.glslinc"
 #include "storage_pages.glslinc"
 #include "grain_extent.glslinc"
 const int SLOTS=512, STRIDE=644; // root+1, mass, flight, strain, up to 640 stable IDs
@@ -30,9 +31,9 @@ bool inside(ivec3 p){return all(greaterThanEqual(p,ivec3(0)))&&all(lessThan(p,GR
 ivec3 offset(int i,int e){return ivec3(i%e,i/e/e,i/e%e);}
 vec3 center(int id,int e){return (vec3(xyz(pos[id]))+float(e)*.5)*pc.units.x;}
 float component(int a){return uintBitsToFloat(atomicAdd(speed[a],0u));}
-vec3 velocity(int id){return vec3(component(id*3),component(id*3+1),component(id*3+2));}
-void set_speed(int id,vec3 v){for(int a=0;a<3;++a)atomicExchange(speed[3*id+a],floatBitsToUint(v[a]));}
-void floor_motion(int id,vec3 impulse){set_speed(id,impulse);for(int a=0;a<3;++a)travel[3*id+a]=0.;}
+vec3 velocity(int id){return vec3(component(motion_index(id,0)),component(motion_index(id,1)),component(motion_index(id,2)));}
+void set_speed(int id,vec3 v){for(int a=0;a<3;++a)atomicExchange(speed[motion_index(id,a)],floatBitsToUint(v[a]));}
+void floor_motion(int id,vec3 impulse){set_speed(id,impulse);for(int a=0;a<3;++a)travel[motion_index(id,a)]=0.;}
 #define FLOOR_SET_MOTION floor_motion
 #include "floor_material.glslinc"
 void add_speed(int a,float delta){
@@ -45,8 +46,8 @@ int claim_slot(){for(int i=0;i<SLOTS;++i)if(atomicCompSwap(member[i*STRIDE],0,-1
 int mass(int id){int e=grain_extent(kind[id]);return kind[id]>=22u&&kind[id]<=24u ? volume(e)*5/4 : volume(e);}
 bool guarded(int slot){return slot>=0 && member[slot]>0;}
 int source_id(int root,int slot,int i){return slot<0?root+i:member[slot+4+i];}
-bool flying(int id,int slot){return slot>=0?member[slot+2]>0:speed[3*(id+1)]==1u;}
-void set_flight(int id,int slot,bool value){if(slot>=0)member[slot+2]=value?1:0;else speed[3*(id+1)]=value?1u:0u;}
+bool flying(int id,int slot){return slot>=0?member[slot+2]>0:speed[motion_index(id+1,0)]==1u;}
+void set_flight(int id,int slot,bool value){if(slot>=0)member[slot+2]=value?1:0;else speed[motion_index(id+1,0)]=value?1u:0u;}
 void footprint(int at,int e,int token){ivec3 o=xyz(at);for(int i=0;i<volume(e);++i)write_cell(cell_index(o+offset(i,e)),token);}
 
 // Build membership first. A failed compression leaves the previous bodies,
@@ -95,7 +96,7 @@ int compress_at(ivec3 o,int e,int slot){
     member[slot]=root+1;member[slot+1]=count;member[slot+2]=0;member[slot+3]=0;
     pos[root]=at;previous[root]=at;kind[root]=k;
     set_speed(root,momentum/float(count));
-    for(int a=0;a<3;++a)travel[3*root+a]=0.;
+    for(int a=0;a<3;++a)travel[motion_index(root,a)]=0.;
     footprint(at,e,root+1);atomicAdd(meta[k],1u);atomicAdd(meta[21],uint(count-n));return root;
 }
 // A compressed volume has extra donors. Reserve a distinct shell cell for
@@ -117,12 +118,12 @@ bool split(int root,int slot,vec3 push){
                 if(c!=0)for(int j=0;j<units;++j)member[row+4+j]=source_id(root,slot,c*units+j);
                 member[row+1]=units;member[row+2]=-pc.action.w;member[row+3]=0;member[row]=child+1;
             }else{
-                speed[3*(child+1)]=0x80000000u|uint(pc.action.w);
-                travel[3*(child+1)+2]=0.;
+                speed[motion_index(child+1,0)]=0x80000000u|uint(pc.action.w);
+                travel[motion_index(child+1,2)]=0.;
             }
             int at=cell_index(o+half_edge*offset(c,2));
             pos[child]=at;previous[child]=at;kind[child]=child_kind;
-            set_speed(child,push);for(int a=0;a<3;++a)travel[child*3+a]=0.;
+            set_speed(child,push);for(int a=0;a<3;++a)travel[motion_index(child,a)]=0.;
             footprint(at,half_edge,child+1);
         }
         atomicAdd(meta[original],uint(-1));atomicAdd(meta[child_kind],8u);atomicAdd(meta[26],1u);
@@ -143,7 +144,7 @@ bool split(int root,int slot,vec3 push){
     for(int i=0;i<count;++i){
         int id=source_id(root,slot,i),at=i<n?cell_index(o+offset(i,e)):previous[id];
         kind[id]=1u;pos[id]=at;previous[id]=at;set_speed(id,push);
-        for(int a=0;a<3;++a)travel[id*3+a]=0.;
+        for(int a=0;a<3;++a)travel[motion_index(id,a)]=0.;
         write_cell(at,id+1);
     }
     if(slot>=0)member[slot]=0;
@@ -247,7 +248,7 @@ void integrate(int id,int e,int slot){
     float density=float(mass(id))/float(volume(e));
     float decay=exp(-1.10*dt);
     if(slot>=0)member[slot+3]=floatBitsToInt(intBitsToFloat(member[slot+3])*decay);
-    else travel[3*(id+1)+2]*=decay;
+    else travel[motion_index(id+1,2)]*=decay;
     vec3 a=vec3(0,-13.,0);
     if(pc.field.w>0.&&dot(d,d)<r*r){
         float response=clamp((1.-dot(d,d)/(r*r))*2.8,0.,1.)*pc.field.w/(density*(1.+.065*float(e-1)));
@@ -255,7 +256,7 @@ void integrate(int id,int e,int slot){
     }
     v=clamp(v+a*dt,vec3(-32.4),vec3(32.4));
     set_speed(id,v);
-    for(int k=0;k<3;++k)travel[id*3+k]+=v[k]*dt;
+    for(int k=0;k<3;++k)travel[motion_index(id,k)]+=v[k]*dt;
 }
 int face_cell(ivec3 o,int e,int axis,int plane,int i){
     o[axis]+=plane;o[(axis+1)%3]+=i%e;o[(axis+2)%3]+=i/e;
@@ -266,7 +267,7 @@ int face_cell(ivec3 o,int e,int axis,int plane,int i){
 // small pass is serial and separated from the ordinary cube dispatch.
 void push_bearing_face(int axis){
     int id=s[160]-1;if(id<0||grain_extent(kind[id])<=1 || pc.field.w<=0.)return;
-    int e=grain_extent(kind[id]),addr=3*id+axis;
+    int e=grain_extent(kind[id]),addr=motion_index(id,axis);
     float h=pc.units.x,d=travel[addr];if(abs(d)<h)return;
     int dir=d>0.?1:-1;
     vec3 delta=pc.field.xyz-center(id,e);
@@ -282,7 +283,7 @@ void push_bearing_face(int axis){
             int at=face_cell(o,e,axis,plane,lane),raw=read_cell(at);
             if(raw==0){if(!writable_cell(at))return;break;}
             if(raw<0||kind[raw-1]!=1u||length>=limit)return;
-            momentum+=component(3*(raw-1)+axis);length++;
+            momentum+=component(motion_index(raw-1,axis));length++;
         }
         run[lane]=length;pushed+=length;
     }
@@ -294,7 +295,7 @@ void push_bearing_face(int axis){
             int at=face_cell(o,e,axis,front+dir*j,lane),target=at+dir*stride;
             int grain=read_cell(at)-1;previous[grain]=at;pos[grain]=target;
             write_cell(target,grain+1);write_cell(at,0);
-            atomicExchange(speed[3*grain+axis],floatBitsToUint(common_v));travel[3*grain+axis]=0.;
+            atomicExchange(speed[motion_index(grain,axis)],floatBitsToUint(common_v));travel[motion_index(grain,axis)]=0.;
         }
     }
     atomicExchange(speed[addr],floatBitsToUint(common_v));
@@ -322,7 +323,7 @@ bool move_face(int id,int e,int axis,int dir,bool ballistic,out int blocker,out 
         if(w>0){
             previous[w-1]=face_cell(o,e,axis,front,i);pos[w-1]=dst;
             if(kind[w-1]==1u){
-                int a=3*id+axis,b=3*(w-1)+axis;
+                int a=motion_index(id,axis),b=motion_index(w-1,axis);
                 float delta=(component(a)-component(b))*.16;
                 add_speed(b,delta);add_speed(a,-delta/float(mass(id)));
             }
@@ -333,7 +334,8 @@ bool move_face(int id,int e,int axis,int dir,bool ballistic,out int blocker,out 
 }
 #include "wall_contact.glslinc"
 void move_axis(int id,int e,int slot,int axis){
-    int address=3*id+axis;float h=pc.units.x;
+    int address=motion_index(id,axis);
+    float h=pc.units.x;
     for(int i=0;i<32&&abs(travel[address])>=h;++i){
         int dir=travel[address]>0.?1:-1,other=0,hit_cell=-1;
         bool launched=flying(id,slot);
@@ -344,7 +346,7 @@ void move_axis(int id,int e,int slot,int axis){
         bool rigid=other!=0&&hit_cell>=0&&v*dir>2.4&&record_wall_face(id,e,axis,dir,v*dir);
         if(rigid)load=.02*1600.*h*units*v*v;
         else if(other>0&&(kind[other-1]==1u||grain_extent(kind[other-1])>1)){
-            int b=(other-1)*3+axis;float u=component(b),n=float(mass(other-1));
+            int b=motion_index(other-1,axis);float u=component(b),n=float(mass(other-1));
             if((v-u)*dir>0.){
                 target=(units*v+n*u)/(units+n);add_speed(b,target-u);
                 load=.06*1600.*h*units*n/(units+n)*(v-u)*(v-u);
@@ -357,8 +359,8 @@ void move_axis(int id,int e,int slot,int axis){
             s[169]=other>0?int(kind[other-1]):-other;s[170]=hit_cell;
         }
         if(load>resistance*.018){
-            float strain=load+(slot>=0?intBitsToFloat(member[slot+3]):travel[3*(id+1)+2]);
-            if(slot>=0)member[slot+3]=floatBitsToInt(strain);else travel[3*(id+1)+2]=strain;
+            float strain=load+(slot>=0?intBitsToFloat(member[slot+3]):travel[motion_index(id+1,2)]);
+            if(slot>=0)member[slot+3]=floatBitsToInt(strain);else travel[motion_index(id+1,2)]=strain;
             if(strain>=resistance){
                 incoming[axis]=target;
                 if(split(id,slot,incoming))return;
@@ -389,6 +391,6 @@ void main(){
     else id=pc.range.x+i*pc.range.y;
     uint k=kind[id];int e=grain_extent(k);
     if(e==1||(slot<0&&k>=22u))return;
-    if(slot>=0 ? member[slot+2]==-pc.action.w : speed[3*(id+1)]==(0x80000000u|uint(pc.action.w)))return;
+    if(slot>=0 ? member[slot+2]==-pc.action.w : speed[motion_index(id+1,0)]==(0x80000000u|uint(pc.action.w)))return;
     if(phase==1)integrate(id,e,slot);else move_axis(id,e,slot,phase-2);
 }

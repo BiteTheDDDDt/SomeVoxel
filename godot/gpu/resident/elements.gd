@@ -28,7 +28,7 @@ var seeded_water := false
 var sand_contact_expansion := false
 var extra_water := false
 var inspect_external_motion := false
-var sand_water := false
+var sand_possible := false
 var page_count := 0
 var use_schedule := false
 var storage_bytes := 0
@@ -43,6 +43,24 @@ func feedback_buffer() -> RID:
 
 func motion_pages() -> RID:
 	return buffers[5]
+
+static func has_sand_source(seed: Dictionary) -> bool:
+	# Mud can dry and authored grains can split into fine sand.
+	const SOURCES := [1, 16, 18, 19, 20]
+	var counts: Dictionary = seed.get("counts", {})
+	var ranges: Dictionary = seed.get("kind_ranges", {})
+	if not counts.is_empty() or not ranges.is_empty():
+		for k in SOURCES:
+			if int(counts.get(k, 0)) > 0 or ranges.has(k): return true
+		return false
+	var kinds: PackedInt32Array = seed.get("kinds", PackedInt32Array())
+	for k in SOURCES:
+		if kinds.has(k): return true
+	var boxes: PackedInt32Array = seed.get("boxes", PackedInt32Array())
+	for i in range(6, boxes.size(), 8):
+		if boxes[i] in SOURCES: return true
+	# A caller supplying only GPU buffers cannot rule out sand.
+	return kinds.is_empty() and boxes.is_empty()
 
 func prepare(rd: RenderingDevice, shared: Array[RID], dims: Vector3i, pitch: float, maximum: int, seed: Dictionary = {}) -> bool:
 	device = rd
@@ -60,7 +78,7 @@ func prepare(rd: RenderingDevice, shared: Array[RID], dims: Vector3i, pitch: flo
 	seeded_water = counts.is_empty() or int(counts.get(2,0)) > 0
 	inspect_external_motion = not seed.get("velocities",PackedFloat32Array()).is_empty()
 	sand_contact_expansion = int(counts.get(14,0)) > 0 or int(counts.get(16,0)) > 0
-	sand_water = int(counts.get(1, 0)) > 0 and int(counts.get(2, 0)) > 0
+	sand_possible = has_sand_source(seed)
 	climate_width = maxi(1, roundi(0.72 / pitch))
 	for a in 3:
 		climate_dimensions[a] = ceili(dims[a] / float(climate_width))
@@ -239,7 +257,7 @@ func dispatch(commands: Dictionary, tick: int, dt: float) -> void:
 		run_phase(list, c, 5, capacity)
 		if chemistry or heat != 0.0 or jets_in_flight:
 			run_phase(list, c, 6, capacity)
-	if chemistry and (sand_water or element_world):
+	if chemistry and sand_possible and (seeded_water or extra_water or element_world):
 		run_phase(list, c, 7, capacity)
 	if condense:
 		run_phase(list, c, 8, 1)

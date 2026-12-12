@@ -20,5 +20,5 @@ uint material(int raw) {return raw>0?kind[raw-1]:uint(max(-raw,0));}
 bool water(int raw) {return raw>0 && kind[raw-1]==2u;}
 bool displaceable(int raw){return raw>0 && (kind[raw-1]==2u || kind[raw-1]==13u || kind[raw-1]==11u);}
 bool barrier_for_body(int raw) {return raw!=0 && raw!=BODY && !displaceable(raw);}
-void set_motion(int id,vec3 v) {for(int a=0;a<3;++a){velocity[3*id+a]=v[a];travel[3*id+a]=0.;}}
+void set_motion(int id,vec3 v) {for(int a=0;a<3;++a){velocity[motion_index(id,a)]=v[a];travel[motion_index(id,a)]=0.;}}
 #define FLOOR_SET_MOTION set_motion

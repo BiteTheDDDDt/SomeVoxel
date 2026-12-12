@@ -5,10 +5,14 @@ layout(set=0,binding=0,std430) readonly buffer Current { int pos[]; };
 layout(set=0,binding=1,std430) readonly buffer Previous { int previous[]; };
 layout(set=0,binding=2,std430) readonly buffer Materials { uint kind[]; };
 layout(set=0,binding=3,std430) readonly buffer Occupancy { int cell[]; };
-layout(set=0,binding=4,std430) readonly buffer Meta { uint meta[]; };
-layout(set=0,binding=5,std430) buffer Visible { uint visible_count; };
+layout(set=0,binding=4,std430) buffer Meta { uint meta[]; };
+layout(set=0,binding=5,std430) buffer Visible {
+    uint visible_count, stone_first, stone_limit, stone_ids[];
+};
 layout(set=0,binding=6,std430) buffer Draw { uint command[]; };
 layout(rgba16ui,set=0,binding=7) uniform writeonly uimage2D packed_cells;
+layout(set=0,binding=8,std430) readonly buffer Events { uint events[]; };
+layout(set=0,binding=9,std430) readonly buffer Support { uint support[]; };
 layout(push_constant,std430) uniform Params { ivec4 shape; vec4 view; vec4 planes[6]; } pc;
 #define GRID_SIZE pc.shape.xyz
 #include "storage_pages.glslinc"
@@ -86,7 +90,13 @@ bool covered(int p,ivec3 q) {
 void main() {
     uint id=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*gl_WorkGroupSize.x, lane=gl_LocalInvocationIndex;
     if (pc.shape.w==0) {
-        if (id==0u) visible_count=0u;
+        if (id==0u) {
+            visible_count=0u;
+            // All impacts, projectiles, waves and large grain contacts
+            // increment FRACTURES. Support loss can also detach stone on
+            // the first tick. Either permanently invalidates the box core.
+            if (events[15]!=0u || support[2]!=0u) meta[29]=0u;
+        }
         return;
     }
     if (pc.shape.w==2) {
@@ -96,11 +106,17 @@ void main() {
         if (id<group_size && tail<((visible_count+group_size-1u)/group_size)*group_size) write_slot(tail,uvec4(0));
         return;
     }
+    // Preserve the original IDs for shading and motion. The dynamic prefix
+    // and suffix include all sand, water, other materials and new IDs.
+    uint skipped=meta[29], count=min(meta[0],meta[28]);
+    if(id-lane>=count-skipped)return; // whole workgroup, before all barriers
+    if(skipped!=0u && id>=stone_first)
+        id=id<stone_limit ? stone_ids[id-stone_first] : id+skipped;
     if(lane==0u) n=0u;
     barrier();
     bool live=false; int p=-1; uint material=0u, slot=0u;
     ivec3 xyz=ivec3(0);
-    if(id<min(meta[0],meta[28])) {
+    if(id<count) {
         p=pos[id]; material=kind[id];
         int row=p/pc.shape.x;
         xyz=ivec3(p%pc.shape.x,row/pc.shape.z,row%pc.shape.z);

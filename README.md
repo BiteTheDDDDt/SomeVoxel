@@ -76,19 +76,32 @@ Large pools schedule grain contacts by axis and only look up a neighbour when
 the particle can cross the active face. Each mover consumes its own displacement.
 When two particles meet head-on, an immutable direction mask gives the positive
 mover sole responsibility for the impulse. The four rounds preserve the dense
-solver's parity order. Water connectivity, stone support and contact scheduling
-reuse a single scratch buffer in sequence, with one 32-bit word per particle slot.
+solver's parity order. The GPU stores velocity and remaining displacement in
+separate X, Y and Z planes. Each plane spans the full ID capacity so newly
+created particles keep the same addresses as the pool fills. Seeds, particle
+probes and exported states keep their original XYZ order per particle.
+
+Water connectivity, stone support, contact scheduling and explicit state exports
+reuse a single scratch buffer in sequence. It holds one 32-bit word per particle
+slot plus three words for alignment and the live contact count. Only an explicit
+export gathers XYZ triples into this buffer, in at most three batches per field.
 
 Initial velocity, spills, fields and released water shapes activate motion.
 Releasing or breaking a shape marks the ID pages of its water droplets, including
 on ticks with no new input. The next integration consumes the pending page flags
 and marks pages again only if needed. Field movement totals are reduced per
 workgroup before updating the global counters.
-Mud formed in an ordinary sand bed also continues moving without a prior water cast.
+Sand can absorb water even when the seed omits material counts or water first
+appears through condensation. Mud formed in an ordinary sand bed continues
+moving without a prior water cast.
 
 Editable floors trigger an initial support check for stone. After a fracture the
 next check processes the current live IDs and detaches unsupported components
 on that same check. Loose stone participates in contacts even without any sand.
+When box-seeded stone occupies one contiguous ID span and has more interior
+cells than surface cells, the draw pass visits a list of boundary IDs for those
+boxes. The first fracture or loss of support restores the full scan before the
+next draw. The physics passes always retain every cell.
 
 For a single viewport, call `set_draw_camera(camera)` with the active `Camera3D`.
 The GPU rejects off-screen grains during packing, including a conservative bound for

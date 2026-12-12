@@ -19,6 +19,8 @@ layout(push_constant,std430) uniform Params {
 
 #define GRID_SIZE pc.shape.xyz
 #define STORAGE_WRITE
+#define RESIDENT_MOTION
+#include "motion_layout.glslinc"
 #include "storage_pages.glslinc"
 #include "grain_extent.glslinc"
 bool granular(uint k) { return k == 1u || (k >= 7u && k <= 9u); }
@@ -53,8 +55,8 @@ uint integrate(int id, int p) {
     float h=pc.units.x, dt=pc.units.y;
     previous[id]=p;
     ivec3 loc=xyz(p);
-    vec3 v=vec3(get_speed(3*id),get_speed(3*id+1),get_speed(3*id+2));
-    vec3 d=vec3(travel[3*id],travel[3*id+1],travel[3*id+2]);
+    vec3 v=vec3(get_speed(motion_index(id,0)),get_speed(motion_index(id,1)),get_speed(motion_index(id,2)));
+    vec3 d=get_travel(id);
     vec3 offset=pc.field.xyz-(vec3(loc)+0.5)*h-d;
     float distance2=dot(offset,offset), radius2=pc.units.z*pc.units.z;
     bool pulled=pc.field.w>0.0 && kind[id]==1u && distance2<radius2;
@@ -90,9 +92,9 @@ uint integrate(int id, int p) {
     uint mask=0u;
     for (int k=0;k<3;k++) {
         if (a[k]==0.0 && abs(v[k])<0.03) v[k]=0;
-        put_speed(3*id+k,v[k]);
+        put_speed(motion_index(id,k),v[k]);
         float remaining=d[k]+v[k]*dt;
-        travel[3*id+k]=remaining;
+        travel[motion_index(id,k)]=remaining;
         if(abs(remaining)>=h)mask|=1u<<k;
         if(remaining>=h)mask|=8u<<k;
     }
@@ -101,7 +103,7 @@ uint integrate(int id, int p) {
 bool partner_moves(uint id,uint axis,uint parity,uint round_index);
 void solve_face(int id, int p, int phase,uint round_index) {
     int k=(phase-1)/2, parity=(phase-1)%2;
-    int a=3*id+k;
+    int a=motion_index(id,k);
     float h=pc.units.x;
     ivec3 loc=xyz(p);
     int dir=(loc[k]&1)==parity ? 1 : -1;
@@ -113,7 +115,7 @@ void solve_face(int id, int p, int phase,uint round_index) {
     int slot=(target[k]<0 || target[k]>=pc.shape[k]) ? -3 : existing_slot(target,q);
     int other=slot>=0 ? cell[slot] : (slot==-3 ? -3 : 0);
     if (other>0 && granular(kind[other-1])) {
-        int b=3*(other-1)+k;
+        int b=motion_index(other-1,k);
         if(pc.scheduling.y==0) {
             // In the dense path the lower endpoint handles both grains.
             if(dir<0)return;
@@ -138,7 +140,7 @@ void solve_face(int id, int p, int phase,uint round_index) {
         if (other!=0) {
             travel[a]=0;
             if(other>0 && grain_extent(kind[other-1])>1)
-                put_speed(a,strike_cube(3*(other-1)+k,get_speed(a),dir,kind[other-1]));
+                put_speed(a,strike_cube(motion_index(other-1,k),get_speed(a),dir,kind[other-1]));
             else if (get_speed(a)*dir>0) put_speed(a,0.);
         } else {
             if (slot<0) slot=physical_cell(q);
@@ -153,6 +155,23 @@ void solve_face(int id, int p, int phase,uint round_index) {
 void main() {
     int id=int(gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*gl_WorkGroupSize.x);
     uint group=uint(id)/128u;
+    if(pc.shape.w==11 || pc.shape.w==12){
+        // Export uses scheduling.x / .w for the batch size / starting ID.
+        if(id<pc.scheduling.x)for(int axis=0;axis<3;axis++){
+            int source=motion_index(pc.scheduling.w+id,axis);
+            solid_groups[1+id*3+axis]=pc.shape.w==11 ? speed_bits[source] : floatBitsToUint(travel[source]);
+        }
+        return;
+    }
+    if(pc.shape.w==10){
+        // Each lane converts and clears just its own staging triple.
+        if(id<int(meta[0]))for(int axis=0;axis<3;axis++){
+            int src=3*id+axis;
+            put_speed(motion_index(id,axis),travel[src]);
+            travel[src]=0.;
+        }
+        return;
+    }
     if(pc.shape.w==9){
         if(id<int(HEADER_WORDS))solid_groups[id]=0u;
         return;

@@ -140,7 +140,7 @@ void compact(vec3 point,float radius) {
     int root=scratch_words[0];vec3 momentum=vec3(0);
     for(int i=0;i<count;++i) {
         int id=scratch_words[i];kind[id]=6u;
-        momentum+=vec3(velocity[3*id],velocity[3*id+1],velocity[3*id+2]);
+        momentum+=vec3(velocity[motion_index(id,0)],velocity[motion_index(id,1)],velocity[motion_index(id,2)]);
         if(i>0){write_cell(pos[id],0);pos[id]=-1;previous[id]=-1;}
         set_motion(id,vec3(0));
     }

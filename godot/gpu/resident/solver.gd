@@ -106,6 +106,27 @@ class DeviceWork extends RefCounted:
 		if not pipe.is_valid(): error="Could not create a compute pipeline."
 		pipelines.append(pipe)
 
+	static func box_core(d: Vector3i) -> int:
+		return maxi(0,d.x-2)*maxi(0,d.y-2)*maxi(0,d.z-2)
+
+	# First stone ID, number of surface IDs, number of interior IDs.
+	# Only replace a contiguous interval. Each box keeps its own boundary,
+	# including faces touching other boxes or an editable floor.
+	static func stone_shell(boxes: PackedInt32Array) -> Vector3i:
+		var first := -1
+		var end := -1
+		var core := 0
+		for i in range(0,boxes.size(),8):
+			if boxes[i+6]!=3: continue
+			if first<0: first=boxes[i+7]
+			elif boxes[i+7]!=end: return Vector3i.ZERO
+			var d := Vector3i(boxes[i+3]-boxes[i],boxes[i+4]-boxes[i+1],boxes[i+5]-boxes[i+2])
+			end=boxes[i+7]+d.x*d.y*d.z
+			core+=box_core(d)
+		var surface := end-first-core
+		if core==0 or core<=surface: return Vector3i.ZERO
+		return Vector3i(first,surface,core)
+
 	func prepare(seed: Dictionary, multi: RID) -> void:
 		rd=RenderingServer.get_rendering_device()
 		if not rd:
@@ -128,8 +149,9 @@ class DeviceWork extends RefCounted:
 		floor_layers=int(seed.get("floor_layers",0))
 		var edit_floor:=bool(seed.get("editable_floor",false))
 		shared.append(allocate(maximum*4,pos.to_byte_array()))
-		shared.append(allocate(maximum*12,initial_velocity.to_byte_array(),true))
 		shared.append(allocate(maximum*12,PackedByteArray(),true))
+		# The empty travel buffer doubles as staging for interleaved seed velocities.
+		shared.append(allocate(maximum*12,initial_velocity.to_byte_array(),true))
 		if shape.x * shape.y * shape.z >= PagedGrid.PAGE_THRESHOLD:
 			paged = PagedGrid.new()
 			paged.configure(shape, seed)
@@ -154,10 +176,15 @@ class DeviceWork extends RefCounted:
 			if not floor_surface.prepare(rd,shared[3],Vector3i(shape.x,floor_layers,shape.z)):
 				error="Could not prepare the editable stone floor."
 				return
+		var shell := stone_shell(boxes)
 		var inventory_words := PackedInt32Array()
-		inventory_words.resize(Readback.INVENTORY_WORDS)
+		# Append the device-only motion stride after the public inventory.
+		# Legacy interleaved buffers can also have a capacity at word 28.
+		inventory_words.resize(Readback.INVENTORY_WORDS+1)
 		inventory_words[0] = initialized
 		inventory_words[28] = maximum
+		inventory_words[29] = shell.z
+		inventory_words[32] = maximum
 		shared.append(allocate(inventory_words.size()*4,inventory_words.to_byte_array()))
 		shared.append(allocate(maximum*4))
 		shared.append(allocate(maximum*4,kinds.to_byte_array()))
@@ -173,7 +200,8 @@ class DeviceWork extends RefCounted:
 		schedule_contacts = groups>=4096
 		# Water connectivity, stone support and contacts run in order. Each
 		# rebuilds its own data before reading it, so one word per ID suffices.
-		workspace = allocate(maximum*4)
+		# Export also needs word zero and up to two words of padding.
+		workspace = allocate((maximum+3)*4)
 		if not workspace.is_valid():
 			error="Could not allocate the shared material workspace."
 			return
@@ -186,17 +214,11 @@ class DeviceWork extends RefCounted:
 		fmt.texture_type=RenderingDevice.TEXTURE_TYPE_2D
 		fmt.usage_bits=RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
 		texture=rd.texture_create(fmt,RDTextureView.new())
-		visible_count=allocate(4)
+		# The display packet still reads just word zero. Seed writes a stable
+		# surface ID list after the count and compact interval bounds.
+		visible_count=allocate((3+shell.y)*4,PackedInt32Array([0,shell.x,shell.x+shell.y]).to_byte_array())
 		if not texture.is_valid() or not visible_count.is_valid() or not draw_command.is_valid():
 			error="GPU draw setup failed (texture %s, count %s, indirect command %s)." % [texture.is_valid(),visible_count.is_valid(),draw_command.is_valid()]
-			return
-		var draw_inputs: Array[RDUniform]=[]
-		for rid: RID in [shared[0],shared[5],shared[6],shared[3],shared[4],visible_count,draw_command]:
-			draw_inputs.append(binding(draw_inputs.size(),rid))
-		draw_inputs.append(binding(7,texture,true))
-		sets.append(rd.uniform_set_create(draw_inputs,shaders[1],0))
-		if not sets[0].is_valid() or not sets[1].is_valid():
-			error="Material compute bindings are incompatible with this renderer."
 			return
 		if not elements.prepare(rd,shared,shape,pitch,maximum,seed):
 			error="GPU element setup failed. "+elements.error
@@ -217,6 +239,16 @@ class DeviceWork extends RefCounted:
 		if not stone_support.prepare(rd,shared,interaction.feedback,workspace,shape,edit_floor):
 			error="GPU structural stone support setup failed."
 			return
+		var draw_inputs: Array[RDUniform]=[]
+		for rid: RID in [shared[0],shared[5],shared[6],shared[3],shared[4],visible_count,draw_command]:
+			draw_inputs.append(binding(draw_inputs.size(),rid))
+		draw_inputs.append(binding(7,texture,true))
+		draw_inputs.append(binding(8,interaction.feedback))
+		draw_inputs.append(binding(9,stone_support.counters))
+		sets.append(rd.uniform_set_create(draw_inputs,shaders[1],0))
+		if not sets[0].is_valid() or not sets[1].is_valid():
+			error="Material compute bindings are incompatible with this renderer."
+			return
 		if not boxes.is_empty():
 			# The initial support pass can detach authored stone before the
 			# first player action. Include those IDs even in a sand-free box seed.
@@ -235,20 +267,27 @@ class DeviceWork extends RefCounted:
 			contact_groups = ceili(contact_end/128.0)
 			program(SEED)
 			if not error.is_empty(): return
-			var seed_bindings: Array[RDUniform] = [binding(0, shared[0]), binding(1, shared[6])]
+			var seed_bindings: Array[RDUniform] = [binding(0, shared[0]), binding(1, shared[6]), binding(2, visible_count)]
 			sets.append(rd.uniform_set_create(seed_bindings, shaders[2], 0))
 			if not sets[2].is_valid():
 				error = "Could not bind the GPU box seed buffers."
 				return
 			var init := rd.compute_list_begin()
 			bind_program(init, 2)
+			var shell_offset := 0
 			for i in range(0, boxes.size(), 8):
 				var extent := Vector3i(boxes[i+3]-boxes[i], boxes[i+4]-boxes[i+1], boxes[i+5]-boxes[i+2])
-				var push := PackedInt32Array([boxes[i],boxes[i+1],boxes[i+2],boxes[i+6], extent.x,extent.y,extent.z,boxes[i+7],shape.x,shape.y,shape.z,0]).to_byte_array()
-				dispatch(init, push, ceili(extent.x*extent.y*extent.z/128.0))
+				var volume := extent.x*extent.y*extent.z
+				var base := shell_offset if shell.z>0 and boxes[i+6]==3 else -1
+				if base>=0: shell_offset+=volume-box_core(extent)
+				var push := PackedInt32Array([boxes[i],boxes[i+1],boxes[i+2],boxes[i+6], extent.x,extent.y,extent.z,boxes[i+7],shape.x,shape.y,shape.z,base]).to_byte_array()
+				dispatch(init, push, ceili(volume/128.0))
 			rd.compute_list_end()
 		var list := rd.compute_list_begin()
 		bind_program(list,0)
+		if not initial_velocity.is_empty():
+			dispatch(list,contact_push(10,Vector3.ZERO,false),ceili(initialized/128.0))
+			rd.compute_list_add_barrier(list)
 		dispatch(list,contact_push(8,Vector3.ZERO,false),groups)
 		rd.compute_list_add_barrier(list)
 		pack(list)
@@ -401,6 +440,7 @@ class DeviceWork extends RefCounted:
 		data.coarse_moved=a[25]
 		data.coarse_split=a[26]
 		data.coarse_launched=a[27]
+		data.stone_interior_skipped=a[29]
 		data.floor_detached=a[31]
 		if floor_surface: data.stone_with_base=a[3]+shape.x*shape.z*(floor_layers-1)-a[31]
 		return data
@@ -432,7 +472,7 @@ class DeviceWork extends RefCounted:
 	func read_export() -> void:
 		var state := decode_state(readback.snapshot(), tick_id)
 		var count := int(state.allocated)
-		var velocity := rd.buffer_get_data(shared[1], 0, count*12).to_float32_array() if count else PackedFloat32Array()
+		var velocity := export_motion(11, count)
 		if state.get("flying",false):
 			var root := int(state.get("packed_id",-1))
 			if root>=0 and root<count:
@@ -444,7 +484,24 @@ class DeviceWork extends RefCounted:
 		export_data["positions"] = rd.buffer_get_data(shared[0],0,count*4).to_int32_array() if count else PackedInt32Array()
 		export_data["kinds"] = rd.buffer_get_data(shared[6],0,count*4).to_int32_array() if count else PackedInt32Array()
 		export_data["velocities"] = velocity
-		export_data["travel"] = rd.buffer_get_data(shared[2],0,count*12).to_float32_array() if count else PackedFloat32Array()
+		export_data["travel"] = export_motion(12, count)
+
+	func export_motion(phase: int, count: int) -> PackedFloat32Array:
+		# Only explicit snapshots cross the device boundary. Leave the live
+		# contact count in word zero and stage XYZ triples in at most 3 reads.
+		var result := PackedFloat32Array()
+		var batch := ceili(maximum/3.0)
+		var constants := contact_push(phase,Vector3.ZERO,false)
+		for start in range(0,count,batch):
+			var size := mini(batch,count-start)
+			constants.encode_s32(48,size)
+			constants.encode_s32(60,start)
+			var list := rd.compute_list_begin()
+			bind_program(list,0)
+			dispatch(list,constants,ceili(size/128.0))
+			rd.compute_list_end()
+			result.append_array(rd.buffer_get_data(workspace,4,size*12).to_float32_array())
+		return result
 
 	func inspect_particles(ids: PackedInt32Array) -> void:
 		particle_snapshot.clear()
@@ -465,6 +522,11 @@ class DeviceWork extends RefCounted:
 	func release() -> void:
 		closed=true
 		if not rd: return
+		# Check before freeing any of the pack set's other dependencies.
+		# Godot 4.7.2 clears the indirect command handle during MultiMesh
+		# destruction. A live dependent set proves this buffer survived.
+		if draw_command.is_valid() and sets.size()>1 and rd.uniform_set_is_valid(sets[1]):
+			rd.free_rid(draw_command)
 		readback.release()
 		if paged: paged.release()
 		if floor_surface: floor_surface.release()
@@ -473,10 +535,6 @@ class DeviceWork extends RefCounted:
 		hydraulics.release()
 		if interaction: interaction.release()
 		elements.release()
-		# 4.7.2 clears the indirect command handle during MultiMesh destruction.
-		# A live dependent set after destruction proves this particular buffer survived.
-		if draw_command.is_valid() and sets.size()>1 and rd.uniform_set_is_valid(sets[1]):
-			rd.free_rid(draw_command)
 		for rid: RID in sets:
 			if rid.is_valid() and rd.uniform_set_is_valid(rid): rd.free_rid(rid)
 		for group: Array in [pipelines,shaders,[texture,visible_count,workspace],shared]:

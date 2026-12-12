@@ -16,6 +16,9 @@ layout(push_constant,std430) uniform Params {
     ivec4 words; // interaction, inventory, elements, number of queries
 } pc;
 #define GRID_SIZE pc.shape.xyz
+#define RESIDENT_MOTION
+#define MOTION_READBACK
+#include "motion_layout.glslinc"
 #include "storage_pages.glslinc"
 #include "grain_extent.glslinc"
 
@@ -31,7 +34,7 @@ void main() {
         result[out_at] = grain_extent(uint(kind[id]));
         result[out_at+1] = pos[id];
         result[out_at+2] = kind[id];
-        for (int axis=0; axis<3; ++axis) result[out_at+3+axis] = velocity_bits[3*id+axis];
+        for (int axis=0; axis<3; ++axis) result[out_at+3+axis] = velocity_bits[motion_index(id,axis)];
         return;
     }
 

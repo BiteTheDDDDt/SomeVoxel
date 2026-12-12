@@ -43,7 +43,7 @@ void sample_loose(int block_id){
         int id=free_id(i);if(id<0)continue;
         float m=1600.*pow(h()*float(head_extent(kind[id])),3.);
         total+=m;sum+=particle_center(id)*m;
-        momentum+=m*vec3(velocity[3*id],velocity[3*id+1],velocity[3*id+2]);
+        momentum+=m*vec3(velocity[motion_index(id,0)],velocity[motion_index(id,1)],velocity[motion_index(id,2)]);
     }
     int at=free_base()+fine_limit()+32+block_id*8;
     set_node(at,sum);set_node(at+3,momentum);scratch_words[at+6]=floatBitsToInt(total);
@@ -69,7 +69,7 @@ void move_loose(int slot,bool launching){
     if(launching?s[FREE_PREP]==0:tick()>s[FREE_UNTIL])return;
     if(s[FREE_COUNT]==0 || slot>=fine_limit()+32)return;
     int id=free_id(slot);if(id<0 || pos[id]<0 || (kind[id]!=1u && !loose_block(kind[id])))return;
-    vec3 v=vec3(velocity[3*id],velocity[3*id+1],velocity[3*id+2]);
+    vec3 v=vec3(velocity[motion_index(id,0)],velocity[motion_index(id,1)],velocity[motion_index(id,2)]);
     if(launching){
         float scale=coarse_kind(kind[id])?.95:1.;
         v+=state_vec(FREE_DIR)*intBitsToFloat(s[FREE_BASE])*scale;

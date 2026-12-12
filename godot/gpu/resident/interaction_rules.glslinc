@@ -31,7 +31,7 @@ void advance_projectile() {
     if(s[FLYING]==0 || s[PACK_MASS]==0)return;
     int root=s[PACK_ID]-1,start=pos[root];vec3 v=state_vec(IMPULSE);
     v.y-=3.*pc.scale_dt.y;store_vec(IMPULSE,v);
-    vec3 offset=vec3(travel[3*root],travel[3*root+1],travel[3*root+2]);
+    vec3 offset=get_travel(root);
     vec3 step_v=v*pc.scale_dt.y;
     int parts=max(1,int(ceil(length(step_v)/(h()*.4))));
     for(int j=0;j<parts;++j) {
@@ -49,17 +49,17 @@ void advance_projectile() {
             }
             if(!swap_with_target(root,flat_cell(next))){
                 previous[root]=start;
-                for(int a=0;a<3;++a)travel[3*root+a]=offset[a];
+                for(int a=0;a<3;++a)travel[motion_index(root,a)]=offset[a];
                 return;
             }
             offset[axis]-=float(direction)*h();
         }
     }
     previous[root]=start;
-    for(int a=0;a<3;++a)travel[3*root+a]=offset[a];
+    for(int a=0;a<3;++a)travel[motion_index(root,a)]=offset[a];
 }
 bool flow_mobile(int id) {
-    return velocity[3*id+1]<=.12 && abs(velocity[3*id])+abs(velocity[3*id+2])<=.25 && !member(id);
+    return velocity[motion_index(id,1)]<=.12 && abs(velocity[motion_index(id,0)])+abs(velocity[motion_index(id,2)])<=.25 && !member(id);
 }
 void flow(int id,int phase) {
     if(id>=min(pc.clock_span.y,int(meta[0])))return;

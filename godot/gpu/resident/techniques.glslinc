@@ -112,7 +112,7 @@ void recruit(vec3 point){
                 if(b<0 || scratch_words[b]!=0 || distance(particle_center(id),point)>radius+.05)continue;
                 int slot=s[MEMBERS]++;
                 scratch_words[b]=token;scratch_words[base+slot]=id;
-                set_node(member_motion(slot),vec3(velocity[3*id],velocity[3*id+1],velocity[3*id+2]));
+                set_node(member_motion(slot),vec3(velocity[motion_index(id,0)],velocity[motion_index(id,1)],velocity[motion_index(id,2)]));
                 for(int axis=0;axis<3;axis++)scratch_words[base+FORM_LIMIT+3*slot+axis]=0;
             }
             break;
@@ -193,7 +193,7 @@ void steer_form(int slot){
     if(s[FORM_FLIGHT]!=0)v+=state_vec(FLIGHT_V);
     float speed=length(v);
     if(speed>28.)v*=28./speed;
-    if(coarse_kind(kind[id])){for(int ax=0;ax<3;ax++)velocity[3*id+ax]=v[ax];set_node(member_motion(slot),v);return;}
+    if(coarse_kind(kind[id])){for(int ax=0;ax<3;ax++)velocity[motion_index(id,ax)]=v[ax];set_node(member_motion(slot),v);return;}
     int mem=base+FORM_LIMIT+3*slot;
     vec3 rem=intBitsToFloat(ivec3(scratch_words[mem],scratch_words[mem+1],scratch_words[mem+2]));
     int sub=max(1,int(ceil(length(v)*pc.scale_dt.y/(.45*h()))));

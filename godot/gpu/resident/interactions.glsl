@@ -1,6 +1,7 @@
 #[compute]
 #version 450
 #include "interaction_buffers.glslinc"
+#include "motion_layout.glslinc"
 #include "storage_pages.glslinc"
 #include "interaction_access.glslinc"
 #include "floor_material.glslinc"

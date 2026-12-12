@@ -34,6 +34,7 @@ layout(push_constant,std430) uniform Params {
 } pc;
 #define GRID_SIZE pc.dims_phase.xyz
 #define STORAGE_WRITE
+#include "motion_layout.glslinc"
 #include "storage_pages.glslinc"
 const uint SAND=1u, WATER=2u, STONE=3u, WOOD=4u, ICE=5u, ROCK=8u;
 const uint GRASS=11u, ASH=12u, STEAM=13u, LAVA=14u, VINE=15u, MUD=16u, CHAR=17u;
@@ -87,7 +88,7 @@ int spawn_at(ivec3 p,uint k,int reuse){
     int id=reuse>=0?reuse:new_id();
     if(id<0){atomicExchange(cell[dest],0);return -1;}
     pos[id]=index;previous[id]=index;kind[id]=k;history[id]=ivec2(0);
-    for(int a=0;a<3;a++){vel[id*3+a]=0.;travel[id*3+a]=0.;}
+    for(int a=0;a<3;a++){vel[motion_index(id,a)]=0.;travel[motion_index(id,a)]=0.;}
     include_bit(id,(1u<<k)|(k==STEAM?HOT:0u));
     atomicAdd(meta[k],1u);atomicExchange(cell[dest],id+1);return id;
 }
@@ -241,7 +242,7 @@ void density_swap(int id,ivec3 p,uint k,int axis){
     int lo=flatten(p),hi=flatten(q);
     previous[id]=lo;previous[raw-1]=hi;pos[id]=hi;pos[raw-1]=lo;
     write_cell(lo,raw);write_cell(hi,id+1);
-    if(k==ASH)vel[3*id+1]=max(vel[3*id+1],.45);
+    if(k==ASH)vel[motion_index(id,1)]=max(vel[motion_index(id,1)],.45);
 }
 void wet_bed(int id,ivec3 p){
     uint bottom=material(token(p+faces[5]));
@@ -259,7 +260,7 @@ void wet_bed(int id,ivec3 p){
     write_cell(pos[donor],0);previous[donor]=-1;pos[donor]=-1;
     atomicAdd(meta[WATER],0xffffffffu);
     float t=.5*(temperature(id,SAND)+temperature(donor,WATER));
-    for(int a=0;a<3;a++)vel[3*id+a]=.5*(vel[3*id+a]+vel[3*donor+a]);
+    for(int a=0;a<3;a++)vel[motion_index(id,a)]=.5*(vel[motion_index(id,a)]+vel[motion_index(donor,a)]);
     convert(id,SAND,MUD,t);history[id].y=donor+1;atomicAdd(s[SOAK],1);
 }
 void react(int id,ivec3 p,uint k){
@@ -403,14 +404,14 @@ void move_element(int id,ivec3 p,uint k){
     bool draw=response>0. && ((spell==1 && k==WATER && !flag(8))||(spell==5 && k==VINE)||(spell==0 && (k==LAVA||k==MUD)));
     bool fall=structural(k) && (history[id].y&256)!=0;
     if(k==SAND || (k>=7u&&k<=9u)){
-        if(wind)for(int a=0;a<3;a++)vel[id*3+a]+=pc.wind_force[a]*response*pc.wind_force.w*24.*pc.stream_dt.w;
+        if(wind)for(int a=0;a<3;a++)vel[motion_index(id,a)]+=pc.wind_force[a]*response*pc.wind_force.w*24.*pc.stream_dt.w;
         return;
     }
     bool mobile=k==WATER||k==STEAM||k==ASH||k==LAVA||k==MUD||k==VINE||fall;
     if(!mobile || (structural(k)&&!fall&&!draw))return;
-    vec3 v=vec3(vel[3*id],vel[3*id+1],vel[3*id+2]);
+    vec3 v=vec3(vel[motion_index(id,0)],vel[motion_index(id,1)],vel[motion_index(id,2)]);
     if(k==WATER&&!draw&&!wind && dot(v,v)<.0009)return;
-    vec3 d=vec3(travel[3*id],travel[3*id+1],travel[3*id+2]);float dt=pc.stream_dt.w;
+    vec3 d=get_travel(id);float dt=pc.stream_dt.w;
     // Ordinary liquid gravity/drainage is already resolved by the shared
     // water phases. Only a field impulse and its coasting motion are added.
     vec3 a=vec3(0,k==STEAM?4.4:-9.81,0);
@@ -463,7 +464,7 @@ void move_element(int id,ivec3 p,uint k){
     // Mud still needs gravity and sand pull after wetting an ordinary bed.
     // Water only coasts while the next integration can change its state.
     if(k==MUD || (k==WATER && dot(v,v)>=.0009))include_bit(id,MOTION);
-    for(int a0=0;a0<3;a0++){vel[3*id+a0]=v[a0];travel[3*id+a0]=d[a0];}
+    for(int a0=0;a0<3;a0++){vel[motion_index(id,a0)]=v[a0];travel[motion_index(id,a0)]=d[a0];}
 }
 uint phase_mask(int phase){
     uint structures=(1u<<WOOD)|(1u<<ICE)|(1u<<VINE)|(1u<<CHAR);

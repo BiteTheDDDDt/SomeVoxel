@@ -57,8 +57,10 @@ func fresh() -> void:
 	tick = 0
 	box(Vector3i.ZERO, Vector3i(SHAPE.x, 1, SHAPE.z), -3)
 
-func upload(element_world := true, velocity := PackedFloat32Array()) -> bool:
+func upload(element_world := true, velocity := PackedFloat32Array(), seed_override := {}) -> bool:
 	var cap := meta[0] + 96
+	# Standalone 32-word inventories still use interleaved velocity/travel.
+	meta[28] = cap
 	initial = meta.duplicate()
 	var c := {}
 	var spans := {}
@@ -73,6 +75,8 @@ func upload(element_world := true, velocity := PackedFloat32Array()) -> bool:
 	var travel := PackedFloat32Array()
 	travel.resize(cap * 3)
 	var seed := {"counts":c, "has_elements":element_world, "kind_ranges":spans,"id_count":meta[0]}
+	if not seed_override.is_empty():
+		seed = seed_override
 	if not velocity.is_empty():
 		seed.velocities = velocity
 	velocity.resize(cap * 3)
@@ -314,6 +318,31 @@ func ordinary_motion() -> void:
 	check(rd.buffer_get_data(rules.buffers[6]).decode_u32(0)==0, "Stopped water must retire from the motion page list")
 	audit()
 
+func wetting_sources() -> void:
+	check(not ElementRules.has_sand_source({"kinds":PackedInt32Array([2,2])}), "Pure water should skip wetting")
+	check(ElementRules.has_sand_source({"counts":{18:1,2:1}}), "Split gravel must remain eligible for wetting")
+	fresh()
+	box(Vector3i(12,1,12),Vector3i.ONE,1)
+	box(Vector3i(12,1,13),Vector3i.ONE,2)
+	if not upload(false,PackedFloat32Array(),{"kinds":kinds.duplicate()}): return
+	advance(60)
+	check(meta[16]==0, "Wetting needs six chemistry samples")
+	advance(12)
+	check(meta[16]==1 and meta[1]==0 and meta[2]==0, "Raw sand and water must form mud without counts")
+	audit()
+
+	fresh()
+	box(Vector3i(12,1,12),Vector3i.ONE,1)
+	if not upload(false): return
+	var cmd := field(1,Vector3i(12,1,13),.12)
+	cmd.condense=true
+	cmd.field_strength=.1
+	advance(12,cmd)
+	check(meta[2]==1, "The dry bed needs a single condensed droplet")
+	advance(72)
+	check(meta[16]==1 and meta[1]==0 and meta[2]==0, "Condensed water must wet sand after the cast ends")
+	audit()
+
 func released_water() -> void:
 	fresh()
 	box(Vector3i(25,1,1),Vector3i(12,8,13),3)
@@ -374,6 +403,7 @@ func _initialize() -> void:
 		fire_and_shield()
 		across_id_pages()
 		ordinary_motion()
+		wetting_sources()
 		released_water()
 		field_move_totals()
 	for resource in shared: rd.free_rid(resource)

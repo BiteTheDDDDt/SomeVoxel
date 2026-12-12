@@ -1,0 +1,18 @@
+#ifndef SOMEVOXEL_MOTION_LAYOUT
+#define SOMEVOXEL_MOTION_LAYOUT
+// Resident velocity and travel have the same integer plane stride, including
+// unallocated IDs. The high-water mark can grow without moving any plane.
+int motion_index(int id,int axis) {
+#ifndef RESIDENT_MOTION
+    // Older 8- and 32-word inventories use interleaved XYZ, even when
+    // the caller supplied a capacity for editable floors at word 28.
+    if(meta.length()<=32 || int(meta[32])==0)return 3*id+axis;
+#endif
+    return id+axis*int(meta[32]);
+}
+#ifndef MOTION_READBACK
+vec3 get_travel(int id) {
+    return vec3(travel[motion_index(id,0)],travel[motion_index(id,1)],travel[motion_index(id,2)]);
+}
+#endif
+#endif
