@@ -20,7 +20,7 @@ $report = Join-Path $run 'results.csv'
 Write-Host "Resident test logs and results in $run"
 Set-Content -LiteralPath (Join-Path $project 'project.godot') -Encoding Ascii -Value 'config_version=5'
 Get-ChildItem -LiteralPath (Join-Path $root 'godot\gpu\resident') -File |
-    Where-Object Extension -in '.gd','.glsl','.glslinc','.gdshader' |
+    Where-Object Extension -in '.gd','.glsl','.glslinc','.gdshader','.gdshaderinc' |
     Copy-Item -Destination $assets.FullName
 $cases | Copy-Item -Destination $project
 

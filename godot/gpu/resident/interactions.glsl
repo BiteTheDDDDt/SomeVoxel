@@ -11,8 +11,57 @@
 #include "techniques.glslinc"
 #include "free_throw.glslinc"
 #include "interaction_rules.glslinc"
+// One word per authored X row at the end of scratch. Rebuild every tick
+// from current stable IDs after player displacement and before either sweep.
+shared uint changed;
+void check_row(int row,int first) {
+    int lane=int(gl_LocalInvocationIndex);
+    if(lane==0)changed=0u;
+    barrier();
+    int p=pc.rows.w+dims().x*(row%pc.rows.y+dims().z*(row/pc.rows.y));
+    for(int x=lane;x<pc.rows.x;x+=64){
+        int id=first+x;
+        if(pos[id]!=p+x || previous[id]!=p+x || kind[id]!=2u){
+            atomicOr(changed,1u);
+            break;
+        }
+    }
+    barrier();
+    if(lane==0)scratch_words[scratch_words.length()-pc.rows.z+row]=int(changed);
+}
+bool blocked_row(int row){
+    int depth=pc.rows.y;
+    if(row<2*depth || row>=pc.rows.z-2*depth)return false;
+    int at=scratch_words.length()-pc.rows.z+row;
+    return (scratch_words[at]|scratch_words[at-depth]|scratch_words[at+depth]|
+            scratch_words[at-2*depth]|scratch_words[at+2*depth])==0;
+}
+void flow_row(int phase,int row){
+    if(row>=pc.rows.z)return;
+    int first=floatBitsToInt(pc.scale_dt.z)+row*pc.rows.x;
+    if(phase==7){check_row(row,first);return;}
+    // No vertical transfer can reach a row with two complete water layers
+    // above and below during two sweeps. A lateral transfer also requires
+    // a vacant target, so check the actual edge or the neighbouring row.
+    int lane=int(gl_LocalInvocationIndex);
+    if(blocked_row(row)){
+        if(phase!=10)return;
+        int group=(tick()/2)%8,dir=(group&4)==0?1:-1;
+        if((group&1)==0){
+            if(lane==0)flow(first+(dir>0?pc.rows.x-1:0),phase);
+            return;
+        }
+        int z=row%pc.rows.y+dir;
+        if(z>=0 && z<pc.rows.y && blocked_row(row+dir))return;
+    }
+    for(int x=lane;x<pc.rows.x;x+=64)flow(first+x,phase);
+}
 void main(){
     int id=invocation(),phase=pc.size_phase.w;
+    if(pc.rows.x!=0 && phase>=7 && phase<=10){
+        flow_row(phase,int(gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x));
+        return;
+    }
     if(phase>=8 && phase<=10){flow(id+floatBitsToInt(pc.scale_dt.z),phase);return;}
     if(phase==2 || phase==4 || phase==5 || phase==6){
         if(id>=pc.clock_span.z*pc.clock_span.z)return;

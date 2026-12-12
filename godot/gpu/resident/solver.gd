@@ -256,7 +256,7 @@ class DeviceWork extends RefCounted:
 		# reserve up to 1 MiB for debris and the new walls of excavations.
 		var reserve := mini(shell.z,clampi(shell.y>>2,4096,262144)) if schedule_contacts else 0
 		var end := shell.x+shell.y+shell.z if reserve>0 else 0
-		var header := PackedInt32Array([0,shell.x,shell.x+shell.y,end,0,0,0])
+		var header := PackedInt32Array([0,shell.x,shell.x+shell.y,end,0,0,0,0])
 		visible_count=allocate((header.size()+shell.y+reserve)*4,header.to_byte_array())
 		if not texture.is_valid() or not visible_count.is_valid() or not draw_command.is_valid():
 			error="GPU draw setup failed (texture %s, count %s, indirect command %s)." % [texture.is_valid(),visible_count.is_valid(),draw_command.is_valid()]
@@ -264,7 +264,7 @@ class DeviceWork extends RefCounted:
 		if not elements.prepare(rd,shared,shape,pitch,maximum,seed):
 			error="GPU element setup failed. "+elements.error
 			return
-		if not interaction.prepare(rd,shared,shape,pitch,maximum,elements.motion_pages()):
+		if not interaction.prepare(rd,shared,shape,pitch,maximum,elements.motion_pages(),boxes):
 			error="GPU material interaction setup failed. " + str(interaction.error)
 			return
 		if not readback.prepare(rd,shape,shared,interaction.feedback,elements.feedback_buffer(),visible_count):
@@ -297,17 +297,11 @@ class DeviceWork extends RefCounted:
 			# The initial support pass can detach authored stone before the
 			# first player action. Include those IDs even in a sand-free box seed.
 			contact_groups = span.y
-			interaction.water_start = initialized
-			interaction.water_end = 0
-			for i in range(0, boxes.size(), 8):
-				var after := boxes[i+7]+(boxes[i+3]-boxes[i])*(boxes[i+4]-boxes[i+1])*(boxes[i+5]-boxes[i+2])
-				if edit_floor and boxes[i+6] == 3:
+			if edit_floor:
+				for i in range(0, boxes.size(), 8):
+					if boxes[i+6] != 3: continue
+					var after := boxes[i+7]+(boxes[i+3]-boxes[i])*(boxes[i+4]-boxes[i+1])*(boxes[i+5]-boxes[i+2])
 					contact_groups = maxi(contact_groups,(after+127)>>7)
-				elif boxes[i+6] == 2:
-					interaction.water_start = mini(interaction.water_start, boxes[i+7])
-					interaction.water_end = after
-			if interaction.water_end == 0:
-				interaction.water_start = 0
 			program(SEED)
 			if not error.is_empty(): return
 			var seed_bindings: Array[RDUniform] = [binding(0, shared[0]), binding(1, shared[6]), binding(2, visible_count)]
@@ -659,9 +653,15 @@ func initialize(grid: Vector3i, pitch: float, count: int, seed: Dictionary) -> b
 		_floor_texture.texture_rd_rid=_work.floor_surface.texture
 		_floor_material=ShaderMaterial.new()
 		_floor_material.shader=FloorSurface.MATERIAL
-		_floor_material.set_shader_parameter("cuts",_floor_texture)
-		_floor_material.set_shader_parameter("dimensions",Vector3i(grid.x,floor_layers,grid.z))
-		_floor_material.set_shader_parameter("pitch",pitch)
+		# Two sets of 12 triangles. The GPU collapses the unused set in
+		# every view, including shadow passes, before fragment shading.
+		var solid:=ShaderMaterial.new()
+		solid.shader=FloorSurface.SOLID
+		_floor_material.next_pass=solid
+		for surface: ShaderMaterial in [_floor_material,solid]:
+			surface.set_shader_parameter("cuts",_floor_texture)
+			surface.set_shader_parameter("dimensions",Vector3i(grid.x,floor_layers,grid.z))
+			surface.set_shader_parameter("pitch",pitch)
 	_instance=RenderingServer.instance_create2(_multimesh,get_world_3d().scenario)
 	RenderingServer.instance_set_transform(_instance,global_transform)
 	RenderingServer.instance_geometry_set_cast_shadows_setting(_instance,RenderingServer.SHADOW_CASTING_SETTING_OFF)
@@ -764,6 +764,7 @@ func shutdown() -> void:
 		_material.set_shader_parameter("cells",null)
 		_texture.texture_rd_rid=RID()
 	if _floor_texture:
+		_floor_material.next_pass=null
 		_floor_material.set_shader_parameter("cuts",null)
 		_floor_texture.texture_rd_rid=RID()
 		_floor_texture=null

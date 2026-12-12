@@ -30,9 +30,9 @@ install(TARGETS somevoxel_godot
 )
 install(FILES somevoxel.gdextension DESTINATION addons/somevoxel)
 install(DIRECTORY presentation/ DESTINATION addons/somevoxel/presentation
-    FILES_MATCHING PATTERN "*.gd" PATTERN "*.glsl" PATTERN "*.gdshader" PATTERN "*.glslinc")
+    FILES_MATCHING PATTERN "*.gd" PATTERN "*.glsl" PATTERN "*.gdshader" PATTERN "*.glslinc" PATTERN "*.gdshaderinc")
 install(FILES gpu/connected_heads.gd gpu/connected_heads.glsl
     DESTINATION addons/somevoxel/gpu)
 install(DIRECTORY gpu/resident/ DESTINATION addons/somevoxel/gpu/resident
-    FILES_MATCHING PATTERN "*.gd" PATTERN "*.glsl" PATTERN "*.gdshader" PATTERN "*.glslinc")
+    FILES_MATCHING PATTERN "*.gd" PATTERN "*.glsl" PATTERN "*.gdshader" PATTERN "*.glslinc" PATTERN "*.gdshaderinc")
 install(FILES "${godot_cpp_SOURCE_DIR}/LICENSE.md" DESTINATION addons/somevoxel RENAME godot-cpp-LICENSE.md)

@@ -22,7 +22,7 @@ func fixture(size: Vector3i) -> void:
 	root.add_child(solver)
 	var area:=size.x*size.z
 	var seed:={"floor_layers":layers,"editable_floor":true,"positions":PackedInt32Array([1+area*layers]),"kinds":PackedInt32Array([1])}
-	if not solver.initialize(size,h,4096,seed):
+	if not solver.initialize(size,h,16384,seed):
 		check(false,solver.last_error);return
 	var at:=32+size.x*32
 	var target:=(Vector3(32.5,layers-.5,32.5))*h
@@ -70,6 +70,25 @@ func fixture(size: Vector3i) -> void:
 	await RenderingServer.frame_post_draw
 	var b:=root.get_texture().get_image().get_pixelv(pixel)
 	check(b.r>.7 and b.b>.7 and b.g<.35,"The camera could not see the marker through the excavated floor")
+	if layers==18:
+		# Overflow the dirty queue. Column (0,0) stores the draw flag in
+		# the display copy only, so its bottom cell must stay opaque.
+		var corner:=Vector3(.5,9.5,.5)*h
+		marker.position=corner
+		camera.position=corner+Vector3.UP*.9
+		camera.look_at(corner,Vector3.FORWARD)
+		await process_frame
+		solver.step(1,{"action":"impact","action_id":2,"point":corner,"direction":Vector3.RIGHT,"radius":23*h,"strength":1},Vector3.ZERO,false)
+		await RenderingServer.frame_post_draw
+		var hole:=root.get_texture().get_image().get_pixelv(pixel)
+		check(hole.r>.7 and hole.b>.7 and hole.g<.35,"Corner opening missed its first frame")
+		marker.position.y=-h
+		await RenderingServer.frame_post_draw
+		var base:=root.get_texture().get_image().get_pixelv(pixel)
+		check(base.r<.7 or base.b<.7 or base.g>.35,"Display flag opened a hole through bedrock")
+		var large:=solver.debug_snapshot(PackedInt32Array([0,(layers-1)*area]))
+		check(large.floor_detached-after.floor_detached>4096 and large.stone_with_base==before.stone_with_base,"Full refresh or mass check failed")
+		check(large.probe_cells[0]==-3 and large.probe_cells[1]!=-3,"Wrong corner occupancy")
 	print("resident floor grid=",size," new rock IDs=",after.floor_detached," mass=",after.stone_with_base," intact=",a," opened=",b)
 	mesh.material_override=null
 	solver.shutdown()

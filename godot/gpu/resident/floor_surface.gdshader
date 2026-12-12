@@ -1,8 +1,6 @@
 shader_type spatial;
 render_mode cull_disabled;
-uniform highp sampler2D cuts: filter_nearest, repeat_disable;
-uniform ivec3 dimensions;
-uniform float pitch;
+#include "floor_stone.gdshaderinc"
 varying vec3 entry;
 varying vec3 eye;
 varying flat mat4 from_local;
@@ -11,6 +9,9 @@ void vertex(){
     entry=VERTEX+half_size;
     eye=(inverse(MODEL_MATRIX)*vec4(CAMERA_POSITION_WORLD,1.)).xyz+half_size;
     from_local=MODEL_MATRIX;
+    // Keep the ray path for a camera inside the slab, even if still solid.
+    bool cut=floor_is_cut();
+    if(!cut && any(greaterThan(abs(eye-half_size),half_size)))VERTEX=vec3(0.);
 }
 void fragment(){
     vec3 direction=normalize(entry-eye);
@@ -32,7 +33,8 @@ void fragment(){
     for(int count=0;count<dimensions.x+dimensions.y+dimensions.z&&t<=finish+pitch*.001;count++){
         uvec4 bytes=uvec4(round(texelFetch(cuts,at.xz,0)*255.));
         uint mask=bytes.r|(bytes.g<<8u)|(bytes.b<<16u)|(bytes.a<<24u);
-        if((mask&(1u<<uint(at.y)))==0u){hit=true;break;}
+        // Layer zero is always solid, including the draw flag at (0,0).
+        if(at.y==0||(mask&(1u<<uint(at.y)))==0u){hit=true;break;}
         face=next.x<=next.y&&next.x<=next.z?0:(next.y<=next.z?1:2);
         t=next[face];next[face]+=delta[face];at[face]+=step_dir[face];
         if(any(lessThan(at,ivec3(0)))||any(greaterThanEqual(at,dimensions)))break;
@@ -45,9 +47,6 @@ void fragment(){
     LIGHT_VERTEX=view.xyz;
     vec3 normal=vec3(0.);normal[face]=-float(step_dir[face]);
     NORMAL=normalize(mat3(VIEW_MATRIX)*mat3(from_local)*normal);
-    float block=fract(sin(dot(floor(world/.18+.001),vec3(23.7,83.4,53.2)))*7531.391);
-    float grain=fract(sin(dot(floor(world*89.),vec3(13.8,43.8,135.7)))*4361.23);
-    float stratum=sin(world.x*.9+world.z*1.7+sin(world.x*2.7))*.5+.5;
-    ALBEDO=mix(vec3(.11,.132,.127),vec3(.27,.23,.16),stratum*.32+block*.21+smoothstep(.18,.65,world.y)*.43)*(.87+grain*.24);
+    ALBEDO=stone_color(world);
     ROUGHNESS=.93;
 }

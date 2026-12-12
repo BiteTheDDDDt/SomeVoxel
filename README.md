@@ -103,6 +103,15 @@ Initial velocity, spills, fields and released water shapes activate motion.
 Gravity still checks the grid every tick. For water already at its interpolation
 origin, the flow pass reads velocity and form membership only for a possible
 transfer. Mobile droplets reset an old origin even if the next cell is blocked.
+
+For a single water box of at least 262,144 cells, 64 to 1,024 cells wide and
+at least five layers deep, the GPU checks each X row against its original
+positions, interpolation origins and material IDs each tick. One scratch word
+per row tracks changes. A row with two complete layers above and below it
+cannot move vertically during the two sweeps. Lateral flow still examines
+the outgoing edge and any neighbouring row that could have opened up.
+Active water fields and expanded water ID spans use full sweeps.
+
 Releasing or breaking a shape marks the ID pages of its water droplets, including
 on ticks with no new input. The next integration consumes the pending page flags
 and marks pages again only if needed. Field movement totals are reduced per
@@ -140,16 +149,25 @@ debris and newly exposed surfaces. Overflow keeps the full scan. The counter
 `stone_interior_skipped` reports the number of IDs eligible to skip on the
 next pack. Physics always retains every cell.
 
+The editable floor uses the box mesh's hardware depth while it is intact.
+The first excavation switches the whole slab to per-pixel voxel traversal
+on that frame. Cameras inside the slab always use traversal. The switch
+uses a reserved bit in the display texture. The physics mask and the
+immutable bottom layer stay unchanged.
+
 For a single viewport, call `set_draw_camera(camera)` with the active `Camera3D`.
 The GPU rejects off-screen grains during packing, including a conservative bound for
 interpolation. At current positions the GPU also skips water and intact stone
 when all three faces toward the camera are covered by opaque water or stone.
 The test keeps near-plane neighbours and never treats grains with gaps as
 occluders. A paused camera can refresh the draw without advancing the world.
-When only one water or stone face can be seen, the GPU packs 96 independent
-faces per batch. Other batches hold 32 cubes each, with three faces oriented
-towards the viewer. Both types share a single indirect draw. Water and stone
-vertices meet at exact grid corners, avoiding depth ties at overlapping edges.
+The GPU packs 96 independent faces per batch. A water or stone cell with
+one exposed face takes one slot. A cell with two exposed faces can use
+one extra slot freed by an unallocated particle ID or a skipped stone
+interior. Once these slots run out the GPU keeps the cell in a batch of
+32 cubes, each with three faces oriented towards the viewer. Both formats
+share one indirect draw. The reported count still measures distinct cells.
+Water and stone vertices meet at exact grid corners.
 Leave the camera unset for worlds shared between viewports. They use the
 three-face path, as do interpolated views.
 

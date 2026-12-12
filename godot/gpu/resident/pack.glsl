@@ -8,7 +8,7 @@ layout(set=0,binding=3,std430) readonly buffer Occupancy { int cell[]; };
 layout(set=0,binding=4,std430) buffer Meta { uint meta[]; };
 layout(set=0,binding=5,std430) buffer Visible {
     uint visible_count, stone_first, stone_limit, stone_end;
-    uint last_fracture, last_detach, rebuild, stone_ids[];
+    uint last_fracture, last_detach, rebuild, extra_faces, stone_ids[];
 };
 layout(set=0,binding=6,std430) buffer Draw { uint command[]; };
 layout(rgba16ui,set=0,binding=7) uniform writeonly uimage2D packed_cells;
@@ -20,6 +20,9 @@ layout(push_constant,std430) uniform Params { ivec4 shape; vec4 view; vec4 plane
 #include "grain_extent.glslinc"
 shared uint n, base, singles, single_base;
 shared uint candidates, candidate_base;
+// Each unallocated ID or skipped stone core frees one texture slot.
+// Leave the padding for both partially filled batches untouched.
+uint split_budget() { return meta[28]-min(meta[0],meta[28])+meta[29]; }
 uint last_slot() {
     ivec2 size=imageSize(packed_cells);
     return uint(size.x*size.y)-1u;
@@ -115,6 +118,7 @@ void main() {
             // No indirect draw runs until the third dispatch has published
             // the instance count. Temporarily count single faces here.
             command[1]=0u;
+            extra_faces=0u;
             // Invalidate before packing the event frame. Wait for a quiet
             // frame so a sustained fracture rebuilds only after it ends.
             bool changed=events[15]!=last_fracture || support[2]!=last_detach;
@@ -132,7 +136,8 @@ void main() {
             singles=command[1];
             uint cubes=(n+group_size-1u)/group_size, last=last_slot();
             command[1]=cubes+(singles+faces-1u)/faces;
-            visible_count=n+singles;
+            // Count grains, not quads, before publishing a new stone list.
+            visible_count=n+singles-min(extra_faces,split_budget());
             // Never publish a partial list. Once full, keep scanning every
             // ID because the original stone interior can only shrink.
             if(rebuild!=0u) {
@@ -173,7 +178,7 @@ void main() {
         live=p>=0 && material>0u && (material==6u || grain_extent(material)>1 || exposed(p,xyz));
     }
     ivec3 delta=ivec3(0);
-    int face=-1;
+    int face=-1, second=-1;
     if(live) {
         int old=previous[id];
         // Teleports span a single frame without interpolation.
@@ -185,11 +190,20 @@ void main() {
             uint mask=open_faces(p,xyz);
             if(mask==0u) live=false;
             else if(bitCount(mask)==1) face=findLSB(mask);
+            else if(bitCount(mask)==2) {
+                // Each skipped or unused particle slot can hold one extra
+                // face. Fall back to the complete cube after the budget.
+                uint budget=split_budget();
+                if(budget>0u && atomicAdd(extra_faces,1u)<budget) {
+                    face=findLSB(mask);
+                    second=findMSB(mask);
+                }
+            }
         }
     }
     if(live) {
         if(face<0)slot=atomicAdd(n,1u);
-        else slot=atomicAdd(singles,1u);
+        else slot=atomicAdd(singles,second<0?1u:2u);
     }
     barrier();
     if(lane==0u && n>0u) base=atomicAdd(visible_count,n);
@@ -211,8 +225,12 @@ void main() {
             index=1u+base+slot;
         } else {
             // Single faces require the current (non-interpolated) view.
-            b|=uint(face)<<10u;
             index=last_slot()-single_base-slot;
+            if(second>=0) {
+                uint other=b|(uint(second)<<10u);
+                write_slot(index-1u,uvec4(a&65535u,a>>16u,other&65535u,other>>16u));
+            }
+            b|=uint(face)<<10u;
         }
         write_slot(index,uvec4(a&65535u,a>>16u,b&65535u,b>>16u));
     }

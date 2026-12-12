@@ -19,6 +19,8 @@ var cell_size := 0.0
 var capacity := 0
 var water_start := 0
 var water_end := 0
+var water_rows := Vector4i.ZERO
+var first_water_id := -1
 var column_side := 0
 var column_height := 0
 const PROGRAMS := [preload("interactions.glsl"),preload("interaction_actions.glsl"),
@@ -32,13 +34,38 @@ var scratch := RID()
 var private_pages := RID()
 var error := ""
 
+# Store an X row descriptor only for a single large, contiguous water box.
+# Other seeds and expanded ID ranges use the ordinary per-particle sweeps.
+func configure_water(boxes: PackedInt32Array) -> void:
+	water_start = 0
+	water_end = capacity if boxes.is_empty() else 0
+	water_rows = Vector4i.ZERO
+	first_water_id = -1
+	for i in range(0, boxes.size(), 8):
+		if boxes[i+6] != 2: continue
+		var width := boxes[i+3]-boxes[i]
+		var height := boxes[i+4]-boxes[i+1]
+		var depth := boxes[i+5]-boxes[i+2]
+		var volume := width*height*depth
+		var first := boxes[i+7]
+		if water_end == 0:
+			water_start = first
+			if width >= 64 and width <= 1024 and height > 4 and volume >= 262144:
+				first_water_id = first
+				var origin := boxes[i]+dimensions.x*(boxes[i+2]+dimensions.z*boxes[i+1])
+				water_rows = Vector4i(width,depth,depth*height,origin)
+		else:
+			water_start = mini(water_start,first)
+			water_rows = Vector4i.ZERO
+		water_end = maxi(water_end,first+volume)
+
 func prepare(rd: RenderingDevice, shared: Array[RID], size: Vector3i, pitch: float, maximum: int,
-		motion_pages := RID()) -> bool:
+		motion_pages := RID(), boxes := PackedInt32Array()) -> bool:
 	device = rd
 	dimensions = size
 	cell_size = pitch
 	capacity = maximum
-	water_end = maximum
+	configure_water(boxes)
 	if shared.size() != 7 or pitch <= 0.0 or maximum <= 0:
 		error = "Interactions require the seven shared world buffers, a positive pitch and capacity."
 		return false
@@ -55,7 +82,7 @@ func prepare(rd: RenderingDevice, shared: Array[RID], size: Vector3i, pitch: flo
 	control = device.storage_buffer_create(INPUT_WORDS * 4)
 	free_limit = mini(maximum, maxi(1, floori(131.22/(1600.0*pitch*pitch*pitch) + 0.000001)))
 	var free_words := free_limit + 32 + 8 * ceili((free_limit + 32)/128.0)
-	scratch = device.storage_buffer_create((2 * PACK_LIMIT + column_side * column_side * column_height + Techniques.SCRATCH_WORDS + free_words) * 4)
+	scratch = device.storage_buffer_create((2 * PACK_LIMIT + column_side * column_side * column_height + Techniques.SCRATCH_WORDS + free_words + water_rows.z) * 4)
 	if not feedback.is_valid() or not control.is_valid() or not scratch.is_valid():
 		error = "Could not allocate GPU interaction state."
 		return false
@@ -151,10 +178,12 @@ func encode(commands: Dictionary) -> PackedByteArray:
 	input.encode_s32(89*4, free_limit)
 	return input
 
-func push_constants(tick: int, dt: float) -> PackedByteArray:
+func push_constants(tick: int, dt: float, rows := false) -> PackedByteArray:
 	var constants := PackedInt32Array([dimensions.x, dimensions.y, dimensions.z, 0, tick, water_end, column_side, column_height]).to_byte_array()
 	constants.append_array(PackedFloat32Array([cell_size, dt, 0, 0]).to_byte_array())
 	constants.encode_s32(40, water_start)
+	var box := water_rows if rows else Vector4i.ZERO
+	constants.append_array(PackedInt32Array([box.x,box.y,box.z,box.w]).to_byte_array())
 	return constants
 
 # A render submission can contain several physics ticks. Only the tick and
@@ -190,7 +219,10 @@ func dispatch_tick(commands: Dictionary, input: PackedByteArray, tick: int, dt: 
 		free_until_tick = maxi(free_until_tick, tick + ceili(1.2/dt))
 	if input.decode_s32(67 * 4) > 0 or act == "launch_form":
 		form_until_tick = maxi(form_until_tick, tick + (ceili(1.6 / dt) if act == "launch_form" else 2))
-	var constants := push_constants(tick,dt)
+	# Larger spans (new water or several seed boxes) use unrestricted flow.
+	var rows := water_rows.x > 0 and water_start == first_water_id and water_end == water_start + water_rows.x*water_rows.z
+	if commands.get("cast_active",false) and commands.get("spell",0) in [1,4]: rows = false
+	var constants := push_constants(tick,dt,rows)
 	var list := device.compute_list_begin()
 	var phases := PackedInt32Array([0])
 	if input.decode_s32(0) < 0:
@@ -203,6 +235,7 @@ func dispatch_tick(commands: Dictionary, input: PackedByteArray, tick: int, dt: 
 		for shell in 8: phases.append(20+shell)
 		phases.append_array(PackedInt32Array([28,29,30]))
 	if tick <= free_until_tick: phases.append(31)
+	if rows: phases.append(7)
 	phases.append_array(PackedInt32Array([8,9,10]))
 	if tick <= form_until_tick:
 		phases.append_array(PackedInt32Array([13, 14, 15]))
@@ -226,6 +259,8 @@ func dispatch_tick(commands: Dictionary, input: PackedByteArray, tick: int, dt: 
 			work = free_limit+32
 		elif phase in [2, 4, 5, 6]:
 			work = column_side * column_side
+		elif rows and phase >= 7 and phase <= 10:
+			work = water_rows.z * 64
 		elif phase >= 8 and phase <= 10:
 			work = water_end - water_start
 			if work == 0:

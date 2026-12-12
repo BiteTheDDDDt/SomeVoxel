@@ -27,17 +27,23 @@ func run() -> void:
 	# Full paged world and a dense world wider than the packed X coordinate.
 	for grid in [Vector3i(1296,648,1008), Vector3i(2064,32,32)]:
 		await fixture(grid)
-		await check_covered_shell(grid)
+		await check_covered_shell(grid,0)
+		await check_covered_shell(grid,21)
+		for extra in [0,13,14,45]:
+			await check_covered_shell(grid,extra,16)
 	quit(1 if failed else 0)
 
-func check_covered_shell(grid: Vector3i) -> void:
+func check_covered_shell(grid: Vector3i, extra: int, side := 8) -> void:
 	var solver := Solver.new()
 	root.add_child(solver)
 	solver.position = Vector3(2,1,-3)
 	solver.rotation.y = .37
 	# Two touching opaque materials cross page boundaries on all axes.
-	var boxes := PackedInt32Array([4,4,4,12,8,12,3,0, 4,8,4,12,12,12,2,256])
-	if not solver.initialize(grid,PITCH,512,{"boxes":boxes,"id_count":512,"counts":{2:256,3:256}}):
+	var end := 4+side
+	var count := side*side*side
+	var stone := side*side*4
+	var boxes := PackedInt32Array([4,4,4,end,8,end,3,0, 4,8,4,end,end,end,2,stone])
+	if not solver.initialize(grid,PITCH,count+extra,{"boxes":boxes,"id_count":count,"counts":{2:count-stone,3:stone}}):
 		expect(false,solver.last_error)
 		solver.free()
 		return
@@ -50,35 +56,39 @@ func check_covered_shell(grid: Vector3i) -> void:
 	camera.environment.ambient_light_color = Color.WHITE
 	camera.current = true
 	camera.near = PITCH
-	camera.far = PITCH * 60
-	camera.size = PITCH * 18
-	var target := solver.to_global(Vector3.ONE*8*PITCH)
-	# Every camera octant, in both perspective and orthographic projections.
-	for angle in 16:
+	camera.far = PITCH * 7.5 * side
+	camera.size = PITCH * 2.25 * side
+	var target := solver.to_global(Vector3.ONE*(4+side/2)*PITCH)
+	var exterior := count-(side-2)*(side-2)*(side-2)
+	var complete_batches := ceili(exterior/32.0)
+	# Check all octants and projections with or without spare slots.
+	# The larger block also straddles a batch boundary at 14 extra slots.
+	for angle in (16 if side==8 else 8):
 		var orthographic := angle>=8
 		camera.projection = Camera3D.PROJECTION_ORTHOGONAL if orthographic else Camera3D.PROJECTION_PERSPECTIVE
 		var offset := Vector3(16 if angle&1 else -16,14 if angle&2 else -14,18 if angle&4 else -18)
-		camera.position = target + solver.basis * offset * PITCH
+		camera.position = target + solver.basis * offset * PITCH * (side/8.0)
 		camera.look_at(target)
 		solver.set_draw_camera(null)
 		await RenderingServer.frame_post_draw
 		var reference := root.get_texture().get_image()
-		expect(solver.debug_snapshot().drawn == 296, "Expected the full 8-cubed exterior")
-		expect_batches(solver,10)
+		expect(solver.debug_snapshot().drawn == exterior, "Expected the full exterior")
+		expect_batches(solver,complete_batches)
 		expect(reference.get_pixelv(reference.get_size()/2).b < .9, "Missing opaque reference shell")
 		solver.set_draw_camera(camera)
 		await RenderingServer.frame_post_draw
 		var image := root.get_texture().get_image()
-		expect(solver.debug_snapshot().drawn == 169, "Only the three visible sides should be submitted")
-		# 3*7*7 single-face grains use two batches of 96. The remaining
-		# 22 edge and corner grains fit in one ordinary batch of 32.
-		expect_batches(solver,3)
+		expect(solver.debug_snapshot().drawn == 3*side*(side-1)+1, "Only the three visible sides should be submitted")
+		# The large block has 675 single faces, 45 two-face edges and
+		# one three-face corner. After splitting 14 edges only 32 cubes
+		# remain. The face batches still fit in eight groups of 96.
+		expect_batches(solver,3 if side==8 else (9 if extra>=14 else 10))
 		expect(reference.get_data() == image.get_data(), "Covered-face removal changed the shell on %s, offset=%s, ortho=%s" % [grid,offset,orthographic])
 	solver._material.set_shader_parameter("interpolation",.5)
 	await RenderingServer.frame_post_draw
-	expect(solver.debug_snapshot().drawn == 296 and solver.tick == 0,
+	expect(solver.debug_snapshot().drawn == exterior and solver.tick == 0,
 		"An interpolated view must retain the complete moving shell")
-	expect_batches(solver,10)
+	expect_batches(solver,complete_batches)
 	camera.free()
 	solver.free()
 

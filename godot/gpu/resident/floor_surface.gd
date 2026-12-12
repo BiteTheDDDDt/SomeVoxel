@@ -1,5 +1,6 @@
 extends RefCounted
 const SOURCE:=preload("floor_surface.glsl")
+const SOLID:=preload("floor_solid.gdshader")
 const MATERIAL:=preload("floor_surface.gdshader")
 var device: RenderingDevice
 var dimensions: Vector3i
