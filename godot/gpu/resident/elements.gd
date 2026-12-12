@@ -24,7 +24,7 @@ var buffers: Array[RID] = []
 var weather_ready := false
 var element_world := false
 var seeded_elements := false
-var water_motion := false
+var seeded_water := false
 var sand_contact_expansion := false
 var extra_water := false
 var inspect_external_motion := false
@@ -41,6 +41,9 @@ func structural_history() -> RID:
 func feedback_buffer() -> RID:
 	return buffers[2]
 
+func motion_pages() -> RID:
+	return buffers[5]
+
 func prepare(rd: RenderingDevice, shared: Array[RID], dims: Vector3i, pitch: float, maximum: int, seed: Dictionary = {}) -> bool:
 	device = rd
 	dimensions = dims
@@ -54,6 +57,7 @@ func prepare(rd: RenderingDevice, shared: Array[RID], dims: Vector3i, pitch: flo
 	for k in [5, 11, 12, 13, 14, 15, 16, 17]:
 		element_world = element_world or int(counts.get(k, 0)) > 0
 	seeded_elements = element_world
+	seeded_water = counts.is_empty() or int(counts.get(2,0)) > 0
 	inspect_external_motion = not seed.get("velocities",PackedFloat32Array()).is_empty()
 	sand_contact_expansion = int(counts.get(14,0)) > 0 or int(counts.get(16,0)) > 0
 	sand_water = int(counts.get(1, 0)) > 0 and int(counts.get(2, 0)) > 0
@@ -134,12 +138,13 @@ func prepare(rd: RenderingDevice, shared: Array[RID], dims: Vector3i, pitch: flo
 	return uniform_set.is_valid()
 
 func run_phase(list: int, constants: PackedByteArray, phase: int, items: int) -> void:
-	if use_schedule and phase in [5,6,7,9,10,13,14,15,16,17,18,19,22]:
+	# Motion consumes a one-tick page list even in small ordinary worlds.
+	# An empty list skips all particle reads without a CPU readback.
+	if phase == 10 or (use_schedule and phase in [5,6,7,9,13,14,15,16,17,18,19,22]):
 		dispatch_items(list, constants, 40, 1)
 		dispatch_items(list, constants, 100+phase, page_count)
 		constants.encode_s32(12, -phase)
 		device.compute_list_set_push_constant(list, constants, constants.size())
-		# Distribute the expensive, divergent motion loops over more workgroups.
 		device.compute_list_dispatch(list,mini(2048 if phase == 10 else 192,page_count),8,1)
 		device.compute_list_add_barrier(list)
 		return
@@ -179,11 +184,11 @@ func dispatch(commands: Dictionary, tick: int, dt: float) -> void:
 	if jet:
 		jet_deadline = tick + ceili(0.6 / dt)
 	var jets_in_flight := tick <= jet_deadline
-	water_motion = water_motion or (cast and spell in [1, 4])
 	element_world = element_world or heat != 0.0 or jet
 	extra_water = extra_water or condense
 	var chemistry := tick % 12 == 0
-	if weather_ready and not element_world and not water_motion and not (sand_water and chemistry):
+	var motion := seeded_water or extra_water or element_world or (cast and spell in [1,4])
+	if weather_ready and not motion:
 		return
 	if not focus.is_finite():
 		focus = Vector3(-100000.0, -100000.0, -100000.0)
@@ -195,6 +200,8 @@ func dispatch(commands: Dictionary, tick: int, dt: float) -> void:
 	if inspect_external_motion or not str(commands.get("action","")).is_empty():
 		flags |= 32
 		inspect_external_motion = false
+	if element_world:
+		flags |= 64
 	var c := PackedInt32Array([dimensions.x, dimensions.y, dimensions.z, 0, tick, spell, flags, capacity]).to_byte_array()
 	c.append_array(PackedFloat32Array([
 		focus.x, focus.y, focus.z, radius, wind.x, wind.y, wind.z, strength,
@@ -243,7 +250,7 @@ func dispatch(commands: Dictionary, tick: int, dt: float) -> void:
 		if tick == 1 or chemistry or heat != 0.0 or not str(commands.get("action", "")).is_empty():
 			for phase in [14, 15, 16, 17]:
 				run_phase(list, c, phase, capacity)
-	if element_world or water_motion:
+	if motion:
 		run_phase(list, c, 10, capacity)
 	if element_world:
 		if chemistry or heat != 0.0 or jets_in_flight:

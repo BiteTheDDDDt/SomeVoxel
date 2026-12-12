@@ -74,9 +74,104 @@ func fixture(last: int) -> Array:
 	sim.queue_free()
 	return result
 
+func traffic_seed() -> Dictionary:
+	var pos := PackedInt32Array()
+	var kinds := PackedInt32Array()
+	var speed := PackedFloat32Array()
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 0x52494e47
+	# A stationary 8x16 sheet and a second group approaching its two faces
+	# in a checkerboard pattern. Each incident grain must cross five cells.
+	for group in 2:
+		for i in 128:
+			var sign_x := 1 if (i+i/16)%2 == 0 else -1
+			var x := 18 - group * sign_x * 6
+			pos.append(x + SHAPE.x * (9 + i%16 + SHAPE.z * (8 + i/16)))
+			speed.append_array(PackedFloat32Array([group*sign_x*31.2, 0, 0]))
+	# Adjacent IDs are scattered across four active workgroups. Include
+	# simultaneous multi-axis crossings and a partial final group.
+	for i in 499:
+		var j := (i*73)%512
+		pos.append(10 + j%16 + SHAPE.x * (9 + j/16%8 + SHAPE.z * (18 + j/128)))
+		for axis in 3:
+			speed.append(rng.randf_range(-32.0, 32.0))
+	# Unobstructed diagonals exercise all six signs with nonzero residuals.
+	pos.append(4 + SHAPE.x * (3 + SHAPE.z * 12))
+	pos.append(31 + SHAPE.x * (31 + SHAPE.z * 9))
+	speed.append_array(PackedFloat32Array([29,20,15, -29,-20,-15]))
+	# A head-on row spans the last workgroup boundary, away from the sheet.
+	for x in [12,23]:
+		for z in 16:
+			pos.append(x + SHAPE.x * (9 + z + SHAPE.z * 4))
+			speed.append_array(PackedFloat32Array([31.2 if x == 12 else -31.2, 0, 0]))
+	kinds.resize(pos.size())
+	kinds.fill(1)
+	return {"positions": pos, "kinds": kinds, "velocities": speed, "floor_layers": 1, "counts": {1:pos.size()}}
+
+func compare_traffic() -> void:
+	var seed := traffic_seed()
+	var count := int(seed.positions.size())
+	var dense := Solver.new()
+	var scheduled := Solver.new()
+	root.add_child(dense)
+	root.add_child(scheduled)
+	# Only the allocation limit differs. Matching stable IDs make every
+	# entry of the handoff buffers directly comparable, even after a swap.
+	if not dense.initialize(SHAPE, PITCH, count, seed) or not scheduled.initialize(SHAPE, PITCH, 4096*128+1, seed):
+		check(false, dense.last_error + scheduled.last_error)
+	else:
+		var previous: PackedInt32Array = seed.positions
+		for tick in range(1, 13):
+			dense.step(1, {}, Vector3.ZERO, false)
+			scheduled.step(1, {}, Vector3.ZERO, false)
+			var a := dense.export_state()
+			var b := scheduled.export_state()
+			var label := "Traffic tick %d" % tick
+			check(a.initialized == count and b.initialized == count and a.sand_mass == count and b.sand_mass == count,
+				label + " changed the active ID count or mass")
+			check(a.kinds == seed.kinds and b.kinds == seed.kinds, label + " changed a particle material")
+			if failed: break
+			var probes: PackedInt32Array = a.positions.duplicate()
+			probes.append_array(previous)
+			var tokens := {}
+			for id in count:
+				if a.positions[id] != b.positions[id]:
+					check(false, "%s ID %d cell %d vs %d" % [label, id, a.positions[id], b.positions[id]])
+					break
+				tokens[a.positions[id]] = id+1
+			if failed: break
+			var expected := PackedInt32Array()
+			for p in probes:
+				expected.append(tokens.get(p, 0))
+			check(tokens.size() == count and dense.debug_snapshot(probes).probe_cells == expected
+				and scheduled.debug_snapshot(probes).probe_cells == expected, label + " duplicated or lost occupancy")
+			for i in count*3:
+				# Travel is measured in metres, including near zero after a contact.
+				if is_equal_approx(a.velocities[i], b.velocities[i]) and absf(a.travel[i]-b.travel[i]) <= 0.000001:
+					continue
+				check(false, "%s ID %d axis %d velocity %.8f vs %.8f travel %.8f vs %.8f" %
+					[label, i/3, i%3, a.velocities[i], b.velocities[i], a.travel[i], b.travel[i]])
+				break
+			if tick == 1:
+				var diagonal := 6 + SHAPE.x * (3 + SHAPE.z * 4)
+				check(a.positions[count-34] == previous[count-34]+diagonal
+					and a.positions[count-33] == previous[count-33]-diagonal, "An axis lost a multi-cell crossing")
+				check(is_equal_approx(a.velocities[0], 15.6) and is_equal_approx(a.velocities[3], -15.6),
+					"The idle sheet missed an incoming grain")
+				check(a.positions[count-32] == previous[count-32]+5 and a.positions[count-16] == previous[count-16]-5
+					and is_zero_approx(a.velocities[(count-32)*3]) and is_zero_approx(a.velocities[(count-16)*3]),
+					"The approaching rows did not meet and exchange momentum")
+			previous = a.positions
+			if failed: break
+	dense.shutdown()
+	scheduled.shutdown()
+	dense.queue_free()
+	scheduled.queue_free()
+
 func run() -> void:
 	var dense := fixture(3)
 	var scheduled := fixture(4096 * 128 + 1)
 	check(dense == scheduled, "Scheduled contacts diverged from the dense GPU pass")
+	compare_traffic()
 	print("resident_contact_schedule passed=", not failed, " contacts=", scheduled)
 	quit(int(failed))

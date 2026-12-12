@@ -13,6 +13,8 @@ layout(set=0,binding=7,std430) buffer Components { uint parent[]; };
 // narrow communicating vessels to equalise. Shards allow many free surfaces
 // of a larger reservoir to transfer distinct IDs in the same update.
 layout(set=0,binding=8,std430) buffer Transfers { uvec4 pairs[]; };
+layout(set=0,binding=9,std430) buffer Pages { uvec2 page[]; };
+const uint MOTION=1u<<26; // elements.glsl, one bit per 1024 stable IDs
 layout(push_constant,std430) uniform Params { ivec4 grid; uvec4 span; } pc;
 #define GRID_SIZE pc.grid.xyz
 #define STORAGE_WRITE
@@ -91,6 +93,7 @@ void spill(uint id,int p,int plane,int axis) {
     pos[id]=dst; previous[id]=p;
     int a = axis==0 ? 0 : 2;
     velocity[3u*id+uint(a)] = float(dir)*max(0.28,float(dir)*velocity[3u*id+uint(a)]);
+    atomicOr(page[id>>10u].x,MOTION);
 }
 void main() {
     uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y*gl_NumWorkGroups.x*gl_WorkGroupSize.x;

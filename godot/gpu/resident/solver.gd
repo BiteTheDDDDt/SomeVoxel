@@ -46,7 +46,7 @@ class DeviceWork extends RefCounted:
 	var groups: int
 	var contact_groups: int
 	var schedule_contacts := false
-	var contact_work := RID()
+	var workspace := RID()
 	var tick_id := 0
 	var error := ""
 	var shared: Array[RID] = []
@@ -171,13 +171,13 @@ class DeviceWork extends RefCounted:
 			error="Could not prepare GPU occupancy page recycling."
 			return
 		schedule_contacts = groups>=4096
-		# One combined counter, 4x3 axis counters, four round masks per
-		# group and two alternating sets of three axis lists (solver.glsl).
-		contact_work = allocate((13+groups*10)*4 if schedule_contacts else 16, PackedByteArray(),true)
-		if not contact_work.is_valid():
-			error="Could not allocate the resident solid contact worklist."
+		# Water connectivity, stone support and contacts run in order. Each
+		# rebuilds its own data before reading it, so one word per ID suffices.
+		workspace = allocate(maximum*4)
+		if not workspace.is_valid():
+			error="Could not allocate the shared material workspace."
 			return
-		inputs.append(binding(7,contact_work))
+		inputs.append(binding(7,workspace))
 		sets.append(rd.uniform_set_create(inputs,shaders[0],0))
 		var fmt := RDTextureFormat.new()
 		fmt.format=RenderingDevice.DATA_FORMAT_R16G16B16A16_UINT
@@ -211,10 +211,10 @@ class DeviceWork extends RefCounted:
 		if not mixed.prepare(rd,shared,interaction.feedback,shape,pitch,seed,elements.structural_history()):
 			error="GPU mixed grain setup failed. "+mixed.error
 			return
-		if not hydraulics.prepare(rd,shared,shape,maximum):
+		if not hydraulics.prepare(rd,shared,shape,maximum,elements.motion_pages(),workspace):
 			error="GPU connected water pass setup failed."
 			return
-		if not stone_support.prepare(rd,shared,interaction.feedback,hydraulics.parents,shape,edit_floor):
+		if not stone_support.prepare(rd,shared,interaction.feedback,workspace,shape,edit_floor):
 			error="GPU structural stone support setup failed."
 			return
 		if not boxes.is_empty():
@@ -422,7 +422,9 @@ class DeviceWork extends RefCounted:
 		snapshot["probe_kinds"] = materials
 		snapshot["element_storage_bytes"] = elements.storage_bytes
 		snapshot["element_page_schedule"] = elements.use_schedule
-		snapshot["contact_groups_used"]=rd.buffer_get_data(contact_work,0,4).decode_u32(0) if schedule_contacts else contact_groups
+		snapshot["contact_groups_used"]=contact_groups
+		if schedule_contacts:
+			snapshot["contact_groups_used"]=rd.buffer_get_data(workspace,0,4).decode_u32(0) if tick_id else 0
 		snapshot["contact_group_capacity"]=groups
 
 	func read_export() -> void:
@@ -465,9 +467,9 @@ class DeviceWork extends RefCounted:
 		if paged: paged.release()
 		if floor_surface: floor_surface.release()
 		mixed.release()
-		elements.release()
 		stone_support.release()
 		hydraulics.release()
+		elements.release()
 		if interaction: interaction.release()
 		# 4.7.2 clears the indirect command handle during MultiMesh destruction.
 		# A live dependent set after destruction proves this particular buffer survived.
@@ -475,7 +477,7 @@ class DeviceWork extends RefCounted:
 			rd.free_rid(draw_command)
 		for rid: RID in sets:
 			if rid.is_valid() and rd.uniform_set_is_valid(rid): rd.free_rid(rid)
-		for group: Array in [pipelines,shaders,[texture,visible_count,contact_work],shared]:
+		for group: Array in [pipelines,shaders,[texture,visible_count,workspace],shared]:
 			for rid: RID in group:
 				if rid.is_valid(): rd.free_rid(rid)
 

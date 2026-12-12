@@ -20,7 +20,8 @@ layout(set=0,binding=11,std430) buffer Structure { uint support_parent[]; };
 // conversions add bits immediately, so duplicate or stale bits only add work.
 layout(set=0,binding=12,std430) buffer Pages { uvec2 page[]; }; // kinds/heat, compact support offset
 layout(set=0,binding=13,std430) buffer Schedule { uint work[]; }; // count, two reserved words, then page indices
-const uint HOT=1u<<24, NEAR_HEAT=1u<<25, COASTING_WATER=1u<<26;
+// MOTION is consumed by the next motion pass. Hydraulic spill writes the same bit.
+const uint HOT=1u<<24, NEAR_HEAT=1u<<25, MOTION=1u<<26;
 layout(push_constant,std430) uniform Params {
     ivec4 dims_phase;
     ivec4 clock_flags; // tick, spell, command flags, capacity
@@ -67,7 +68,7 @@ void set_temp(int id,uint k,float t){history[id].x=int(round((clamp(t,-140.,820.
 void convert(int id,uint from,uint to,float temp){
     atomicAdd(meta[slot_for(from)],0xffffffffu); atomicAdd(meta[slot_for(to)],1u);
     kind[id]=to; history[id].y=0; set_temp(id,to,temp);
-    include_bit(id,(1u<<to)|HOT|(to==WATER?COASTING_WATER:0u));
+    include_bit(id,(1u<<to)|HOT|((to==WATER||to==MUD)?MOTION:0u));
 }
 int weather_index(ivec3 p){ivec3 d=pc.weather_grid.xyz;return p.x+d.x*(p.z+d.z*p.y);}
 int new_id(){
@@ -400,7 +401,6 @@ void move_element(int id,ivec3 p,uint k){
     vec3 v=vec3(vel[3*id],vel[3*id+1],vel[3*id+2]);
     if(k==WATER&&!draw&&!wind && dot(v,v)<.0009)return;
     vec3 d=vec3(travel[3*id],travel[3*id+1],travel[3*id+2]);float dt=pc.stream_dt.w;
-    if(k==WATER)include_bit(id,COASTING_WATER);
     // Ordinary liquid gravity/drainage is already resolved by the shared
     // water phases. Only a field impulse and its coasting motion are added.
     vec3 a=vec3(0,k==STEAM?4.4:-9.81,0);
@@ -444,9 +444,17 @@ void move_element(int id,ivec3 p,uint k){
         }
     }
     if(start!=pos[id]){
-        if(draw||wind){atomicAdd(s[FIELD_MOVES],1);atomicAdd(s[wind?WIND_MOVES:(k==VINE?VINE_MOVES:WATER_MOVES)],1);}
+        if(draw||wind){
+            atomicAdd(s[FIELD_MOVES],1);
+            if(wind)atomicAdd(s[WIND_MOVES],1);
+            else if(k==VINE)atomicAdd(s[VINE_MOVES],1);
+            else if(k==WATER)atomicAdd(s[WATER_MOVES],1);
+        }
         else if(fall)atomicAdd(s[FALLS],1);
     }
+    // Mud still needs gravity and sand pull after wetting an ordinary bed.
+    // Water only coasts while the next integration can change its state.
+    if(k==MUD || (k==WATER && dot(v,v)>=.0009))include_bit(id,MOTION);
     for(int a0=0;a0<3;a0++){vel[3*id+a0]=v[a0];travel[3*id+a0]=d[a0];}
 }
 uint phase_mask(int phase){
@@ -459,8 +467,9 @@ uint phase_mask(int phase){
     if(phase==9)return (1u<<STEAM)|(1u<<ASH);
     if(phase==18||phase==19)return 1u<<ASH;
     if(phase==10){
-        uint water=(flag(32)||(flag(1)&&(pc.clock_flags.y==1||pc.clock_flags.y==4))) ? (1u<<WATER) : COASTING_WATER;
-        uint mobile=water|(1u<<STEAM)|(1u<<ASH)|(1u<<LAVA)|(1u<<MUD)|structures;
+        uint mobile=MOTION;
+        if(flag(32)||(flag(1)&&(pc.clock_flags.y==1||pc.clock_flags.y==4)))mobile|=1u<<WATER;
+        if(flag(64))mobile|=(1u<<STEAM)|(1u<<ASH)|(1u<<LAVA)|(1u<<MUD)|structures;
         if(flag(1)&&pc.clock_flags.y==4)mobile|=(1u<<SAND)|(1u<<7u)|(1u<<8u)|(1u<<9u);
         return mobile;
     }
@@ -500,6 +509,9 @@ void main(){
     if(phase==40){if(id==0)work[0]=0;return;}
     if(phase>=100){
         if(uint(id)*1024u<meta[0] && (page[id].x&phase_mask(phase-100))!=0u){
+            // One invocation owns this page. The dispatch barrier separates
+            // consumption from new motion marked during the integration.
+            if(phase==110)page[id].x&=~MOTION;
             uint i=atomicAdd(work[0],1u);work[3+i]=uint(id);
         }
         return;

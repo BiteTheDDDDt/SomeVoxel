@@ -1,6 +1,7 @@
 extends SceneTree
 
 const ElementRules = preload("res://addons/somevoxel/gpu/resident/elements.gd")
+const Heads = preload("res://addons/somevoxel/gpu/resident/hydraulic_heads.gd")
 const SHAPE := Vector3i(48, 28, 28)
 const PITCH := 0.10
 var rd: RenderingDevice
@@ -55,7 +56,7 @@ func fresh() -> void:
 	tick = 0
 	box(Vector3i.ZERO, Vector3i(SHAPE.x, 1, SHAPE.z), -3)
 
-func upload() -> bool:
+func upload(element_world := true, velocity := PackedFloat32Array()) -> bool:
 	var cap := meta[0] + 96
 	initial = meta.duplicate()
 	var c := {}
@@ -68,11 +69,15 @@ func upload() -> bool:
 		spans[k]=Vector2i(span.x,id+1)
 	kinds.resize(cap)
 	ids.resize(cap)
-	var v := PackedFloat32Array()
-	v.resize(cap * 3)
-	for a: PackedByteArray in [ids.to_byte_array(), v.to_byte_array(), v.to_byte_array(), cells.to_byte_array(), meta.to_byte_array(), ids.to_byte_array(), kinds.to_byte_array()]:
+	var travel := PackedFloat32Array()
+	travel.resize(cap * 3)
+	var seed := {"counts":c, "has_elements":element_world, "kind_ranges":spans,"id_count":meta[0]}
+	if not velocity.is_empty():
+		seed.velocities = velocity
+	velocity.resize(cap * 3)
+	for a: PackedByteArray in [ids.to_byte_array(), velocity.to_byte_array(), travel.to_byte_array(), cells.to_byte_array(), meta.to_byte_array(), ids.to_byte_array(), kinds.to_byte_array()]:
 		shared.append(rd.storage_buffer_create(a.size(), a))
-	var ok: bool = rules.prepare(rd, shared, SHAPE, PITCH, cap, {"counts":c, "has_elements":true, "kind_ranges":spans,"id_count":meta[0]})
+	var ok: bool = rules.prepare(rd, shared, SHAPE, PITCH, cap, seed)
 	rules.use_schedule = use_pages
 	check(ok, rules.error)
 	return ok
@@ -256,6 +261,58 @@ func across_id_pages() -> void:
 	check(meta[2]+meta[13]+meta[5]==1, "Inter-page heat transfer must conserve water")
 	audit()
 
+func ordinary_motion() -> void:
+	# The canal has no authored thermal materials and starts without a cast.
+	fresh()
+	box(Vector3i(8,1,4),Vector3i.ONE,2)
+	if not upload(false,PackedFloat32Array([2.0,0.0,0.0])): return
+	advance(9)
+	check(rd.buffer_get_data(shared[0]).decode_s32(0) > ids[0], "Initial water velocity must coast without a spell")
+	audit()
+
+	fresh()
+	box(Vector3i(12,1,12),Vector3i.ONE,1)
+	box(Vector3i(12,1,13),Vector3i.ONE,2)
+	if not upload(false): return
+	advance(72)
+	check(meta[16]==1, "Supported sand must retain its water donor in an ordinary world")
+	var mud := advance(18,field(0,Vector3i(17,1,12),1.0))
+	check(rd.buffer_get_data(shared[0]).decode_s32(0) > ids[0], "New mud must respond to sand pull without a prior water cast")
+	check(mud.element_field_moves>0 and mud.water_field_moves==0, "Mud movement was counted as water")
+	audit()
+
+	fresh()
+	# Put the water on the second ID page to catch writes to page zero.
+	box(Vector3i(25,1,1),Vector3i(12,8,13),3)
+	var first := ids.size()
+	box(Vector3i(2,1,4),Vector3i(2,1,1),2)
+	if not upload(false): return
+	var heads := Heads.new()
+	if not heads.prepare(rd,shared,SHAPE,ids.size(),rules.motion_pages()):
+		check(false,"Hydraulic element bindings failed")
+		heads.release()
+		rules.release()
+		return
+	advance(3)
+	heads.step(4,first,meta[0])
+	advance(1)
+	var front := first+1
+	check(rd.buffer_get_data(shared[0]).decode_s32(4*front) == ids[front]+1, "The front must spill one cell off the sill")
+	advance(55)
+	check(rd.buffer_get_data(shared[0]).decode_s32(4*front) > ids[front]+1, "Hydraulic spill velocity must coast without a spell")
+	heads.release()
+	audit()
+
+	fresh()
+	box(Vector3i(8,1,4),Vector3i.ONE,2)
+	box(Vector3i(9,1,4),Vector3i.ONE,-3)
+	if not upload(false): return
+	advance(3,field(1,Vector3i(11,1,4)))
+	check(rd.buffer_get_data(rules.buffers[6]).decode_u32(0)==1, "Water pull must schedule the live page")
+	advance(40)
+	check(rd.buffer_get_data(rules.buffers[6]).decode_u32(0)==0, "Stopped water must retire from the motion page list")
+	audit()
+
 func _initialize() -> void:
 	rd=RenderingServer.create_local_rendering_device()
 	if rd==null:
@@ -270,6 +327,7 @@ func _initialize() -> void:
 		climate_and_support()
 		fire_and_shield()
 		across_id_pages()
+		ordinary_motion()
 	for resource in shared: rd.free_rid(resource)
 	rd.free()
 	print("Resident GPU element regressions ", "FAILED" if failed else "passed", " (phases, sand/water mass, jet shielding, wet/dry fuel, climate, support, wind/vine/water fields).")

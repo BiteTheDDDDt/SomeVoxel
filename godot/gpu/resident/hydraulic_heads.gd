@@ -10,11 +10,13 @@ var period := 4
 var shader := RID()
 var pipeline := RID()
 var uniform_set := RID()
-var parents := RID()
+var private_parents := RID()
 var transfers := RID()
+var private_pages := RID()
 var max_groups_x := 0
 
-func prepare(rd: RenderingDevice, shared: Array[RID], size: Vector3i, capacity: int) -> bool:
+func prepare(rd: RenderingDevice, shared: Array[RID], size: Vector3i, capacity: int,
+		motion_pages := RID(), parents := RID()) -> bool:
 	device = rd
 	dimensions = size
 	slots = clampi(nearest_po2(ceili(capacity / 8.0)), 256, 65536)
@@ -27,12 +29,21 @@ func prepare(rd: RenderingDevice, shared: Array[RID], size: Vector3i, capacity: 
 	if not shader.is_valid():
 		return false
 	pipeline = rd.compute_pipeline_create(shader)
-	parents = rd.storage_buffer_create(capacity * 4)
+	if not parents.is_valid():
+		private_parents = rd.storage_buffer_create(capacity * 4)
+		parents = private_parents
 	transfers = rd.storage_buffer_create(slots * 16)
 	if not pipeline.is_valid() or not parents.is_valid() or not transfers.is_valid():
 		return false
 	var resources: Array[RID] = shared.slice(0, 7)
-	resources.append_array([parents, transfers])
+	if not motion_pages.is_valid():
+		# Standalone pressure fixtures have no element directory.
+		var bytes := ceili(capacity/1024.0)*8
+		private_pages = rd.storage_buffer_create(bytes)
+		if not private_pages.is_valid(): return false
+		rd.buffer_clear(private_pages,0,bytes)
+		motion_pages = private_pages
+	resources.append_array([parents, transfers, motion_pages])
 	var uniforms: Array[RDUniform] = []
 	for i in resources.size():
 		var u := RDUniform.new()
@@ -63,7 +74,7 @@ func step(tick: int, first: int, end: int) -> void:
 func release() -> void:
 	if device == null:
 		return
-	for rid: RID in [uniform_set,pipeline,shader,parents,transfers]:
+	for rid: RID in [uniform_set,pipeline,shader,private_parents,transfers,private_pages]:
 		if rid.is_valid():
 			device.free_rid(rid)
 	device = null

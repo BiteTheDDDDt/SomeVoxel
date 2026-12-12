@@ -1,0 +1,94 @@
+// The contact pass reuses the component workspace after water and stone
+// connectivity finish. For G groups of 128 grains it needs 13 + 26*G words:
+// 13 counters, 4 axis masks per group, two generations of 3 worklists,
+// and 16 words of direction bits per group. Only large pools use this path.
+const uint HEADER_WORDS=13u;
+shared uint moving_axes;
+shared uint lanes[12];
+
+uint mask_index(uint group,uint round_index) {
+    return HEADER_WORDS+round_index*uint(pc.scheduling.x)+group;
+}
+uint list_index(uint slot,uint round_index,uint axis) {
+    return HEADER_WORDS+(4u+3u*(round_index&1u)+axis)*uint(pc.scheduling.x)+slot;
+}
+uint count_index(uint round_index,uint axis) {
+    return 1u+3u*round_index+axis;
+}
+void schedule_group(uint group,uint round_index,uint axis) {
+    uint slot=atomicAdd(solid_groups[count_index(round_index,axis)],1u);
+    solid_groups[list_index(slot,round_index,axis)]=group;
+}
+
+// The first three 128-bit sets hold positive crossings along X, Y and Z.
+// A fourth set holds the intermediate result between the two face parities.
+// The input set is immutable for the whole dispatch, even when a grain stops.
+uint directions(uint group,uint axis,uint parity) {
+    return HEADER_WORDS+10u*uint(pc.scheduling.x)+16u*group+4u*(parity==0u?axis:3u);
+}
+bool partner_moves(uint id,uint axis,uint parity,uint round_index) {
+    uint group=id/128u;
+    if((solid_groups[mask_index(group,round_index)]&(1u<<axis))==0u)return false;
+    uint at=directions(group,axis,parity)+(id%128u)/32u;
+    return (solid_groups[at]&(1u<<(id%32u)))!=0u;
+}
+
+void integrate_group(int id,uint group) {
+    uint lane=gl_LocalInvocationIndex;
+    if(lane<12u)lanes[lane]=0u;
+    if(lane==0u)moving_axes=0u;
+    barrier();
+    if(id<int(meta[0]) && granular(kind[id]) && pos[id]>=0){
+        uint mask=integrate(id,pos[id]);
+        if(mask!=0u)atomicOr(moving_axes,mask&7u);
+        for(uint axis=0u;axis<3u;axis++)
+            if((mask&(8u<<axis))!=0u)atomicOr(lanes[axis*4u+lane/32u],1u<<(lane%32u));
+    }
+    barrier();
+    if(lane<12u && moving_axes!=0u)solid_groups[directions(group,0u,0u)+lane]=lanes[lane];
+    if(lane==0u){
+        solid_groups[mask_index(group,0u)]=moving_axes;
+        for(uint r=1u;r<4u;r++)solid_groups[mask_index(group,r)]=0u;
+        if(moving_axes!=0u)atomicAdd(solid_groups[0],1u);
+        for(uint axis=0u;axis<3u;axis++)
+            if((moving_axes&(1u<<axis))!=0u)schedule_group(group,0u,axis);
+    }
+}
+
+void solve_scheduled(uint worker) {
+    uint axis=uint(pc.shape.w-1)/2u;
+    uint parity=uint(pc.shape.w-1)&1u;
+    uint round_index=uint(pc.scheduling.w);
+    bool collect=parity==0u || round_index<3u;
+    uint lane=gl_LocalInvocationIndex;
+    uint count=solid_groups[count_index(round_index,axis)];
+    for(uint slot=worker;slot<count;slot+=uint(pc.scheduling.z)){
+        uint group=solid_groups[list_index(slot,round_index,axis)];
+        int grain=int(group*128u+lane);
+        if(collect){
+            if(lane<4u)lanes[lane]=0u;
+            if(lane==0u)moving_axes=0u;
+            barrier();
+        }
+        int address=grain*3+int(axis);
+        if(grain<int(meta[0]) && granular(kind[grain]) && abs(travel[address])>=pc.units.x && pos[grain]>=0){
+            solve_face(grain,pos[grain],pc.shape.w,round_index);
+            if(collect){
+                // A blocked allocation keeps its travel and can retry. Every
+                // other contact either consumed travel or crossed one cell.
+                float t=travel[address];
+                if(t>=pc.units.x)atomicOr(lanes[lane/32u],1u<<(lane%32u));
+                if(parity==1u && abs(t)>=pc.units.x)atomicOr(moving_axes,1u);
+            }
+        }
+        if(collect){
+            barrier();
+            if(lane<4u)solid_groups[directions(group,axis,1u-parity)+lane]=lanes[lane];
+            if(lane==0u && parity==1u && moving_axes!=0u){
+                solid_groups[mask_index(group,round_index+1u)]|=1u<<axis;
+                schedule_group(group,round_index+1u,axis);
+            }
+            barrier();
+        }
+    }
+}

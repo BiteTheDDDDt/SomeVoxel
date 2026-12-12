@@ -72,6 +72,17 @@ material counters, element feedback and indirect draw count. Check `gpu_tick` fo
 completed step. Several packets may be in flight, and the solver skips new readbacks
 while its frame queue is full. Simulation continues independently.
 
+Large pools schedule grain contacts by axis and only look up a neighbour when
+the particle can cross the active face. Each mover consumes its own displacement.
+When two particles meet head-on, an immutable direction mask gives the positive
+mover sole responsibility for the impulse. The four rounds preserve the dense
+solver's parity order. Water connectivity, stone support and contact scheduling
+reuse a single scratch buffer in sequence, with one 32-bit word per particle slot.
+
+Moving water can be activated by initial velocity, a spill or a field. The next
+integration consumes the pending page flags and marks pages again only if needed.
+Mud formed in an ordinary sand bed also continues moving without a prior water cast.
+
 For a single viewport, call `set_draw_camera(camera)` with the active `Camera3D`.
 The GPU rejects off-screen grains during packing, including a conservative bound for
 interpolation. A paused camera can refresh the draw without advancing the world.
