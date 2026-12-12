@@ -58,27 +58,37 @@ void advance_projectile() {
     previous[root]=start;
     for(int a=0;a<3;++a)travel[3*root+a]=offset[a];
 }
+bool flow_mobile(int id) {
+    return velocity[3*id+1]<=.12 && abs(velocity[3*id])+abs(velocity[3*id+2])<=.25 && !member(id);
+}
 void flow(int id,int phase) {
     if(id>=min(pc.clock_span.y,int(meta[0])))return;
     if(kind[id]!=2u || pos[id]<0)return;
-    if(member(id) || velocity[3*id+1]>.12 || abs(velocity[3*id])+abs(velocity[3*id+2])>.25)return;
-    int at=pos[id];ivec3 p=xyz(at);
-    if(phase==8)previous[id]=at;
+    int at=pos[id], plane=dims().x*dims().z;
+    if(phase==8){
+        if(!flow_mobile(id))return;
+        previous[id]=at;
+    }
+    // Only the first vertical sweep updates interpolation for stationary
+    // water. In later sweeps fetch motion and form data only for candidates.
+    int y=at/plane;
     if(phase==8 || phase==9) {
         int parity=(phase-8+(tick()&1))&1;
-        int dy=(p.y&1)==parity?1:-1;
-        ivec3 next=p+ivec3(0,dy,0);if(!inside(next))return;
-        int dest=flat_cell(next),raw=read_cell(dest);
-        if(dy==-1 && raw==0 && swap_with_target(id,dest))atomicAdd(s[WATER_MOVES],1);
-        if(dy==1 && raw>0 && kind[raw-1]==1u && !member(raw-1) && swap_with_target(id,dest))atomicAdd(s[SWAPS],1);
+        int dy=(y&1)==parity?1:-1;
+        if(y+dy<0 || y+dy>=dims().y)return;
+        int dest=at+dy*plane,raw=read_cell(dest);
+        if(dy<0 ? raw!=0 : (raw<=0 || kind[raw-1]!=1u || member(raw-1)))return;
+        if(phase==9 && !flow_mobile(id))return;
+        if(swap_with_target(id,dest))atomicAdd(s[dy<0 ? WATER_MOVES : SWAPS],1);
         return;
     }
-    if((p.y&1)!=(tick()&1))return;
+    if((y&1)!=(tick()&1))return;
+    ivec3 p=xyz(at);
     int group=(tick()/2)%8, axis=(group&1)==0?0:2;
     int parity=(group>>1)&1, dir=(group&4)==0?1:-1;
     if((p[axis]&1)!=parity)return;
     ivec3 next=p;next[axis]+=dir;if(!inside(next))return;
-    int dst=flat_cell(next);if(read_cell(dst)!=0)return;
+    int dst=flat_cell(next);if(read_cell(next,dst)!=0 || !flow_mobile(id))return;
     ivec3 below=p-ivec3(0,1,0), drop=next-ivec3(0,1,0),above=p+ivec3(0,1,0);
     bool supported=!inside(below) || read_cell(flat_cell(below))!=0;
     bool drain=inside(drop) && read_cell(flat_cell(drop))==0;

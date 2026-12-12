@@ -38,6 +38,9 @@ var next_pulse := 0
 func structural_history() -> RID:
 	return buffers[0]
 
+func feedback_buffer() -> RID:
+	return buffers[2]
+
 func prepare(rd: RenderingDevice, shared: Array[RID], dims: Vector3i, pitch: float, maximum: int, seed: Dictionary = {}) -> bool:
 	device = rd
 	dimensions = dims
@@ -136,7 +139,8 @@ func run_phase(list: int, constants: PackedByteArray, phase: int, items: int) ->
 		dispatch_items(list, constants, 100+phase, page_count)
 		constants.encode_s32(12, -phase)
 		device.compute_list_set_push_constant(list, constants, constants.size())
-		device.compute_list_dispatch(list,mini(192,page_count),8,1)
+		# Distribute the expensive, divergent motion loops over more workgroups.
+		device.compute_list_dispatch(list,mini(2048 if phase == 10 else 192,page_count),8,1)
 		device.compute_list_add_barrier(list)
 		return
 	dispatch_items(list,constants,phase,items)

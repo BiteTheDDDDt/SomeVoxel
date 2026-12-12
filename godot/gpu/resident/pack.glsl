@@ -9,7 +9,7 @@ layout(set=0,binding=4,std430) readonly buffer Meta { uint meta[]; };
 layout(set=0,binding=5,std430) buffer Visible { uint visible_count; };
 layout(set=0,binding=6,std430) buffer Draw { uint command[]; };
 layout(rgba16ui,set=0,binding=7) uniform writeonly uimage2D packed_cells;
-layout(push_constant,std430) uniform Params { ivec4 shape; ivec4 draw; } pc;
+layout(push_constant,std430) uniform Params { ivec4 shape; ivec4 draw; vec4 planes[6]; } pc;
 #define GRID_SIZE pc.shape.xyz
 #include "storage_pages.glslinc"
 #include "grain_extent.glslinc"
@@ -21,17 +21,47 @@ uint shade_key(uint id) {
     id^=id>>16u; id*=0x7feb352du; id^=id>>15u; id*=0x846ca68bu;
     return (id^(id>>16u))&15u;
 }
-bool exposed(int p) {
-    int nx=pc.shape.x,nz=pc.shape.z,layer=nx*nz,row=p/nx;
-    ivec3 q=ivec3(p%nx,row/nz,row%nz);
-    if (any(equal(q,ivec3(0))) || any(equal(q,pc.shape.xyz-1))) return true;
-    int steps[6]=int[6](1,-1,nx,-nx,layer,-layer);
-    for (int k=0;k<6;k++) {
-        int peer=read_cell(p+steps[k]);
-        // The renderer draws current cell centres. Positive IDs are opaque cubes;
-        // -3 is the static scenery mesh. Air and undrawn proxies expose a face.
-        if (peer<=0 && peer!=-3) return true;
+// Positive IDs are opaque cubes. -3 is static scenery.
+// Air and undrawn proxies expose a face.
+bool empty_face(int raw) { return raw<=0 && raw!=-3; }
+bool in_view(ivec3 q,uint material,ivec3 delta) {
+    float width=float(grain_extent(material));
+    vec3 point=vec3(q)+vec3(.5*width);
+    // Conservative half extents for particles.gdshader, in cells. Reject a
+    // swept box only if both interpolation endpoints miss the same plane.
+    float radius=material==6u ? 1.076 : width*.501;
+    for(int i=0;i<6;i++) {
+        vec4 plane=pc.planes[i];
+        float distance=dot(plane.xyz,point)+min(0.,dot(plane.xyz,vec3(delta)))-plane.w;
+        if(distance>radius*dot(abs(plane.xyz),vec3(1.))+.002)return false;
     }
+    return true;
+}
+int page_value(int key,int offset){
+    int number=cell[8+key];
+    return number==0?0:cell[cell[4]+(number-1)*512+offset];
+}
+bool exposed(int p,ivec3 q) {
+    int nx=pc.shape.x,nz=pc.shape.z,layer=nx*nz;
+    if (any(equal(q,ivec3(0))) || any(equal(q,pc.shape.xyz-1))) return true;
+    if (paged_storage() && p-layer>=abs(cell[2])) {
+        // Decode the directory once. For interior cells all six neighbours
+        // share the same page. Only boundary lanes need adjacent pages.
+        ivec2 tile=tile_and_offset(q);
+        ivec3 local=q&7;
+        int sx=cell[0],sy=sx*cell[1];
+        int key=tile.x,offset=tile.y,page=cell[8+key];
+        if (page==0) return true;
+        int at=cell[4]+(page-1)*512+offset;
+        return empty_face(local.x==7?page_value(key+1,offset-7):cell[at+1]) ||
+               empty_face(local.x==0?page_value(key-1,offset+7):cell[at-1]) ||
+               empty_face(local.z==7?page_value(key+sx,offset-56):cell[at+8]) ||
+               empty_face(local.z==0?page_value(key-sx,offset+56):cell[at-8]) ||
+               empty_face(local.y==7?page_value(key+sy,offset-448):cell[at+64]) ||
+               empty_face(local.y==0?page_value(key-sy,offset+448):cell[at-64]);
+    }
+    int steps[6]=int[6](1,-1,nx,-nx,layer,-layer);
+    for (int k=0;k<6;k++) if (empty_face(read_cell(p+steps[k]))) return true;
     return false;
 }
 void main() {
@@ -50,23 +80,33 @@ void main() {
     if(lane==0u) n=0u;
     barrier();
     bool live=false; int p=-1; uint material=0u, slot=0u;
+    ivec3 xyz=ivec3(0);
     if(id<meta[0] && id<uint(pc.draw.z)) {
         p=pos[id]; material=kind[id];
+        int row=p/pc.shape.x;
+        xyz=ivec3(p%pc.shape.x,row/pc.shape.z,row%pc.shape.z);
         // A compacted projectile protrudes beyond its single occupancy cell.
-        live=p>=0 && material>0u && (material==6u || grain_extent(material)>1 || exposed(p));
+        live=p>=0 && material>0u && (material==6u || grain_extent(material)>1 || exposed(p,xyz));
+    }
+    ivec3 delta=ivec3(0);
+    if(live) {
+        int old=previous[id];
+        // Teleports span a single frame without interpolation.
+        int prior=max(old,0), oldrow=prior/pc.shape.x;
+        delta=ivec3(prior%pc.shape.x,oldrow/pc.shape.z,oldrow%pc.shape.z)-xyz;
+        if(old<0 || any(greaterThan(abs(delta),ivec3(63))))delta=ivec3(0);
+        if(pc.draw.w!=0) live=in_view(xyz, material, delta);
     }
     if(live) slot=atomicAdd(n,1u);
     barrier();
     if(lane==0u && n>0u) base=atomicAdd(visible_count,n);
     barrier();
     if(live) {
-        int old=previous[id];
-        // Full 30-bit world position plus material, shade and local previous
-        // displacement. Teleports span a single frame without interpolation.
-        int row=p/pc.shape.x, prior=max(old,0), oldrow=prior/pc.shape.x;
-        ivec3 delta=ivec3(prior%pc.shape.x-p%pc.shape.x,oldrow/pc.shape.z-row/pc.shape.z,oldrow%pc.shape.z-row%pc.shape.z);
-        if(old<0 || any(greaterThan(abs(delta),ivec3(63))))delta=ivec3(0);
+        // X:11, Z:11, Y:10 avoids integer division in every vertex.
+        // Unusually shaped grids use their full linear world index.
         uint a=uint(p);
+        if (pc.shape.x<=2048 && pc.shape.z<=2048 && pc.shape.y<=1024)
+            a=uint(xyz.x) | (uint(xyz.z)<<11u) | (uint(xyz.y)<<22u);
         uint b=material | (shade_key(id)<<6u) | (uint(delta.x+63)<<10u) | (uint(delta.y+63)<<17u) | (uint(delta.z+63)<<24u);
         write_slot(base+slot,uvec4(a&65535u,a>>16u,b&65535u,b>>16u));
     }

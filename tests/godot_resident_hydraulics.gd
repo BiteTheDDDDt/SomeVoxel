@@ -26,10 +26,14 @@ func verify() -> void:
 	pipe(rd,true)
 	pipe(rd,false)
 	pipe(rd,true,true)
+	# The horizontal pipe starts above both column bottoms. Its western
+	# connection can only be discovered from the higher run looking back.
+	pipe(rd,true,false,2)
+	pipe(rd,false,false,2)
 	recycle(rd)
 	suspended_shelf(rd)
 
-func pipe(rd: RenderingDevice, connected: bool, side_outlet := false) -> void:
+func pipe(rd: RenderingDevice, connected: bool, side_outlet := false, pipe_y := 1) -> void:
 	var positions := PackedInt32Array()
 	var occupancy := PackedInt32Array()
 	occupancy.resize(PLANE*GRID.y)
@@ -40,15 +44,14 @@ func pipe(rd: RenderingDevice, connected: bool, side_outlet := false) -> void:
 		if side_outlet:
 			occupancy[9+16+PLANE*y] = 0
 	for x in range(2,9):
-		for y in range(1, (7 if x == 2 else 3 if x == 8 else 2)):
+		var bottom := 1 if x == 2 or x == 8 else pipe_y
+		for y in range(bottom, (7 if x == 2 else 3 if x == 8 else pipe_y + 1)):
 			var at := x+16+PLANE*y
 			if not connected and x == 5:
 				occupancy[at] = -3
 			else:
 				positions.append(at)
 				occupancy[at] = positions.size()
-		if x != 2 and x != 8:
-			occupancy[x+16+2*PLANE] = -3
 	var kinds := PackedInt32Array()
 	kinds.resize(positions.size())
 	kinds.fill(2)

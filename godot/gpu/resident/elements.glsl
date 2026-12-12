@@ -90,11 +90,16 @@ int spawn_at(ivec3 p,uint k,int reuse){
     include_bit(id,(1u<<k)|(k==STEAM?HOT:0u));
     atomicAdd(meta[k],1u);atomicExchange(cell[dest],id+1);return id;
 }
-bool move_empty(int id,ivec3 to){
-    if(!inside(to)||token(to)!=0)return false;
-    int dst=reserve_cell(flatten(to));
+bool move_empty(int id,ivec3 from,ivec3 to){
+    if(!inside(to))return false;
+    int index=flatten(to), dst=existing_slot(to,index);
+    if(dst==-3 || (dst>=0 && cell[dst]!=0))return false;
+    int src=existing_slot(from,pos[id]);
+    if(src<0)return false;
+    if(dst<0)dst=reserve_cell(index);
     if(dst<0||atomicCompSwap(cell[dst],0,id+1)!=0)return false;
-    write_cell(pos[id],0);pos[id]=flatten(to);return true;
+    cell[src]=0;
+    pos[id]=index;return true;
 }
 void put_point(int at,vec3 p){s[at]=floatBitsToInt(p.x);s[at+1]=floatBitsToInt(p.y);s[at+2]=floatBitsToInt(p.z);}
 int trace_segment(vec3 from,vec3 to,bool pass_water){
@@ -393,8 +398,8 @@ void move_element(int id,ivec3 p,uint k){
     bool mobile=k==WATER||k==STEAM||k==ASH||k==LAVA||k==MUD||k==VINE||fall;
     if(!mobile || (structural(k)&&!fall&&!draw))return;
     vec3 v=vec3(vel[3*id],vel[3*id+1],vel[3*id+2]);
-    vec3 d=vec3(travel[3*id],travel[3*id+1],travel[3*id+2]);float dt=pc.stream_dt.w;
     if(k==WATER&&!draw&&!wind && dot(v,v)<.0009)return;
+    vec3 d=vec3(travel[3*id],travel[3*id+1],travel[3*id+2]);float dt=pc.stream_dt.w;
     if(k==WATER)include_bit(id,COASTING_WATER);
     // Ordinary liquid gravity/drainage is already resolved by the shared
     // water phases. Only a field impulse and its coasting motion are added.
@@ -421,7 +426,7 @@ void move_element(int id,ivec3 p,uint k){
         vec3 ab=abs(d);int axis=ab.y>=ab.x&&ab.y>=ab.z?1:(ab.x>=ab.z?0:2);
         if(ab[axis]<pitch())break;
         int sign_d=d[axis]>0.?1:-1;ivec3 dst=p;dst[axis]+=sign_d;
-        if(move_empty(id,dst)){d[axis]-=sign_d*pitch();p=dst;}
+        if(move_empty(id,p,dst)){d[axis]-=sign_d*pitch();p=dst;}
         else{d[axis]=0.;v[axis]=0.;}
     }
     // Hot fluid spreads only across an obstructed down face and takes an
@@ -429,13 +434,13 @@ void move_element(int id,ivec3 p,uint k){
     if(k==LAVA && tick()%9==0 && token(p+faces[5])!=0){
         int first=int(hash32(uint(id+tick()/9))&3u);
         for(int j=0;j<4;j++){ivec3 dst=p+faces[1+(first+j)%4];
-            if(token(dst+faces[5])==0 && move_empty(id,dst))break;}
+            if(token(dst+faces[5])==0 && move_empty(id,p,dst))break;}
     }
     if(k==ASH && token(p+faces[5])!=0 && v.y<=0.){
         int first=int(hash32(uint(id+tick()))&3u);
         for(int j=0;j<4;j++){
             ivec3 across=p+faces[1+(first+j)%4],lower=across+faces[5];
-            if(token(across)==0 && move_empty(id,lower)){p=lower;break;}
+            if(token(across)==0 && move_empty(id,p,lower)){p=lower;break;}
         }
     }
     if(start!=pos[id]){

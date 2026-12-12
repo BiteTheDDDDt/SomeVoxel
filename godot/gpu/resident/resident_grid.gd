@@ -7,10 +7,6 @@ var directory_prefix := PackedInt32Array()
 var initial_pages := 0
 var reserve_pages := 0
 var storage_bytes := 0
-var directory_size := Vector3i.ZERO
-var page_data_start := 0
-var floor_end := 0
-var editable_floor := false
 const FLOOR_QUEUE_SIZE := 4096
 
 static func floor_extra_words(shape: Vector3i) -> int:
@@ -59,9 +55,9 @@ func release() -> void:
 			device.free_rid(rid)
 
 func configure(shape: Vector3i, seed: Dictionary) -> void:
-	directory_size = (shape + Vector3i.ONE * (TILE - 1)) / TILE
-	floor_end = int(seed.get("floor_layers", 0)) * shape.x * shape.z
-	editable_floor = bool(seed.get("editable_floor", false))
+	var directory_size := (shape + Vector3i.ONE * (TILE - 1)) / TILE
+	var floor_end := int(seed.get("floor_layers", 0)) * shape.x * shape.z
+	var editable_floor := bool(seed.get("editable_floor", false))
 	var directory := PackedInt32Array()
 	directory.resize(directory_size.x * directory_size.y * directory_size.z)
 	var boxes: PackedInt32Array = seed.get("boxes", PackedInt32Array())
@@ -89,27 +85,10 @@ func configure(shape: Vector3i, seed: Dictionary) -> void:
 	# with a compare-and-swap of their tile tags; never lock a competing GPU lane.
 	reserve_pages = nearest_po2(maxi(initial_pages, 8192))
 	var tag_start := 8 + directory.size()
-	page_data_start = tag_start + reserve_pages
+	var page_data_start := tag_start + reserve_pages
 	storage_bytes = (page_data_start + (initial_pages + reserve_pages) * PAGE_CELLS) * 4
 	if editable_floor:
 		storage_bytes = 4*floor_storage_words(storage_bytes/4,shape)
 	directory_prefix = PackedInt32Array([directory_size.x, directory_size.z, -floor_end if editable_floor else floor_end, tag_start,
 		page_data_start, initial_pages, reserve_pages, 0])
 	directory_prefix.append_array(directory)
-
-func read_probe(rd: RenderingDevice, buffer: RID, shape: Vector3i, index: int) -> int:
-	if index < floor_end:
-		if not editable_floor: return -3
-		var layer := shape.x*shape.z
-		var mask_at := storage_bytes/4-floor_extra_words(shape)+index%layer
-		var bits := rd.buffer_get_data(buffer,mask_at*4,4).decode_u32(0)
-		if (bits & (1<<(index/layer)))==0: return -3
-	var row := index / shape.x
-	var p := Vector3i(index % shape.x, row / shape.z, row % shape.z)
-	var q := p / TILE
-	var tile := q.x + directory_size.x * (q.z + directory_size.z * q.y)
-	var page := rd.buffer_get_data(buffer, (8 + tile) * 4, 4).decode_s32(0)
-	if page == 0:
-		return 0
-	var offset := (p.x & 7) + 8 * ((p.z & 7) + 8 * (p.y & 7))
-	return rd.buffer_get_data(buffer, (page_data_start + (page-1)*PAGE_CELLS + offset)*4, 4).decode_s32(0)

@@ -3,6 +3,14 @@ extends SceneTree
 const Solver = preload("res://addons/somevoxel/gpu/resident/solver.gd")
 const GRID := Vector3i(1296, 648, 1008)
 var failed := false
+var updates := PackedInt32Array()
+
+func on_packet(state: Dictionary) -> void:
+	var stamp := int(state.get("gpu_tick", -1))
+	expect(stamp > 0 and state.get("request_tick") == stamp and state.get("inventory_tick") == stamp
+		and state.get("draw_tick") == stamp and state.has("water_field_moves")
+		and state.allocated == 2 and state.drawn == 2, "Incomplete or stale GPU display packet")
+	updates.append(stamp)
 
 func expect(ok: bool, message: String) -> void:
 	if not ok:
@@ -25,6 +33,23 @@ func run() -> void:
 		return
 	var before := solver.debug_snapshot(PackedInt32Array([high, other, 0]))
 	expect(before.probe_cells == PackedInt32Array([1,2,-3]) and before.drawn == 2, "High global positions or implicit floor were truncated")
+	# Exercise both sides of the query buffer boundary, repeated entries,
+	# implicit floor, a missing page, a negative cell and an invalid particle.
+	var cells := PackedInt32Array()
+	var ids := PackedInt32Array()
+	cells.resize(1023)
+	cells.fill(high)
+	ids.resize(1023)
+	ids.fill(-1)
+	cells.append_array(PackedInt32Array([other,0,-1,high+320,high,GRID.x*GRID.y*GRID.z]))
+	ids.append_array(PackedInt32Array([1,0,2,1]))
+	var probes := solver.debug_snapshot(cells)
+	expect(probes.probe_cells.count(1) == 1024 and probes.probe_cells.slice(1023) == PackedInt32Array([2,-3,0,0,1,0])
+		and probes.probe_kinds.slice(1023) == PackedInt32Array([1,3,0,0,1,0]), "Cross-batch page or material read failed")
+	var particles := solver.debug_particles(ids)
+	expect(particles.size() == 3 and particles[0].cell == other and particles[1].cell == high
+		and particles[2].id == 1 and particles[1].velocity == Vector3(7,0,0), "Particle query order, mask or velocity changed")
+	solver.state_updated.connect(on_packet)
 	# Deliberately restrict the physically preallocated growth region to one
 	# slot. The two particles try to enter distinct, previously empty tiles.
 	RenderingServer.call_on_render_thread(func() -> void:
@@ -41,6 +66,11 @@ func run() -> void:
 	solver.step(1, {}, Vector3.ZERO, false)
 	var fallback_state := solver.export_state()
 	expect(fallback_state.occupancy_exhausted and fallback_state.sand == 2, "CPU handoff did not receive the exhaustion feedback and intact mass")
+	for frame in RenderingServer.get_rendering_device().get_frame_delay()+4:
+		if updates.size() >= 2: break
+		await process_frame
+	expect(updates == PackedInt32Array([1,2]), "Expected one complete update per submission, received %s" % [updates])
+	solver.state_updated.disconnect(on_packet)
 	solver.shutdown()
 	# A seed that fails on-device must release all state and allow reuse.
 	expect(not solver.initialize(GRID, 0.01, 2, {"positions":PackedInt32Array([high,high]),"kinds":seed.kinds}), "Overlapping seeds were accepted")
@@ -106,6 +136,10 @@ func run() -> void:
 		and flying.kinds.count(22)==1 and flying.sand_mass==10,"Flying handoff lost its packed root or reserved donors")
 	var root_id := int(flying.packed_id)
 	if root_id >= 0:
+		var member := (root_id+1)%10
+		var queried := solver.debug_particles(PackedInt32Array([root_id,member]))
+		expect(queried.size()==2 and queried[0].extent==2 and queried[1].cell==-1 and queried[1].position==Vector3.INF,
+			"Particle queries lost the coarse extent or a valid hidden donor")
 		var v := Vector3(flying.velocities[3*root_id],flying.velocities[3*root_id+1],flying.velocities[3*root_id+2])
 		expect(v == flying.packed_velocity and v.x > 14.0, "Handoff missed the flying root's impulse")
 	else:

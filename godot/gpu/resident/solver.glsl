@@ -10,12 +10,12 @@ layout(set=0,binding=4,std430) buffer Meta { uint meta[]; };
 layout(set=0,binding=5,std430) buffer Previous { int previous[]; };
 layout(set=0,binding=6,std430) buffer Materials { uint kind[]; };
 layout(set=0,binding=7,std430) buffer SolidGroups { uint solid_groups[]; };
-shared uint contains_solid;
+shared uint moving_axes;
 layout(push_constant,std430) uniform Params {
     ivec4 shape; // dimensions and phase, zero is integration
     vec4 field;  // local metres, pull enabled
     vec4 units;  // pitch, dt, pull radius, ID capacity
-    ivec4 scheduling; // groups in the initial sand prefix, use worklist, workers
+    ivec4 scheduling; // group capacity, use worklist, workers
 } pc;
 
 #define GRID_SIZE pc.shape.xyz
@@ -43,13 +43,13 @@ ivec3 xyz(int p) {
 }
 int occupant(ivec3 q) {
     if (any(lessThan(q,ivec3(0))) || any(greaterThanEqual(q,pc.shape.xyz))) return -3;
-    return read_cell(q.x+pc.shape.x*(q.z+pc.shape.z*q.y));
+    return read_cell(q,q.x+pc.shape.x*(q.z+pc.shape.z*q.y));
 }
 uint hash_cell(uint k) {
     k ^= k>>16; k *= 0x7feb352du; k ^= k>>15; k *= 0x846ca68bu;
     return k^(k>>16);
 }
-void integrate(int id, int p) {
+uint integrate(int id, int p) {
     float h=pc.units.x, dt=pc.units.y;
     previous[id]=p;
     ivec3 loc=xyz(p);
@@ -87,26 +87,54 @@ void integrate(int id, int p) {
         }
     }
     v=clamp(v+a*dt,-32.4,32.4);
+    uint mask=0u;
     for (int k=0;k<3;k++) {
         if (a[k]==0.0 && abs(v[k])<0.03) v[k]=0;
         put_speed(3*id+k,v[k]);
-        travel[3*id+k]=d[k]+v[k]*dt;
+        float remaining=d[k]+v[k]*dt;
+        travel[3*id+k]=remaining;
+        if(abs(remaining)>=h)mask|=1u<<k;
     }
+    return mask;
 }
-void solve_face(int id, int p, int phase) {
+// Header = combined group count and four rounds of three axis counts.
+// Masks stay immutable for the duration of each round. Two sets of
+// per-axis group lists alternate between readers and writers.
+const uint HEADER_WORDS=13u;
+uint mask_index(uint group,uint round_index) {
+    return HEADER_WORDS+round_index*uint(pc.scheduling.x)+group;
+}
+uint list_index(uint slot,uint round_index,uint axis) {
+    return HEADER_WORDS+(4u+3u*(round_index&1u)+axis)*uint(pc.scheduling.x)+slot;
+}
+uint count_index(uint round_index,uint axis) {
+    return 1u+3u*round_index+axis;
+}
+void schedule_group(uint group,uint round_index,uint axis) {
+    uint slot=atomicAdd(solid_groups[count_index(round_index,axis)],1u);
+    solid_groups[list_index(slot,round_index,axis)]=group;
+}
+bool solve_face(int id, int p, int phase,uint round_index) {
     int k=(phase-1)/2, parity=(phase-1)%2;
-    int loc=xyz(p)[k], dir=(loc&1)==parity ? 1 : -1;
+    ivec3 loc=xyz(p);
+    int dir=(loc[k]&1)==parity ? 1 : -1;
     int stride=k==0 ? 1 : (k==1 ? pc.shape.x*pc.shape.z : pc.shape.x);
     int q=p+dir*stride;
-    int other=(loc+dir<0 || loc+dir>=pc.shape[k]) ? -3 : read_cell(q);
+    ivec3 target=loc;
+    target[k]+=dir;
+    int slot=(target[k]<0 || target[k]>=pc.shape[k]) ? -3 : existing_slot(target,q);
+    int other=slot>=0 ? cell[slot] : (slot==-3 ? -3 : 0);
     float h=pc.units.x;
     int a=3*id+k;
     if (other>0 && granular(kind[other-1])) {
-        // The lower endpoint is the only writer to either normal velocity.
-        if (dir<0) return;
+        // Positive faces own a pair when both groups participate. If the
+        // lower group is dormant, only the incident negative face runs.
+        if (dir<0 && (pc.scheduling.y==0 ||
+                (solid_groups[mask_index(uint(other-1)/128u,round_index)]&(1u<<k))!=0u)) return false;
         int b=3*(other-1)+k;
+        if(dir<0){int swap_index=a;a=b;b=swap_index;}
         bool hit_a=travel[a]>=h, hit_b=travel[b]<=-h;
-        if (!hit_a && !hit_b) return;
+        if (!hit_a && !hit_b) return false;
         if (hit_a) travel[a]=0;
         if (hit_b) travel[b]=0;
         if (get_speed(a)>get_speed(b)) {
@@ -120,42 +148,81 @@ void solve_face(int id, int p, int phase) {
                 put_speed(a,strike_cube(3*(other-1)+k,get_speed(a),dir,kind[other-1]));
             else if (get_speed(a)*dir>0) put_speed(a,0.);
         } else {
-            if (!writable_cell(q)) return;
-            write_cell(p,0); write_cell(q,id+1); pos[id]=q;
+            if (slot<0) slot=physical_cell(q);
+            if (slot<0) {
+                // A failed first crossing leaves parity unchanged. Keep the
+                // group eligible for a retry even if the second face is idle.
+                if(pc.scheduling.y!=0 && parity==0 && round_index<3u)
+                    atomicOr(solid_groups[mask_index(uint(id)/128u,round_index+1u)],8u<<k);
+                return true;
+            }
+            cell[existing_slot(loc,p)]=0; cell[slot]=id+1; pos[id]=q;
             travel[a]-=dir*h;
+            return abs(travel[a])>=h;
         }
     }
+    return false;
 }
 void main() {
     int id=int(gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*gl_WorkGroupSize.x);
     uint group=uint(id)/128u;
     if(pc.shape.w==9){
-        if(id==0)solid_groups[0]=0u;
+        if(id<int(HEADER_WORDS))solid_groups[id]=0u;
         return;
     }
-    if(pc.scheduling.y!=0 && group>=uint(pc.scheduling.x)){
+    if(pc.scheduling.y!=0 && pc.shape.w!=8){
+        uint capacity=uint(pc.scheduling.x);
+        if(group>=capacity)return;
         if(pc.shape.w==0){
-            // Material conversions and fractures have completed. Every ID
-            // outside the fine-sand prefix is examined before the face passes.
-            if(gl_LocalInvocationIndex==0u)contains_solid=0u;
+            // Integration is the only point where a new face can be reached.
+            // Contact phases only consume travel, never add to it.
+            if(gl_LocalInvocationIndex==0u)moving_axes=0u;
             barrier();
-            if(id<int(meta[0]) && granular(kind[id]))atomicOr(contains_solid,1u);
+            if(id<int(meta[0]) && granular(kind[id]) && pos[id]>=0){
+                uint mask=integrate(id,pos[id]);
+                if(mask!=0u)atomicOr(moving_axes,mask);
+            }
             barrier();
-            if(gl_LocalInvocationIndex==0u && contains_solid!=0u){
-                uint slot=atomicAdd(solid_groups[0],1u);
-                solid_groups[slot+1u]=group;
+            if(gl_LocalInvocationIndex==0u){
+                solid_groups[mask_index(group,0u)]=moving_axes;
+                for(uint round_index=1u;round_index<4u;round_index++)
+                    solid_groups[mask_index(group,round_index)]=0u;
+                if(moving_axes!=0u)atomicAdd(solid_groups[0],1u);
+                for(uint axis=0u;axis<3u;axis++){
+                    if((moving_axes&(1u<<axis))==0u)continue;
+                    schedule_group(group,0u,axis);
+                }
             }
-        }else if(pc.shape.w>=1 && pc.shape.w<=6){
-            uint worker=group-uint(pc.scheduling.x);
-            if(worker>=uint(pc.scheduling.z))return;
-            for(uint slot=worker;slot<solid_groups[0];slot+=uint(pc.scheduling.z)){
-                int grain=int(solid_groups[slot+1u]*128u+gl_LocalInvocationIndex);
-                if(grain>=int(meta[0]) || !granular(kind[grain]))continue;
-                int position=pos[grain];
-                if(position>=0)solve_face(grain,position,pc.shape.w);
+        }else{
+            uint axis=uint(pc.shape.w-1)/2u;
+            uint round_index=uint(pc.scheduling.w);
+            bool collect=(pc.shape.w&1)==0 && round_index<3u;
+            uint count=solid_groups[count_index(round_index,axis)];
+            for(uint slot=group;slot<count;slot+=uint(pc.scheduling.z)){
+                uint batch=solid_groups[list_index(slot,round_index,axis)];
+                int grain=int(batch*128u+gl_LocalInvocationIndex);
+                if(collect){
+                    if(gl_LocalInvocationIndex==0u)moving_axes=0u;
+                    barrier();
+                }
+                bool again=false;
+                if(grain<int(meta[0]) && granular(kind[grain]) && pos[grain]>=0)
+                    again=solve_face(grain,pos[grain],pc.shape.w,round_index);
+                if(collect){
+                    // A successful first crossing flips parity. By the second
+                    // face any demand in this axis has either been consumed
+                    // on contact or attempted a crossing in this invocation.
+                    if(again)atomicOr(moving_axes,1u);
+                    barrier();
+                    uint next_mask=mask_index(batch,round_index+1u);
+                    if(gl_LocalInvocationIndex==0u && (moving_axes!=0u || (solid_groups[next_mask]&(8u<<axis))!=0u)){
+                        solid_groups[next_mask]|=1u<<axis;
+                        schedule_group(batch,round_index+1u,axis);
+                    }
+                }
             }
-            return;
         }
+        return;
     }
     if (id>=int(meta[0])) return;
     if (pc.shape.w==8) {
@@ -184,5 +251,5 @@ void main() {
     int p=pos[id];
     if(p<0) return;
     if(pc.shape.w==0) integrate(id,p);
-    else solve_face(id,p,pc.shape.w);
+    else solve_face(id,p,pc.shape.w,0u);
 }

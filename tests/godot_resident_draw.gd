@@ -1,0 +1,74 @@
+extends SceneTree
+
+const Solver = preload("res://addons/somevoxel/gpu/resident/solver.gd")
+const PITCH := .01
+var failed := false
+
+func expect(ok: bool, message: String) -> void:
+	if not ok:
+		failed = true
+		push_error(message)
+
+func _initialize() -> void:
+	run.call_deferred()
+
+func run() -> void:
+	# Full paged world and a dense world wider than the packed X coordinate.
+	for grid in [Vector3i(1296,648,1008), Vector3i(2064,32,32)]:
+		await fixture(grid)
+	quit(1 if failed else 0)
+
+func fixture(grid: Vector3i) -> void:
+	var solver := Solver.new()
+	root.add_child(solver)
+	solver.position = Vector3(2,1,-3)
+	solver.rotation.y = .37
+	var single := grid - Vector3i(8,8,8)
+	var center := Vector3i(8,8,8)
+	var layer := grid.x * grid.z
+	var index := center.x + grid.x * center.z + layer * center.y
+	var positions := PackedInt32Array([single.x + grid.x * single.z + layer * single.y])
+	# The center crosses three page boundaries and is completely enclosed.
+	for offset in [0,-1,1,-grid.x,grid.x,-layer,layer]:
+		positions.append(index + offset)
+	var seed := {"positions":positions, "kinds":PackedInt32Array([1,2,2,2,2,2,2,2])}
+	if not solver.initialize(grid,PITCH,32,seed):
+		expect(false, solver.last_error)
+		solver.free()
+		return
+	expect(solver.debug_snapshot().drawn == 7, "Wrong exterior count without a camera")
+	var camera := Camera3D.new()
+	camera.environment = Environment.new()
+	camera.environment.background_mode = Environment.BG_COLOR
+	camera.environment.background_color = Color.MAGENTA
+	root.add_child(camera)
+	camera.near = PITCH
+	camera.current = true
+	solver.set_draw_camera(camera)
+	# Change projection and move around the isolated grain without taking any
+	# simulation steps. All six faces must cover the center pixel on arrival.
+	var target := solver.to_global((Vector3(single)+Vector3.ONE*.5)*PITCH)
+	for axis: Vector3 in [Vector3.LEFT,Vector3.RIGHT,Vector3.UP,Vector3.DOWN,Vector3.FORWARD,Vector3.BACK]:
+		camera.projection = Camera3D.PROJECTION_ORTHOGONAL if axis.y else Camera3D.PROJECTION_PERSPECTIVE
+		camera.size = PITCH * 6
+		camera.position = target + solver.basis * axis * PITCH * 5
+		camera.look_at(target, Vector3.FORWARD if axis.y else Vector3.UP)
+		camera.far = PITCH * 10
+		await RenderingServer.frame_post_draw
+		var img := root.get_texture().get_image()
+		var pixel := img.get_pixelv(img.get_size()/2)
+		expect(pixel.r < .7 or pixel.b < .7 or pixel.g > .35, "Open grain face at %s on %s" % [axis,grid])
+		expect(solver.debug_snapshot().drawn == 1, "Off-screen particles entered the draw list")
+	camera.position = solver.to_global((Vector3(center)+Vector3(.5,.5,5.5))*PITCH)
+	camera.projection = Camera3D.PROJECTION_ORTHOGONAL
+	await RenderingServer.frame_post_draw
+	expect(solver.debug_snapshot().drawn == 6, "Paused view switch did not repack the visible shell")
+	var other := Camera3D.new()
+	root.add_child(other)
+	other.current = true
+	await RenderingServer.frame_post_draw
+	expect(solver.debug_snapshot().drawn == 7 and solver.tick == 0, "Inactive camera left stale culling or advanced the simulation")
+	solver.free()
+	camera.free()
+	other.free()
+	print("resident draw grid=", grid, " checked six views, shell and camera switch")

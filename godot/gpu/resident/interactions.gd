@@ -138,15 +138,21 @@ func push_constants(tick: int, dt: float) -> PackedByteArray:
 	constants.encode_s32(40, water_start)
 	return constants
 
+# A render submission can contain several physics ticks. Only the tick and
+# phase constants change between them. Aim and contact read the same input.
+func begin_batch(commands: Dictionary, tick: int, dt: float) -> PackedByteArray:
+	var input := encode(commands)
+	device.buffer_update(control, 0, input.size(), input)
+	prepare_aim(commands, tick, dt)
+	return input
+
 func prepare_aim(commands: Dictionary,tick: int,dt: float) -> void:
 	if not commands.get("launch_use_ray",false) or commands.get("action","") not in ["launch","launch_form","earth_wave"]: return
 	var seq := int(commands.get("action_id",0))
 	if seq<=0 or seq==last_aim_seq: return
 	last_aim_seq=seq
-	var input:=encode(commands)
 	var push:=push_constants(tick,dt)
 	push.encode_s32(12,19)
-	device.buffer_update(control,0,input.size(),input)
 	var list:=device.compute_list_begin()
 	bind_program(list,0)
 	device.compute_list_set_push_constant(list,push,push.size())
@@ -154,8 +160,9 @@ func prepare_aim(commands: Dictionary,tick: int,dt: float) -> void:
 	device.compute_list_end()
 
 func dispatch(commands: Dictionary, tick: int, dt: float) -> void:
-	prepare_aim(commands,tick,dt)
-	var input := encode(commands)
+	dispatch_tick(commands, begin_batch(commands, tick, dt), tick, dt)
+
+func dispatch_tick(commands: Dictionary, input: PackedByteArray, tick: int, dt: float) -> void:
 	var act := str(commands.get("action",""))
 	var seq := int(commands.get("action_id",0))
 	var free_launch := act=="launch" and seq>0 and seq!=last_free_seq
@@ -164,7 +171,6 @@ func dispatch(commands: Dictionary, tick: int, dt: float) -> void:
 		free_until_tick = maxi(free_until_tick, tick + ceili(1.2/dt))
 	if input.decode_s32(67 * 4) > 0 or act == "launch_form":
 		form_until_tick = maxi(form_until_tick, tick + (ceili(1.6 / dt) if act == "launch_form" else 2))
-	device.buffer_update(control, 0, input.size(), input)
 	var constants := push_constants(tick,dt)
 	var list := device.compute_list_begin()
 	var phases := PackedInt32Array([0])

@@ -5,6 +5,7 @@ signal state_updated(data: Dictionary)
 const CONTACT = preload("solver.glsl")
 const SEED = preload("seed_layout.glsl")
 const PagedGrid = preload("resident_grid.gd")
+const Readback = preload("readback.gd")
 const PACK = preload("pack.glsl")
 const PARTICLES = preload("particles.gdshader")
 const INTERACTIONS = preload("interactions.gd")
@@ -32,17 +33,18 @@ var _floor_texture: Texture2DRD
 var _floor_material: ShaderMaterial
 var _multimesh: RID
 var _instance: RID
+var _draw_camera: Camera3D
+var _view_planes := PackedFloat32Array()
 
 # All methods touching the main RenderingDevice execute on Godot's render thread.
 class DeviceWork extends RefCounted:
-	const CONTACT_WORKERS := 512
+	const CONTACT_WORKERS := 16384
 	var rd: RenderingDevice
 	var shape: Vector3i
 	var pitch: float
 	var maximum: int
 	var groups: int
 	var contact_groups: int
-	var prefix_groups := 0
 	var schedule_contacts := false
 	var contact_work := RID()
 	var tick_id := 0
@@ -54,6 +56,7 @@ class DeviceWork extends RefCounted:
 	var texture: RID
 	var visible_count: RID
 	var draw_command: RID
+	var view_planes := PackedFloat32Array()
 	var interaction
 	var mixed := MIXED.new()
 	var elements := ELEMENTS.new()
@@ -62,9 +65,9 @@ class DeviceWork extends RefCounted:
 	var floor_surface: RefCounted
 	var floor_layers := 0
 	var feedback: Callable
-	var awaiting_reply := false
+	var readback := Readback.new()
 	var pending_readbacks := 0
-	var previous_request := -4
+	var max_readbacks := 1
 	var closed := false
 	var snapshot: Dictionary
 	var particle_snapshot: Array[Dictionary]=[]
@@ -152,7 +155,7 @@ class DeviceWork extends RefCounted:
 				error="Could not prepare the editable stone floor."
 				return
 		var inventory_words := PackedInt32Array()
-		inventory_words.resize(32)
+		inventory_words.resize(Readback.INVENTORY_WORDS)
 		inventory_words[0] = initialized
 		inventory_words[28] = maximum
 		shared.append(allocate(inventory_words.size()*4,inventory_words.to_byte_array()))
@@ -168,7 +171,9 @@ class DeviceWork extends RefCounted:
 			error="Could not prepare GPU occupancy page recycling."
 			return
 		schedule_contacts = groups>=4096
-		contact_work = allocate((groups+1)*4, PackedByteArray(),true)
+		# One combined counter, 4x3 axis counters, four round masks per
+		# group and two alternating sets of three axis lists (solver.glsl).
+		contact_work = allocate((13+groups*10)*4 if schedule_contacts else 16, PackedByteArray(),true)
 		if not contact_work.is_valid():
 			error="Could not allocate the resident solid contact worklist."
 			return
@@ -199,6 +204,10 @@ class DeviceWork extends RefCounted:
 		if not elements.prepare(rd,shared,shape,pitch,maximum,seed):
 			error="GPU element setup failed. "+elements.error
 			return
+		if not readback.prepare(rd,shape,shared,interaction.feedback,elements.feedback_buffer(),visible_count):
+			error="GPU state transfer setup failed."
+			return
+		max_readbacks=rd.get_frame_delay()+1
 		if not mixed.prepare(rd,shared,interaction.feedback,shape,pitch,seed,elements.structural_history()):
 			error="GPU mixed grain setup failed. "+mixed.error
 			return
@@ -216,8 +225,6 @@ class DeviceWork extends RefCounted:
 			interaction.water_end = 0
 			for i in range(0, boxes.size(), 8):
 				var after := boxes[i+7]+(boxes[i+3]-boxes[i])*(boxes[i+4]-boxes[i+1])*(boxes[i+5]-boxes[i+2])
-				if boxes[i+6]==1 and boxes[i+7]<=prefix_groups*128:
-					prefix_groups=ceili(after/128.0)
 				if boxes[i+6] == 1 or boxes[i+6] in [18,19,20]:
 					sand_end = after
 				elif boxes[i+6] == 2:
@@ -262,15 +269,25 @@ class DeviceWork extends RefCounted:
 	func contact_push(phase: int, field: Vector3, pull: bool, radius := 2.4, strength := 1.0) -> PackedByteArray:
 		var bytes := PackedInt32Array([shape.x,shape.y,shape.z,phase]).to_byte_array()
 		bytes.append_array(PackedFloat32Array([field.x,field.y,field.z,strength if pull else 0.0,pitch,DT,radius,float(maximum)]).to_byte_array())
-		bytes.append_array(PackedInt32Array([prefix_groups,int(schedule_contacts),CONTACT_WORKERS,0]).to_byte_array())
+		bytes.append_array(PackedInt32Array([groups,int(schedule_contacts),CONTACT_WORKERS,0]).to_byte_array())
 		return bytes
 
 	func pack(list: int) -> void:
 		bind_program(list,1)
+		var push := PackedInt32Array([shape.x,shape.y,shape.z,0,WIDTH,BATCH,maximum,int(not view_planes.is_empty())]).to_byte_array()
+		push.append_array(view_planes.to_byte_array())
+		push.resize(128)
 		for phase in 3:
-			var b := PackedInt32Array([shape.x,shape.y,shape.z,phase,WIDTH,BATCH,maximum,0]).to_byte_array()
-			dispatch(list,b,groups if phase==1 else 1)
+			push.encode_s32(12,phase)
+			dispatch(list,push,groups if phase==1 else 1)
 			if phase<2: rd.compute_list_add_barrier(list)
+
+	func set_view(planes: PackedFloat32Array, repack: bool) -> void:
+		view_planes=planes
+		if repack and not closed:
+			var list := rd.compute_list_begin()
+			pack(list)
+			rd.compute_list_end()
 
 	func advance(steps: int,cmd: Dictionary,field: Vector3,pull: bool) -> void:
 		if closed: return
@@ -288,16 +305,14 @@ class DeviceWork extends RefCounted:
 		if cmd.get("action", "") in ["impact", "launch", "launch_form", "earth_wave"]:
 			contact_groups = groups
 			if floor_surface: floor_surface.may_change=true
-		var constants: Array[PackedByteArray]=[]
-		for phase in 7:
-			constants.append(contact_push(phase,field,pull,cmd.get("field_radius",2.4),cmd.get("field_strength",1.0)))
+		var constants := contact_push(0,field,pull,cmd.get("field_radius",2.4),cmd.get("field_strength",1.0))
+		var input: PackedByteArray = interaction.begin_batch(cmd,tick_id+1,DT)
 		for step_index in steps:
 			tick_id+=1
 			if paged and tick_id%64==0: paged.recycle()
 			mixed.clock=tick_id
-			if cmd.get("launch_use_ray",false): interaction.prepare_aim(cmd,tick_id,DT)
 			mixed.action(cmd,DT)
-			interaction.dispatch(cmd,tick_id,DT)
+			interaction.dispatch_tick(cmd,input,tick_id,DT)
 			hydraulics.step(tick_id,interaction.water_start,interaction.water_end)
 			stone_support.step(tick_id)
 			elements.dispatch(cmd,tick_id,DT)
@@ -311,43 +326,46 @@ class DeviceWork extends RefCounted:
 			var list := rd.compute_list_begin()
 			if schedule_contacts or contact_groups > 0:
 				bind_program(list,0)
-				var solve_groups := prefix_groups+CONTACT_WORKERS if schedule_contacts else contact_groups
+				var solve_groups := mini(groups,CONTACT_WORKERS) if schedule_contacts else contact_groups
 				if schedule_contacts:
-					dispatch(list,contact_push(9,Vector3.ZERO,false),1)
+					constants.encode_s32(12,9)
+					dispatch(list,constants,1)
 					rd.compute_list_add_barrier(list)
-				dispatch(list,constants[0],groups if schedule_contacts else contact_groups)
+				constants.encode_s32(12,0)
+				dispatch(list,constants,groups if schedule_contacts else contact_groups)
 				for pass_index in 4:
+					constants.encode_s32(60,pass_index)
 					for phase in range(1,7):
+						constants.encode_s32(12,phase)
 						rd.compute_list_add_barrier(list)
-						dispatch(list,constants[phase],solve_groups)
+						dispatch(list,constants,solve_groups)
 			if step_index+1==steps:
 				rd.compute_list_add_barrier(list)
 				pack(list)
 			rd.compute_list_end()
 		if floor_surface: floor_surface.update()
-		if not awaiting_reply and tick_id-previous_request>=4:
-			previous_request=tick_id
-			awaiting_reply=true
-			var err: Error=interaction.readback(_on_reply.bind(tick_id))
-			if err!=OK: awaiting_reply=false
-			else: pending_readbacks+=1
-			if rd.buffer_get_data_async(shared[4],_on_meta.bind(tick_id))==OK: pending_readbacks+=1
-			if rd.buffer_get_data_async(visible_count,_on_visible.bind(tick_id))==OK: pending_readbacks+=1
-			if elements.readback(_on_elements)==OK: pending_readbacks+=1
-
-	func _on_elements(bytes: PackedByteArray) -> void:
-		pending_readbacks-=1
-		if not closed: feedback.call_deferred(elements.decode(bytes))
+		# Limit outstanding callbacks to the frame ring. The next frame can
+		# submit a newer pose without waiting for the previous one to arrive.
+		if pending_readbacks < max_readbacks and readback.request_state(_on_reply.bind(tick_id)) == OK:
+			pending_readbacks += 1
 
 	func _on_reply(bytes: PackedByteArray, stamp: int) -> void:
-		pending_readbacks-=1
-		awaiting_reply=false
-		if closed: return
-		var data: Dictionary=interaction.decode(bytes)
-		decode_body(bytes,data)
-		data["request_tick"]=stamp
-		data["gpu_tick"]=data.get("tick",0)
-		feedback.call_deferred(data)
+		pending_readbacks -= 1
+		if closed or bytes.size() < Readback.HEADER_BYTES: return
+		feedback.call_deferred(decode_state(bytes, stamp))
+
+	func decode_state(bytes: PackedByteArray, stamp: int) -> Dictionary:
+		var data := INTERACTIONS.decode(bytes)
+		decode_body(bytes, data)
+		data.merge(inventory(bytes.slice(Readback.INVENTORY_AT, Readback.ELEMENTS_AT)), true)
+		data.merge(ELEMENTS.decode(bytes.slice(Readback.ELEMENTS_AT, Readback.DRAW_AT)), true)
+		data["request_tick"] = stamp
+		data["gpu_tick"] = data.tick
+		data["inventory_tick"] = stamp
+		data["draw_tick"] = stamp
+		data["drawn"] = bytes.decode_u32(Readback.DRAW_AT)
+		if paged: data["occupancy_exhausted"] = bytes.decode_u32(Readback.DRAW_AT+4) != 0
+		return data
 
 	func decode_body(bytes: PackedByteArray, data: Dictionary) -> void:
 		if bytes.size()<169*4: return
@@ -385,56 +403,30 @@ class DeviceWork extends RefCounted:
 		if floor_surface: data.stone_with_base=a[3]+shape.x*shape.z*(floor_layers-1)-a[31]
 		return data
 
-	func _on_meta(bytes: PackedByteArray,stamp: int) -> void:
-		pending_readbacks-=1
-		if closed or bytes.size()<32: return
-		var data := inventory(bytes)
-		data["inventory_tick"]=stamp
-		feedback.call_deferred(data)
-
-	func _on_visible(bytes: PackedByteArray,stamp: int) -> void:
-		pending_readbacks-=1
-		if not closed and bytes.size()>=4:
-			feedback.call_deferred({"drawn":bytes.decode_u32(0),"draw_tick":stamp})
-
 	func inspect(probes: PackedInt32Array) -> void:
-		var actual_inventory := inventory(rd.buffer_get_data(shared[4]))
-		snapshot = actual_inventory.duplicate()
-		snapshot["tick"]=tick_id
+		var bytes := readback.snapshot(probes)
+		snapshot = decode_state(bytes, tick_id)
 		snapshot["capacity"]=maximum
-		snapshot["drawn"]=rd.buffer_get_data(visible_count).decode_u32(0)
 		snapshot["occupancy_bytes"] = paged.storage_bytes if paged else (PagedGrid.floor_storage_words(shape.x*shape.y*shape.z,shape) if floor_surface else shape.x*shape.y*shape.z)*4
 		if paged:
 			snapshot["initial_pages"] = paged.initial_pages
 			snapshot["reserve_pages"] = paged.reserve_pages
 		var contents := PackedInt32Array()
 		var materials := PackedInt32Array()
-		for p in probes:
-			var token := 0
-			if p>=0 and p<shape.x*shape.y*shape.z:
-				token = paged.read_probe(rd,shared[3],shape,p) if paged else rd.buffer_get_data(shared[3],p*4,4).decode_s32(0)
-			contents.append(token)
-			materials.append(rd.buffer_get_data(shared[6],(token-1)*4,4).decode_u32(0) if token>0 else -token)
-		snapshot["probe_cells"]=contents
-		snapshot["probe_kinds"]=materials
-		var bytes:=rd.buffer_get_data(interaction.feedback)
-		snapshot.merge(interaction.decode(bytes),true)
-		decode_body(bytes,snapshot)
-		snapshot["gpu_tick"]=snapshot["tick"]
-		snapshot.merge(elements.snapshot(),true)
-		snapshot["contact_groups_used"]=prefix_groups+rd.buffer_get_data(contact_work,0,4).decode_u32(0) if schedule_contacts else contact_groups
+		contents.resize(probes.size())
+		materials.resize(probes.size())
+		for i in probes.size():
+			contents[i] = bytes.decode_s32(Readback.HEADER_BYTES + 8*i)
+			materials[i] = bytes.decode_s32(Readback.HEADER_BYTES + 8*i + 4)
+		snapshot["probe_cells"] = contents
+		snapshot["probe_kinds"] = materials
+		snapshot["element_storage_bytes"] = elements.storage_bytes
+		snapshot["element_page_schedule"] = elements.use_schedule
+		snapshot["contact_groups_used"]=rd.buffer_get_data(contact_work,0,4).decode_u32(0) if schedule_contacts else contact_groups
 		snapshot["contact_group_capacity"]=groups
-		if paged:
-			snapshot["occupancy_exhausted"] = rd.buffer_get_data(shared[3],28,4).decode_u32(0) != 0
-		snapshot.merge(actual_inventory, true)
 
 	func read_export() -> void:
-		var bytes:=rd.buffer_get_data(interaction.feedback)
-		var state: Dictionary = interaction.decode(bytes)
-		decode_body(bytes,state)
-		state.merge(inventory(rd.buffer_get_data(shared[4])), true)
-		if paged:
-			state["occupancy_exhausted"] = rd.buffer_get_data(shared[3],28,4).decode_u32(0) != 0
+		var state := decode_state(readback.snapshot(), tick_id)
 		var count := int(state.allocated)
 		var velocity := rd.buffer_get_data(shared[1], 0, count*12).to_float32_array() if count else PackedFloat32Array()
 		if state.get("flying",false):
@@ -452,15 +444,16 @@ class DeviceWork extends RefCounted:
 
 	func inspect_particles(ids: PackedInt32Array) -> void:
 		particle_snapshot.clear()
-		var initialized:=rd.buffer_get_data(shared[4],0,4).decode_u32(0)
-		for id in ids:
-			if id<0 or id>=initialized: continue
-			var p := rd.buffer_get_data(shared[0],id*4,4).decode_s32(0)
-			var k := rd.buffer_get_data(shared[6],id*4,4).decode_u32(0)
-			var v := rd.buffer_get_data(shared[1],id*12,12).to_float32_array()
-			var e:=2<<(k-18) if k in [18,19,20] else (2<<(k-22) if k in [22,23,24] else 1)
+		var bytes := readback.particles(ids)
+		for i in ids.size():
+			var offset := i * Readback.PARTICLE_BYTES
+			var e := bytes.decode_s32(offset)
+			if e == 0: continue
+			var p := bytes.decode_s32(offset+4)
+			var k := bytes.decode_s32(offset+8)
+			var v := Vector3(bytes.decode_float(offset+12), bytes.decode_float(offset+16), bytes.decode_float(offset+20))
 			var center := (Vector3(p%shape.x,p/(shape.x*shape.z),p/shape.x%shape.z)+Vector3.ONE*.5*e)*pitch if p>=0 else Vector3.INF
-			particle_snapshot.append({"id":id,"cell":p,"kind":k,"extent":e,"position":center,"velocity":Vector3(v[0],v[1],v[2])})
+			particle_snapshot.append({"id":ids[i],"cell":p,"kind":k,"extent":e,"position":center,"velocity":v})
 
 	func stop_feedback() -> void:
 		closed=true
@@ -468,6 +461,7 @@ class DeviceWork extends RefCounted:
 	func release() -> void:
 		closed=true
 		if not rd: return
+		readback.release()
 		if paged: paged.release()
 		if floor_surface: floor_surface.release()
 		mixed.release()
@@ -572,14 +566,40 @@ func initialize(grid: Vector3i, pitch: float, count: int, seed: Dictionary) -> b
 
 func step(steps: int, commands: Dictionary, field: Vector3, pull: bool) -> void:
 	if not operational or steps<=0: return
+	if is_instance_valid(_draw_camera) or not _view_planes.is_empty(): _sync_camera(false)
 	tick+=steps
 	RenderingServer.call_on_render_thread(_work.advance.bind(steps,commands.duplicate(true),field,pull))
 
 func floor_material() -> ShaderMaterial:
 	return _floor_material
 
+# Explicit opt-in for games presenting a world through one active viewport.
+# Without a current camera all exposed grains remain available to every view.
+func set_draw_camera(camera: Camera3D) -> void:
+	_draw_camera=camera
+	if not RenderingServer.frame_pre_draw.is_connected(_sync_camera):
+		RenderingServer.frame_pre_draw.connect(_sync_camera)
+
+func _sync_camera(repack := true) -> void:
+	if not operational: return
+	# A step packs its own draw list. A paused world or a camera that moved
+	# after the step needs a new draw list without advancing the simulation.
+	var planes := PackedFloat32Array()
+	if is_instance_valid(_draw_camera) and _draw_camera.is_inside_tree() and _draw_camera.is_current():
+		var local := global_transform.affine_inverse()
+		for plane: Plane in _draw_camera.get_frustum():
+			var p := local * plane
+			planes.append(p.normal.x)
+			planes.append(p.normal.y)
+			planes.append(p.normal.z)
+			planes.append(p.d/cell_size)
+	if planes == _view_planes: return
+	_view_planes=planes
+	RenderingServer.call_on_render_thread(_work.set_view.bind(planes,repack))
+
 func _accept_state(data: Dictionary,epoch: int) -> void:
 	if not operational or epoch!=_epoch: return
+	if data.gpu_tick <= latest_state.get("gpu_tick", -1): return
 	latest_state.merge(data,true)
 	state_updated.emit(latest_state.duplicate())
 
@@ -606,6 +626,10 @@ func debug_particles(ids: PackedInt32Array) -> Array[Dictionary]:
 	return _work.particle_snapshot.duplicate(true)
 
 func shutdown() -> void:
+	if RenderingServer.frame_pre_draw.is_connected(_sync_camera):
+		RenderingServer.frame_pre_draw.disconnect(_sync_camera)
+	_draw_camera=null
+	_view_planes=PackedFloat32Array()
 	_epoch+=1
 	operational=false
 	if _work:
@@ -651,22 +675,38 @@ func _exit_tree() -> void:
 	shutdown()
 
 func make_cube_batch() -> ArrayMesh:
+	# The vertex shader reflects each positive face onto the camera-facing
+	# side for this view. It preserves winding and native face normals.
 	var box := BoxMesh.new()
 	box.size=Vector3.ONE
 	var source := box.get_mesh_arrays()
 	var base_vertices: PackedVector3Array=source[Mesh.ARRAY_VERTEX]
 	var base_normals: PackedVector3Array=source[Mesh.ARRAY_NORMAL]
 	var base_indices: PackedInt32Array=source[Mesh.ARRAY_INDEX]
+	var remap := PackedInt32Array()
+	remap.resize(base_vertices.size())
+	remap.fill(-1)
+	var corners := PackedVector3Array()
+	var faces := PackedVector3Array()
+	var triangles := PackedInt32Array()
+	for i in base_vertices.size():
+		if base_normals[i].dot(Vector3.ONE) > 0.0:
+			remap[i] = corners.size()
+			corners.append(base_vertices[i])
+			faces.append(base_normals[i])
+	for i in base_indices:
+		if remap[i] >= 0:
+			triangles.append(remap[i])
 	var vertices := PackedVector3Array()
 	var normals := PackedVector3Array()
 	var coordinates := PackedVector2Array()
 	var indices := PackedInt32Array()
 	for slot in BATCH:
 		var first := vertices.size()
-		vertices.append_array(base_vertices)
-		normals.append_array(base_normals)
-		for i in base_vertices.size(): coordinates.append(Vector2(slot,0))
-		for i in base_indices: indices.append(first+i)
+		vertices.append_array(corners)
+		normals.append_array(faces)
+		for i in corners.size(): coordinates.append(Vector2(slot,0))
+		for i in triangles: indices.append(first+i)
 	var arrays := []
 	arrays.resize(Mesh.ARRAY_MAX)
 	arrays[Mesh.ARRAY_VERTEX]=vertices; arrays[Mesh.ARRAY_NORMAL]=normals

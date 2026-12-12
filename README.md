@@ -66,9 +66,22 @@ values for `positions` and `kinds`. The position index is `x + grid.x * (z + gri
 Material IDs 1 through 5 are sand, water, stone, wood and ice. The optional `static_cells`
 array uses zero for air and negative material IDs for fixed geometry. World positions supplied
 to the solver are local metres. Each `step(ticks, commands, field, pull)` schedules fixed
-1/120-second ticks. The `state_updated` signal supplies the accepted character position, ray
-hit and material counters asynchronously. `debug_snapshot()` explicitly waits for the GPU
-and is intended for tests.
+1/120-second ticks. The command is uploaded once per submission. The asynchronous
+`state_updated` signal delivers a complete packet with the accepted pose, aim queries,
+material counters, element feedback and indirect draw count. Check `gpu_tick` for the
+completed step. Several packets may be in flight, and the solver skips new readbacks
+while its frame queue is full. Simulation continues independently.
+
+For a single viewport, call `set_draw_camera(camera)` with the active `Camera3D`.
+The GPU rejects off-screen grains during packing, including a conservative bound for
+interpolation. A paused camera can refresh the draw without advancing the world.
+Leave the camera unset for worlds shared between viewports. Both paths submit three
+faces per cube and orient each pair toward the viewing camera in the vertex shader.
+
+`debug_snapshot(cells)` and `debug_particles(ids)` wait for the GPU and are intended
+for tests. They gather up to 1,024 entries per transfer, retaining duplicates and order.
+Out-of-range cells read as air. Invalid particle IDs are skipped, while a valid hidden
+donor has cell -1. Both dense and paged probes use the simulation's occupancy lookup.
 
 Large original maps can instead initialize the GPU from non-overlapping integer boxes.
 Each box supplies its minimum XYZ, exclusive maximum XYZ, material ID and first particle ID.

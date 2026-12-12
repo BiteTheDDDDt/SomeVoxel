@@ -11,6 +11,8 @@ varying flat vec3 tint;
 varying flat float finish;
 
 vec3 center(uint p) {
+    if (grid_size.x<=2048 && grid_size.z<=2048 && grid_size.y<=1024)
+        return (vec3(float(p&2047u),float(p>>22u),float((p>>11u)&2047u))+0.5)*cell_size;
     uint row=p/uint(grid_size.x);
     return (vec3(float(p%uint(grid_size.x)),float(row/uint(grid_size.z)),float(row%uint(grid_size.z)))+0.5)*cell_size;
 }
@@ -25,6 +27,15 @@ void vertex() {
         (material>=22u && material<=24u ? float(2u<<(material-22u)) : 1.0);
     vec3 point=center(a)+(previous_offset*(1.0-interpolation)+vec3((extent-1.0)*0.5))*cell_size;
     float size=material==6u ? 2.15 : (material==1u || extent>1.0 ? 0.987 : 1.001)*extent;
+    // At most one face of each opposing pair is front-facing. Rotate the
+    // positive face by 180 degrees when needed, preserving triangle winding.
+    // Snap the compressed mesh normal to an exact axis to keep edges closed.
+    vec3 axis = round(NORMAL);
+    vec3 eye = PROJECTION_MATRIX[3][3] == 0.0 ? -(MODELVIEW_MATRIX * vec4(point, 1.0)).xyz : vec3(0.0,0.0,1.0);
+    if (dot(MODELVIEW_NORMAL_MATRIX * axis, eye) < 0.0) {
+        VERTEX *= vec3(1.0)-2.0*(axis+axis.zxy);
+        NORMAL = -axis;
+    }
     VERTEX=material==0u ? vec3(0.0) : point+VERTEX*cell_size*size;
     finish=0.88;
     if(material==1u || extent>1.0) tint=mix(vec3(0.51,0.32,0.16),vec3(0.39,0.23,0.12),min((extent-1.0)/8.0,1.0))*shade;

@@ -17,13 +17,28 @@ bool intact_virtual_floor(int index){
     int layer=GRID_SIZE.x*GRID_SIZE.z;
     return (uint(cell[floor_mask_start()+index%layer])&(1u<<uint(index/layer)))==0u;
 }
-ivec2 tile_and_offset(int index) {
-    int row = index / GRID_SIZE.x;
-    ivec3 p = ivec3(index % GRID_SIZE.x, row / GRID_SIZE.z, row % GRID_SIZE.z);
+ivec2 tile_and_offset(ivec3 p) {
     ivec3 tile = p >> 3;
     int key = tile.x + cell[0] * (tile.z + cell[1] * tile.y);
     int offset = (p.x & 7) + 8 * ((p.z & 7) + 8 * (p.y & 7));
     return ivec2(key, offset);
+}
+ivec2 tile_and_offset(int index) {
+    int row = index / GRID_SIZE.x;
+    return tile_and_offset(ivec3(index % GRID_SIZE.x, row / GRID_SIZE.z, row % GRID_SIZE.z));
+}
+// For a known in-bounds coordinate. Pages never move within a dispatch.
+// A missing page still needs reserve_cell() before the first write.
+int existing_slot(ivec3 p, int index) {
+    if (!paged_storage()) return index;
+    if (intact_virtual_floor(index)) return -3;
+    ivec2 tile = tile_and_offset(p);
+    int page = cell[8 + tile.x];
+    return page == 0 ? -1 : cell[4] + (page-1)*512 + tile.y;
+}
+int read_cell(ivec3 p, int index) {
+    int slot = existing_slot(p, index);
+    return slot < 0 ? (slot == -3 ? -3 : 0) : cell[slot];
 }
 int read_cell(int index) {
     if (!paged_storage()) return cell[index];

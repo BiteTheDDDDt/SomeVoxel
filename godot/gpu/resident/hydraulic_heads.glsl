@@ -23,7 +23,10 @@ uint root(uint id) {
     for (;;) {
         uint next = atomicAdd(parent[id],0u);
         if (next == id) return id;
-        id = next;
+        uint grand = atomicAdd(parent[next],0u);
+        if (grand == next) return next;
+        atomicCompSwap(parent[id],next,grand);
+        id = grand;
     }
 }
 void join(uint a, uint b) {
@@ -118,28 +121,38 @@ void main() {
         if (outlet < 0) return;
         vec3 v = vec3(velocity[3*id],velocity[3*id+1],velocity[3*id+2]);
         if (dot(v,v) > 0.25) return;
-        uint component = root(id);
+        // The previous dispatch completed all unions. Readers can share
+        // the cached root instead of serializing on an atomic add of zero.
+        uint component = id;
+        while (parent[component] != component) component = parent[component];
         nominate(component,0u,outlet,free_surface ? p : -1);
         nominate(component,1u + ((mix_key(uint(p%plane)) ^ pc.span.w) & 63u),outlet,free_surface ? p : -1);
         return;
     }
-    if (p >= plane && water(read_cell(p-plane))) return;
-    // A single lane owns a vertical run. Only the start of an overlapping
-    // neighbouring run needs a union, even under a solid pipe ceiling.
+    bool bottom = p < plane || !water(read_cell(p-plane));
+    if (phase == 0) {
+        if (!bottom) return;
+        parent[id] = id;
+        for (int q=p+plane; q<limit; q+=plane) {
+            int raw = read_cell(q);
+            if (!water(raw)) break;
+            parent[raw-1] = id;
+        }
+        return;
+    }
+    // The first voxel of an overlap is at the bottom of at least one run.
+    // Visit all four faces of each bottom instead of walking the entire
+    // column again. Break ties between equal bottoms with east and south.
     bool east = p % pc.grid.x + 1 < pc.grid.x;
     bool south = (p/pc.grid.x) % pc.grid.z + 1 < pc.grid.z;
-    bool previous_east = false, previous_south = false;
-    for (int q=p; q<limit; q+=plane) {
-        int raw = read_cell(q);
-        if (!water(raw)) break;
-        if (phase == 0) {
-            parent[raw-1] = id;
-        } else {
-            int e = east ? read_cell(q+1) : 0;
-            int s = south ? read_cell(q+pc.grid.x) : 0;
-            if (water(e) && !previous_east) join(id,uint(e-1));
-            if (water(s) && !previous_south) join(id,uint(s-1));
-            previous_east = water(e); previous_south = water(s);
-        }
-    }
+    if (!bottom) return;
+    int e = east ? read_cell(p+1) : 0;
+    int s = south ? read_cell(p+pc.grid.x) : 0;
+    int w = p % pc.grid.x > 0 ? read_cell(p-1) : 0;
+    int n = (p/pc.grid.x) % pc.grid.z > 0 ? read_cell(p-pc.grid.x) : 0;
+    if (water(e)) join(id,uint(e-1));
+    if (water(s)) join(id,uint(s-1));
+    if (p < plane) return;
+    if (water(w) && water(read_cell(p-1-plane))) join(id,uint(w-1));
+    if (water(n) && water(read_cell(p-pc.grid.x-plane))) join(id,uint(n-1));
 }
