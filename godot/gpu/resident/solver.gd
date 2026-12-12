@@ -4,6 +4,7 @@ signal state_updated(data: Dictionary)
 
 const CONTACT = preload("solver.glsl")
 const SEED = preload("seed_layout.glsl")
+const SeedLayout = preload("seed_layout.gd")
 const PagedGrid = preload("resident_grid.gd")
 const Readback = preload("readback.gd")
 const PACK = preload("pack.glsl")
@@ -323,12 +324,15 @@ class DeviceWork extends RefCounted:
 			var init := rd.compute_list_begin()
 			bind_program(init, 2)
 			var shell_offset := 0
+			var sand_width := SeedLayout.TILE.x if seed.get("tiled_sand",false) else 0
 			for i in range(0, boxes.size(), 8):
 				var extent := Vector3i(boxes[i+3]-boxes[i], boxes[i+4]-boxes[i+1], boxes[i+5]-boxes[i+2])
 				var volume := extent.x*extent.y*extent.z
 				var base := shell_offset if shell.z>0 and boxes[i+6]==3 else -1
 				if base>=0: shell_offset+=volume-box_core(extent)
-				var push := PackedInt32Array([boxes[i],boxes[i+1],boxes[i+2],boxes[i+6], extent.x,extent.y,extent.z,boxes[i+7],shape.x,shape.y,shape.z,base]).to_byte_array()
+				var tile_width := sand_width if boxes[i+6]==1 else 0
+				var push := PackedInt32Array([boxes[i],boxes[i+1],boxes[i+2],boxes[i+6],extent.x,extent.y,extent.z,boxes[i+7],
+					shape.x,shape.z,base,tile_width]).to_byte_array()
 				dispatch(init, push, ceili(volume/128.0))
 			rd.compute_list_end()
 		var list := rd.compute_list_begin()
@@ -604,6 +608,7 @@ func initialize(grid: Vector3i, pitch: float, count: int, seed: Dictionary) -> b
 		return false
 	var boxes: PackedInt32Array = seed.get("boxes", PackedInt32Array())
 	var initialized := int(seed.get("id_count", pos.size()))
+	var particle_spans: Array[Vector3i] = []
 	var floor_layers := int(seed.get("floor_layers", 0))
 	if initialized > count or floor_layers < 0 or floor_layers > grid.y or boxes.size() % 8 != 0 or (volume >= PagedGrid.PAGE_THRESHOLD and not terrain.is_empty()) or (seed.get("editable_floor",false) and (floor_layers<1 or floor_layers>32)):
 		last_error = "Invalid GPU occupancy seed."
@@ -625,6 +630,9 @@ func initialize(grid: Vector3i, pitch: float, count: int, seed: Dictionary) -> b
 			return false
 	elif initialized != pos.size():
 		last_error = "The resident particle seed does not match its ID count."
+		return false
+	elif not MIXED.particle_spans(pos,kinds,particle_spans):
+		last_error = "An authored grain needs a contiguous block of hidden donor IDs."
 		return false
 	if not RenderingServer.get_rendering_device():
 		last_error="This demo needs a Vulkan, D3D12 or Metal RenderingDevice."
@@ -651,6 +659,7 @@ func initialize(grid: Vector3i, pitch: float, count: int, seed: Dictionary) -> b
 	RenderingServer.multimesh_set_buffer(_multimesh,transforms)
 	RenderingServer.multimesh_set_custom_aabb(_multimesh,AABB(Vector3.ZERO,Vector3(grid)*pitch).grow(pitch*2))
 	_work=DeviceWork.new()
+	_work.mixed.authored=particle_spans
 	_work.shape=grid; _work.pitch=pitch; _work.maximum=count; _work.interaction=INTERACTIONS.new()
 	_work.feedback=_accept_state.bind(_epoch)
 	RenderingServer.call_on_render_thread(_work.prepare.bind(seed,_multimesh))

@@ -414,6 +414,45 @@ func wetting_sources() -> void:
 	check(meta[16]==1 and meta[1]==0 and meta[2]==0, "Condensed water must wet sand after the cast ends")
 	audit()
 
+func opaque_support() -> void:
+	fresh()
+	# Each 1024-ID page starts with a different load-bearing material.
+	# Their CPU range hints contain only the inert stone that follows.
+	box(Vector3i(3,1,3),Vector3i.ONE,4)
+	box(Vector3i(12,1,1),Vector3i(31,3,11),3)
+	box(Vector3i(3,15,3),Vector3i.ONE,5)
+	box(Vector3i(12,1,15),Vector3i(31,3,11),3)
+	var seed := {"id_count":2048,"kind_ranges":{3:Vector2i(1,2048)}}
+	if not upload(true,PackedFloat32Array(),seed,0): return
+	var pages := rd.buffer_get_data(rules.motion_pages()).to_int32_array()
+	check(pages[1]!=pages[3], "Opaque structure pages share support memory")
+	if pages[1]!=pages[3]:
+		advance(1)
+		var history := rd.buffer_get_data(rules.structural_history()).to_int32_array()
+		check((history[1]&256)==0 and (history[2049]&256)!=0,
+				"Opaque support omitted a floating ice block or detached anchored wood")
+	audit()
+
+func opaque_hints() -> void:
+	# Only resident GPU buffers hold the complete seed. Missing CPU
+	# entries must neither stop wetting nor suppress a scheduled page.
+	for visible in [1,2]:
+		for named in [false,true]:
+			fresh()
+			box(Vector3i(12,1,12),Vector3i.ONE,1)
+			box(Vector3i(12,1,13),Vector3i.ONE,2)
+			var counts := {1:1,2:1}
+			if not named: counts.erase(3-visible)
+			var spans := {}
+			spans[visible]=Vector2i(visible-1,visible)
+			var seed := {"counts":counts,"kind_ranges":spans,"has_elements":false,"id_count":2}
+			if not upload(false,PackedFloat32Array(),seed): return
+			advance(72)
+			check(meta[16]==1 and meta[1]==0 and meta[2]==0,
+					"Incomplete GPU-only seed skipped wetting, material %d, complete counts %s, scheduled %s" %
+					[visible,named,use_pages])
+			audit()
+
 func released_water() -> void:
 	fresh()
 	box(Vector3i(25,1,1),Vector3i(12,8,13),3)
@@ -518,6 +557,8 @@ func _initialize() -> void:
 		frozen_tail()
 		ordinary_motion()
 		wetting_sources()
+		opaque_hints()
+		opaque_support()
 		wet_tile_edges()
 		released_water()
 		water_page_conversion()

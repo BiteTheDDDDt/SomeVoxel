@@ -75,6 +75,21 @@ The aim ray and up to six camera probes query the same settled grid in parallel.
 Probe distances stay in request order. A miss returns -1 and liquid is transparent
 to camera probes even when the aim ray includes water.
 
+For particle arrays, authored sand materials 18, 19 and 20 are cubes of
+side 2, 4 and 8 cells. Each root occupies the first ID in a contiguous block
+of `side³` initialized IDs. Each following donor has position -1 and kind 0.
+Spare capacity beyond the seed cannot serve as a donor. The initial grid
+reserves the entire footprint, even when a cube straddles several pages.
+Moving or splitting a cube preserves its reserved IDs.
+
+Box seeds use X, then Z, then Y order by default. Set `seed.tiled_sand`
+to true to group fine sand within each layer in 16 × 8 tiles. The last
+tiles are clipped to the box. All other materials retain their ID order.
+For a probe at a zero-based coordinate inside a sand box, add
+`SeedLayout.sand_offset(local, size, tiled)` from `seed_layout.gd` to the
+box's first ID. Choose the order before recording stable IDs. Changing
+the order also redistributes the small colour variations keyed by ID.
+
 Large box-seeded pools initially integrate only the ID groups that can contain
 loose grains. This includes mud, lava and every donor ID in a coarse grain.
 The GPU checks for fractures, lost support and excavated floor cells after
@@ -140,6 +155,9 @@ moving without a prior water cast.
 Counts and ID ranges may describe only part of a seed. The solver checks
 the supplied particle kinds or boxes for additional materials at startup.
 When filtering by page, it derives the bounds from these records if available.
+Standalone callers with only GPU buffers get independent support storage
+for every page. The first climate scan adds missing material and fracture
+bits before wetting, support or water motion can skip a page.
 Water from melted ice then participates in
 gravity and pressure even in a world that started with no liquid.
 

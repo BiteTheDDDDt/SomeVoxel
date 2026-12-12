@@ -319,7 +319,48 @@ func check_strided_rounds() -> void:
 	sim.shutdown()
 	sim.queue_free()
 
+func check_page_retry(capacity: int) -> void:
+	# A's first X step enters a missing tile. Z then carries it to a row
+	# with a valid X page, where it meets B in round two. The hit consumes
+	# A's entire X residual. Only C wants to cross on the following row.
+	const GRID := Vector3i(1296, 648, 1008)
+	const A := 647 + GRID.x * (31 + GRID.z * 420)
+	const B := A + GRID.x + 3
+	const C := A + 2 * GRID.x + 5
+	const D := A + 3 * GRID.x - 1 # Keeps the new Z page open.
+	var sim := Solver.new()
+	root.add_child(sim)
+	var seed := {"positions": PackedInt32Array([A, B, C, D]), "kinds": PackedInt32Array([1, 1, 1, 1]),
+		"velocities": PackedFloat32Array([9.6,0,2.64, -3.84,0,0, -7.2,0,0, 0,0,0])}
+	if sim.initialize(GRID, 0.01, capacity, seed):
+		RenderingServer.call_on_render_thread(func() -> void:
+			# Expose just one, already occupied overflow bucket.
+			var rd: RenderingDevice = sim._work.rd
+			var cells: RID = sim._work.shared[3]
+			var tags := rd.buffer_get_data(cells, 3 * 4, 4).decode_s32(0)
+			var one := PackedInt32Array([1]).to_byte_array()
+			rd.buffer_update(cells, 6 * 4, 4, one)
+			rd.buffer_update(cells, tags * 4, 4, one))
+		RenderingServer.force_sync()
+		sim.step(1, {}, Vector3.ZERO, false)
+		var state := sim.export_state()
+		var final := PackedInt32Array([A + 2 * GRID.x, B - 2, C - 4, D])
+		check(state.occupancy_exhausted and state.sand_mass == 4 and state.positions == final
+			and sim.debug_snapshot(final).probe_cells == PackedInt32Array([1, 2, 3, 4]),
+			"A failed allocation lost the subsequent face or changed occupancy")
+		# A and B share (9.6 - 3.84) / 2. C reaches A one row later.
+		check(is_equal_approx(state.velocities[0], -2.16) and is_equal_approx(state.velocities[3], 2.88)
+			and is_equal_approx(state.velocities[6], -2.16)
+			and state.travel[0] == 0.0 and state.travel[3] == 0.0 and state.travel[6] == 0.0,
+			"Retry or a later impact exchanged the wrong momentum")
+	else:
+		check(false, sim.last_error)
+	sim.shutdown()
+	sim.queue_free()
+
 func run() -> void:
+	check_page_retry(4)
+	check_page_retry(4096 * 128)
 	check_strided_rounds()
 	check_slopes(16)
 	check_slopes(4096*128)

@@ -55,7 +55,9 @@ static func has_source(seed: Dictionary, sources: Array, unknown: bool) -> bool:
 	var boxes: PackedInt32Array = seed.get("boxes", PackedInt32Array())
 	for i in range(6, boxes.size(), 8):
 		if boxes[i] in sources: return true
-	return unknown and kinds.is_empty() and boxes.is_empty() and counts.is_empty() and ranges.is_empty()
+	# Standalone callers may upload the real seed directly to GPU buffers.
+	# Even positive counts or ranges for one source say nothing about others.
+	return unknown and kinds.is_empty() and boxes.is_empty()
 
 # When a seed opts into page filtering, derive its actual material bounds.
 # Partial hints could otherwise skip wetting or omit support storage even
@@ -98,7 +100,7 @@ func prepare(rd: RenderingDevice, shared: Array[RID], dims: Vector3i, pitch: flo
 		return false
 	# Boxes and particle arrays can omit counts. Authored ice or steam can
 	# become water outside the initial liquid ID range even without a cast.
-	element_world = bool(seed.get("has_elements", false)) or has_source(seed, [5, 11, 12, 13, 14, 15, 16, 17], false)
+	element_world = bool(seed.get("has_elements", false)) or has_source(seed, [5, 11, 12, 13, 14, 15, 16, 17], not seed.has("has_elements"))
 	seeded_elements = element_world
 	seeded_water = has_source(seed, [2], true)
 	inspect_external_motion = not seed.get("velocities",PackedFloat32Array()).is_empty()
@@ -142,12 +144,14 @@ func prepare(rd: RenderingDevice, shared: Array[RID], dims: Vector3i, pitch: flo
 	# support for future droplets that freeze in the unused tail. With only
 	# opaque GPU buffers, no page can be excluded on the basis of allocation.
 	var positions: PackedInt32Array = seed.get("positions", PackedInt32Array())
+	var boxes: PackedInt32Array = seed.get("boxes", PackedInt32Array())
+	var opaque := positions.is_empty() and boxes.is_empty()
 	var initialized := int(seed.get("id_count", positions.size()))
 	for i in page_count:
 		if (i+1)*1024 > initialized:
 			# The floor fracture pass also allocates new moving rock here.
 			pages[2*i] |= (1<<8)
-		if (pages[2*i] & structure_mask) != 0 or (i+1)*1024 > initialized:
+		if opaque or (pages[2*i] & structure_mask) != 0 or (i+1)*1024 > initialized:
 			pages[2*i+1] = support_size
 			support_size += 1024
 	for bytes: int in [maximum * 8, tiles * 16, FEEDBACK_WORDS * 4, 64 * 32, maxi(4,support_size*4)]:

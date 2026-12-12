@@ -23,6 +23,34 @@ var authored: Array[Vector3i] = []
 var may_have_formed := false
 var clock:=0
 
+# Explicit arrays use the same reserved IDs as a box: the root is
+# followed by e^3-1 hidden donors. A split can create a new root at
+# every eighth ID relative to the original, regardless of its alignment.
+static func particle_spans(pos: PackedInt32Array, kinds: PackedInt32Array, spans: Array[Vector3i]) -> bool:
+	var first := PackedInt32Array()
+	var end := PackedInt32Array()
+	first.resize(8)
+	end.resize(8)
+	first.fill(kinds.size())
+	for k in range(18,21):
+		var units := 8 << (3*(k-18))
+		var id := kinds.find(k)
+		while id >= 0:
+			var after := id+units
+			if after > kinds.size(): return false
+			for donor in range(id+1,after):
+				if kinds[donor] != 0 or pos[donor] != -1: return false
+			var lane := id & 7
+			first[lane] = mini(first[lane],id)
+			end[lane] = maxi(end[lane],after)
+			id = kinds.find(k,after)
+	# At most eight disjoint strides. The shader ignores intervening IDs
+	# unless they still hold an authored cube or one of its children.
+	for lane in 8:
+		if end[lane] > first[lane]:
+			spans.append(Vector3i(first[lane],8,(end[lane]-first[lane]) >> 3))
+	return true
+
 func prepare(rd: RenderingDevice, shared: Array[RID], feedback: RID, shape: Vector3i, h: float, seed: Dictionary, element_history: RID) -> bool:
 	device=rd
 	dimensions=shape

@@ -531,9 +531,16 @@ void run_material(int id,int phase,bool water_only){
     if(phase==9 || phase==20 || phase==18 || phase==19){density_swap(id,phase);return;}
     int index=pos[id];if(index<0)return;
     uint k=water_only?WATER:kind[id];
-    // Seed ranges may omit a material. The one-time climate scan also
-    // vetoes the shortcut for pages that acquire water later.
-    if(phase==1 && k!=WATER && (page[id>>10].x&(1u<<k))==0u)include_bit(id,UNLISTED);
+    // A standalone seed can provide incomplete CPU ranges. Backfill its
+    // actual page membership once, before any scheduled material pass.
+    // Keep the same fracture aliases as elements.gd and veto pure-page
+    // shortcuts when the supplied page description was incomplete.
+    if(phase==1 && (page[id>>10].x&(1u<<k))==0u){
+        uint mask=(1u<<k)|UNLISTED;
+        if(k>=18u && k<=20u)mask|=1u<<SAND;
+        if(k>=STONE && k<=ICE)mask|=1u<<(k==STONE?8u:(k==WOOD?7u:9u));
+        include_bit(id,mask);
+    }
     if(k==0u || k==6u || k>=18u)return;
     ivec3 p=xyz(index);
     if(phase==23){

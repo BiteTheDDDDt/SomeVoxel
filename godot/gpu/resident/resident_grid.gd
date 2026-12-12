@@ -54,6 +54,15 @@ func release() -> void:
 		if rid.is_valid():
 			device.free_rid(rid)
 
+func include_pages(directory: PackedInt32Array, directory_size: Vector3i, lo: Vector3i, hi: Vector3i) -> void:
+	for y in range(lo.y, hi.y):
+		for z in range(lo.z, hi.z):
+			var row := directory_size.x * (z + directory_size.z * y)
+			for x in range(lo.x, hi.x):
+				if directory[row+x] == 0:
+					initial_pages += 1
+					directory[row+x] = initial_pages
+
 func configure(shape: Vector3i, seed: Dictionary) -> void:
 	var directory_size := (shape + Vector3i.ONE * (TILE - 1)) / TILE
 	var floor_end := int(seed.get("floor_layers", 0)) * shape.x * shape.z
@@ -64,19 +73,25 @@ func configure(shape: Vector3i, seed: Dictionary) -> void:
 	for i in range(0, boxes.size(), 8):
 		var lo := Vector3i(boxes[i], boxes[i+1], boxes[i+2]) / TILE
 		var hi := (Vector3i(boxes[i+3], boxes[i+4], boxes[i+5]) + Vector3i.ONE * (TILE-1)) / TILE
-		for y in range(lo.y, hi.y):
-			for z in range(lo.z, hi.z):
-				var row := directory_size.x * (z + directory_size.z * y)
-				for x in range(lo.x, hi.x):
-					if directory[row+x] == 0:
-						initial_pages += 1
-						directory[row+x] = initial_pages
+		include_pages(directory,directory_size,lo,hi)
 	var positions: PackedInt32Array = seed.get("positions", PackedInt32Array())
-	for p in positions:
+	var kinds: PackedInt32Array = seed.get("kinds", PackedInt32Array())
+	for id in positions.size():
+		var p := positions[id]
 		if p < 0 or p >= shape.x * shape.y * shape.z:
 			continue
 		var row := p / shape.x
-		var q := Vector3i(p % shape.x, row / shape.z, row % shape.z) / TILE
+		var origin := Vector3i(p % shape.x, row / shape.z, row % shape.z)
+		var q := origin / TILE
+		# A moving cube can be restored at a non-tile-aligned origin.
+		# Keep every initial page out of the dynamic growth pool.
+		var k := kinds[id] if id < kinds.size() else 0
+		if k >= 18 and k <= 20:
+			var after := origin + Vector3i.ONE*(2 << (k-18))
+			# The seed shader rejects a footprint leaving the world.
+			if after.x <= shape.x and after.y <= shape.y and after.z <= shape.z:
+				include_pages(directory,directory_size,q,(after+Vector3i.ONE*(TILE-1))/TILE)
+			continue
 		var tile := q.x + directory_size.x * (q.z + directory_size.z * q.y)
 		if directory[tile] == 0:
 			initial_pages += 1
