@@ -434,14 +434,22 @@ class DeviceWork extends RefCounted:
 			tick_id+=1
 			if tick_id%64==0: paged.recycle()
 			var last:=step_index+1==steps
+			var wet_tick:=false
 			for i in region_ends.size():
 				if (active&(1<<i))==0 or region_kinds[i]!=2: continue
 				var first:=region_ends[i-1] if i>0 else 0
+				wet_tick=true
 				interaction.water_start=first
 				interaction.water_end=region_ends[i]
 				interaction.dispatch_tick(cmd,input,tick_id,DT)
 				hydraulics.step(tick_id,first,region_ends[i])
 				elements.move_water(first,region_ends[i],tick_id,DT)
+			if not wet_tick:
+				# The interaction header publishes the GPU clock even when
+				# no water IDs are active. Otherwise async poses look stale.
+				interaction.water_start=0
+				interaction.water_end=0
+				interaction.dispatch_tick(cmd,input,tick_id,DT)
 			var list:=rd.compute_list_begin()
 			for i in region_ends.size():
 				if (active&(1<<i))==0 or region_kinds[i]!=1: continue

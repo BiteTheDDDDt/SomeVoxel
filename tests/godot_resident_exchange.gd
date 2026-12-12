@@ -310,6 +310,7 @@ func region_activation() -> void:
 				expected.append(id+1)
 			first=end
 		var state:=world.debug_snapshot(probes)
+		check(state.gpu_tick==world.tick,label+"stale feedback clock during sleep")
 		check(state.probe_cells==expected,label+"lost, duplicated or aliased occupancy")
 		check(state.structure.tick==world.tick*6 and state.structure.bodies[1]>height and
 			state.structure.exchange[5]==0,label+"structure stalled or touched a sleeping region")
