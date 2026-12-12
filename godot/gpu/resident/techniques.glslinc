@@ -48,10 +48,18 @@ int whip_base(){return head_base()+HEAD_LIMIT+HEAD_HASH;}
 vec3 whip_node(int word){return intBitsToFloat(ivec3(scratch_words[word],scratch_words[word+1],scratch_words[word+2]));}
 void set_node(int word,vec3 v){for(int a=0;a<3;a++)scratch_words[word+a]=floatBitsToInt(v[a]);}
 int member_motion(int slot){return whip_base()+60+3*slot;}
+void release_motion(int id,vec3 v){
+    set_motion(id,v);
+#ifdef FORM_MOTION_PAGES
+    // Held water had its velocity cleared. Release can happen long after
+    // the last cast, so wake the actual ID page for the next motion pass.
+    if(kind[id]==2u)atomicOr(motion_page[uint(id)>>10u].x,1u<<26); // MOTION in elements.glsl
+#endif
+}
 void drop_members(){
     for(int i=0;i<s[MEMBERS];i++){
         int id=scratch_words[forms_base()+i];
-        if(pos[id]>=0 && candidate_kind(kind[id]) && !coarse_kind(kind[id]))set_motion(id,whip_node(member_motion(i)));
+        if(pos[id]>=0 && candidate_kind(kind[id]) && !coarse_kind(kind[id]))release_motion(id,whip_node(member_motion(i)));
     }
     clear_members();
 }
@@ -234,7 +242,7 @@ void finish_form(){
         vec3 recoil=state_vec(FLIGHT_V)*.22;
         for(int i=0;i<s[MEMBERS];i++){
             int id=scratch_words[forms_base()+i];
-            if(pos[id]>=0 && candidate_kind(kind[id]))set_motion(id,recoil);
+            if(pos[id]>=0 && candidate_kind(kind[id]))release_motion(id,recoil);
         }
         clear_members();
     }

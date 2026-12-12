@@ -2,6 +2,7 @@ extends SceneTree
 
 const ElementRules = preload("res://addons/somevoxel/gpu/resident/elements.gd")
 const Heads = preload("res://addons/somevoxel/gpu/resident/hydraulic_heads.gd")
+const Interactions = preload("res://addons/somevoxel/gpu/resident/interactions.gd")
 const SHAPE := Vector3i(48, 28, 28)
 const PITCH := 0.10
 var rd: RenderingDevice
@@ -313,6 +314,51 @@ func ordinary_motion() -> void:
 	check(rd.buffer_get_data(rules.buffers[6]).decode_u32(0)==0, "Stopped water must retire from the motion page list")
 	audit()
 
+func released_water() -> void:
+	fresh()
+	box(Vector3i(25,1,1),Vector3i(12,8,13),3)
+	var drop := ids.size()
+	box(Vector3i(8,1,4),Vector3i.ONE,2)
+	if not upload(false): return
+	var forms := Interactions.new()
+	if not forms.prepare(rd,shared,SHAPE,PITCH,ids.size(),rules.motion_pages()):
+		check(false,forms.error)
+		forms.release()
+		rules.release()
+		return
+	var cmd := field(1,Vector3i(8,7,4),.9)
+	cmd.merge({"form_style":1,"form_kind":2,"form_point":cmd.field_point,"form_radius":.9})
+	forms.dispatch(cmd,1,1.0/120.0)
+	advance(1,cmd)
+	check(forms.snapshot().form_count==1, "A water shape must recruit the isolated droplet")
+	check(rd.buffer_get_data(rules.buffers[6]).decode_u32(0)==0, "Holding a water shape must not scan ordinary water")
+	var held := rd.buffer_get_data(shared[0]).decode_s32(4*drop)
+	forms.dispatch({},2,1.0/120.0)
+	advance(1)
+	check(forms.snapshot().form_count==0, "No-action release must drop the water shape")
+	check(rd.buffer_get_data(rules.buffers[6]).decode_u32(0)==1, "Release must wake just the droplet's ID page")
+	advance(6)
+	var raised := rd.buffer_get_data(shared[0]).decode_s32(4*drop)
+	check(raised/(SHAPE.x*SHAPE.z)>held/(SHAPE.x*SHAPE.z), "Released water must keep its upward momentum")
+	forms.release()
+	audit()
+
+func field_move_totals() -> void:
+	fresh()
+	# Every ID moves into its own open cell, including the last partial page.
+	box(Vector3i(4,2,1),Vector3i(40,1,26),2)
+	var speed := PackedFloat32Array()
+	speed.resize(3*ids.size())
+	for i in ids.size(): speed[3*i+1]=14.0
+	if not upload(false,speed): return
+	var moved := advance(1,field(1,Vector3i(24,12,14),6.0))
+	check(moved.element_field_moves==1040 and moved.water_field_moves==1040
+		and moved.wind_moves==0 and moved.vine_moves==0, "Water counters must sum full and partial workgroups exactly")
+	var after := rd.buffer_get_data(shared[0]).to_int32_array()
+	for id in meta[0]:
+		check(after[id]==ids[id]+SHAPE.x*SHAPE.z, "Field move count must match the actual one-cell rise")
+	audit()
+
 func _initialize() -> void:
 	rd=RenderingServer.create_local_rendering_device()
 	if rd==null:
@@ -328,6 +374,8 @@ func _initialize() -> void:
 		fire_and_shield()
 		across_id_pages()
 		ordinary_motion()
+		released_water()
+		field_move_totals()
 	for resource in shared: rd.free_rid(resource)
 	rd.free()
 	print("Resident GPU element regressions ", "FAILED" if failed else "passed", " (phases, sand/water mass, jet shielding, wet/dry fuel, climate, support, wind/vine/water fields).")

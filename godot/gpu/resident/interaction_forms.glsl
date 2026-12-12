@@ -7,6 +7,8 @@
 #include "interaction_columns.glslinc"
 #include "head_contact.glslinc"
 #include "interaction_body.glslinc"
+#define FORM_MOTION_PAGES
+layout(set=0,binding=10,std430) buffer MotionPages { uvec2 motion_page[]; };
 #include "techniques.glslinc"
 #include "free_throw.glslinc"
 #include "interaction_rules.glslinc"

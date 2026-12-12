@@ -133,10 +133,13 @@ func suspended_shelf(rd: RenderingDevice) -> void:
 		rd.buffer_update(shared[6],4,4,PackedInt32Array([8]).to_byte_array())
 		rd.buffer_update(feedback,15*4,4,PackedInt32Array([1]).to_byte_array())
 		support.step(6)
+		var detached := rd.buffer_get_data(shared[6]).to_int32_array()
+		if detached[0]!=3 or detached.count(8)!=pos.size()-1:
+			failures.append("The support pass must use the current fracture count without a six-tick delay")
 		support.step(12)
 		var result := rd.buffer_get_data(shared[6]).to_int32_array()
-		var command := rd.buffer_get_data(support.indirect).to_int32_array()
-		if result[0]!=3 or result.count(8)!=pos.size()-1 or command[4]!=pos.size()-2 or command[5]!=2 or command[0]!=0:
+		var counters := rd.buffer_get_data(support.counters).to_int32_array()
+		if result!=detached or counters!=PackedInt32Array([0,1,pos.size()-2,2]):
 			failures.append("Severing one post must detach its whole shelf once, while the bedrock-connected foot stays fixed")
 	else:
 		failures.append("Failed to bind the GPU stone support pipeline")

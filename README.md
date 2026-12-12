@@ -79,13 +79,23 @@ mover sole responsibility for the impulse. The four rounds preserve the dense
 solver's parity order. Water connectivity, stone support and contact scheduling
 reuse a single scratch buffer in sequence, with one 32-bit word per particle slot.
 
-Moving water can be activated by initial velocity, a spill or a field. The next
-integration consumes the pending page flags and marks pages again only if needed.
+Initial velocity, spills, fields and released water shapes activate motion.
+Releasing or breaking a shape marks the ID pages of its water droplets, including
+on ticks with no new input. The next integration consumes the pending page flags
+and marks pages again only if needed. Field movement totals are reduced per
+workgroup before updating the global counters.
 Mud formed in an ordinary sand bed also continues moving without a prior water cast.
+
+Editable floors trigger an initial support check for stone. After a fracture the
+next check processes the current live IDs and detaches unsupported components
+on that same check. Loose stone participates in contacts even without any sand.
 
 For a single viewport, call `set_draw_camera(camera)` with the active `Camera3D`.
 The GPU rejects off-screen grains during packing, including a conservative bound for
-interpolation. A paused camera can refresh the draw without advancing the world.
+interpolation. At current positions the GPU also skips water and intact stone
+when all three faces toward the camera are covered by opaque water or stone.
+The test keeps near-plane neighbours and never treats grains with gaps as
+occluders. A paused camera can refresh the draw without advancing the world.
 Leave the camera unset for worlds shared between viewports. Both paths submit three
 faces per cube and orient each pair toward the viewing camera in the vertex shader.
 

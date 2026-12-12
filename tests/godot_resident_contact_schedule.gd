@@ -74,6 +74,38 @@ func fixture(last: int) -> Array:
 	sim.queue_free()
 	return result
 
+func check_unsupported_stone() -> void:
+	# The box seed has no sand prefix. The first support pass must still
+	# enroll a detached stone in dense contacts without a fracture command.
+	var sim := Solver.new()
+	root.add_child(sim)
+	var seed := {"boxes": PackedInt32Array([
+		6, 2, 6, 7, 3, 7, 3, 0,
+		24, 15, 24, 25, 16, 25, 3, 1]),
+		"id_count": 2, "counts": {3: 2}, "floor_layers": 2, "editable_floor": true}
+	if not sim.initialize(SHAPE, PITCH, 32, seed):
+		check(false, sim.last_error)
+		sim.queue_free()
+		return
+	var supported := 6 + SHAPE.x * (6 + SHAPE.z * 2)
+	var suspended := 24 + SHAPE.x * (24 + SHAPE.z * 15)
+	var ids := PackedInt32Array([0, 1])
+	sim.step(1, {}, Vector3.ZERO, false)
+	var first := sim.debug_particles(ids)
+	check(first.size() == 2 and first[0].kind == 3 and first[1].kind == 8,
+		"Initial support check must detach only the floating stone")
+	sim.step(11, {}, Vector3.ZERO, false)
+	var after := sim.debug_particles(ids)
+	check(after.size() == 2 and after[0].cell == supported and after[1].kind == 8
+		and after[1].cell >= 0 and after[1].cell <= suspended - SHAPE.x * SHAPE.z and after[1].velocity.y < 0.0,
+		"The detached stone did not fall in the sand-free dense world")
+	if after.size() == 2 and after[1].cell >= 0:
+		var state := sim.debug_snapshot(PackedInt32Array([supported, suspended, after[1].cell]))
+		check(state.probe_cells == PackedInt32Array([1, 0, 2]) and state.stone == 2 and state.sand == 0,
+			"Falling stone lost its stable ID, duplicated occupancy or changed inventory")
+	sim.shutdown()
+	sim.queue_free()
+
 func traffic_seed() -> Dictionary:
 	var pos := PackedInt32Array()
 	var kinds := PackedInt32Array()
@@ -172,6 +204,7 @@ func run() -> void:
 	var dense := fixture(3)
 	var scheduled := fixture(4096 * 128 + 1)
 	check(dense == scheduled, "Scheduled contacts diverged from the dense GPU pass")
+	check_unsupported_stone()
 	compare_traffic()
 	print("resident_contact_schedule passed=", not failed, " contacts=", scheduled)
 	quit(int(failed))

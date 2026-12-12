@@ -61,6 +61,9 @@ func verify_form(style: int, material: int) -> void:
 		for i in 48:
 			state = step({})
 		expect(state.form_hits > 0 and state.fractured > 0, "Flying shape did not impact the target")
+		if material == 2:
+			var bits := device.buffer_get_data(rules.private_pages).decode_u32((id>>10)*8)
+			expect((bits & (1<<26)) != 0, "Water impact recoil did not wake the motion page")
 	var final_kinds := device.buffer_get_data(shared[6]).to_int32_array().slice(0, counts[0])
 	expect(final_kinds.count(7) > 0 and final_kinds.count(7) == state.fractured, "No actual fractured wall IDs")
 	check_inventory()

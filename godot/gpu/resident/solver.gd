@@ -198,11 +198,11 @@ class DeviceWork extends RefCounted:
 		if not sets[0].is_valid() or not sets[1].is_valid():
 			error="Material compute bindings are incompatible with this renderer."
 			return
-		if not interaction.prepare(rd,shared,shape,pitch,maximum):
-			error="GPU material interaction setup failed. " + str(interaction.error)
-			return
 		if not elements.prepare(rd,shared,shape,pitch,maximum,seed):
 			error="GPU element setup failed. "+elements.error
+			return
+		if not interaction.prepare(rd,shared,shape,pitch,maximum,elements.motion_pages()):
+			error="GPU material interaction setup failed. " + str(interaction.error)
 			return
 		if not readback.prepare(rd,shape,shared,interaction.feedback,elements.feedback_buffer(),visible_count):
 			error="GPU state transfer setup failed."
@@ -218,21 +218,21 @@ class DeviceWork extends RefCounted:
 			error="GPU structural stone support setup failed."
 			return
 		if not boxes.is_empty():
-			# A stable ID's water membership never changes. Before a shattering
-			# action, only IDs originally seeded as sand can be granular.
-			var sand_end := 0
+			# The initial support pass can detach authored stone before the
+			# first player action. Include those IDs even in a sand-free box seed.
+			var contact_end := 0
 			interaction.water_start = initialized
 			interaction.water_end = 0
 			for i in range(0, boxes.size(), 8):
 				var after := boxes[i+7]+(boxes[i+3]-boxes[i])*(boxes[i+4]-boxes[i+1])*(boxes[i+5]-boxes[i+2])
-				if boxes[i+6] == 1 or boxes[i+6] in [18,19,20]:
-					sand_end = after
+				if boxes[i+6] in [1,18,19,20] or (edit_floor and boxes[i+6] == 3):
+					contact_end = after
 				elif boxes[i+6] == 2:
 					interaction.water_start = mini(interaction.water_start, boxes[i+7])
 					interaction.water_end = after
 			if interaction.water_end == 0:
 				interaction.water_start = 0
-			contact_groups = ceili(sand_end/128.0)
+			contact_groups = ceili(contact_end/128.0)
 			program(SEED)
 			if not error.is_empty(): return
 			var seed_bindings: Array[RDUniform] = [binding(0, shared[0]), binding(1, shared[6])]
@@ -274,11 +274,13 @@ class DeviceWork extends RefCounted:
 
 	func pack(list: int) -> void:
 		bind_program(list,1)
-		var push := PackedInt32Array([shape.x,shape.y,shape.z,0,WIDTH,BATCH,maximum,int(not view_planes.is_empty())]).to_byte_array()
+		var push := PackedInt32Array([shape.x,shape.y,shape.z,0]).to_byte_array()
 		push.append_array(view_planes.to_byte_array())
 		push.resize(128)
 		for phase in 3:
 			push.encode_s32(12,phase)
+			# The final dispatch needs only the batch size, not the view.
+			if phase==2: push.encode_float(16,BATCH)
 			dispatch(list,push,groups if phase==1 else 1)
 			if phase<2: rd.compute_list_add_barrier(list)
 
@@ -469,8 +471,8 @@ class DeviceWork extends RefCounted:
 		mixed.release()
 		stone_support.release()
 		hydraulics.release()
-		elements.release()
 		if interaction: interaction.release()
+		elements.release()
 		# 4.7.2 clears the indirect command handle during MultiMesh destruction.
 		# A live dependent set after destruction proves this particular buffer survived.
 		if draw_command.is_valid() and sets.size()>1 and rd.uniform_set_is_valid(sets[1]):
@@ -524,6 +526,7 @@ func initialize(grid: Vector3i, pitch: float, count: int, seed: Dictionary) -> b
 	_texture=Texture2DRD.new()
 	_material=ShaderMaterial.new()
 	_material.shader=PARTICLES
+	_material.set_shader_parameter("interpolation",1.0)
 	_material.set_shader_parameter("grid_size",grid)
 	_material.set_shader_parameter("cell_size",pitch)
 	_material.set_shader_parameter("texture_width",WIDTH)
@@ -589,6 +592,14 @@ func _sync_camera(repack := true) -> void:
 	var planes := PackedFloat32Array()
 	if is_instance_valid(_draw_camera) and _draw_camera.is_inside_tree() and _draw_camera.is_current():
 		var local := global_transform.affine_inverse()
+		var pose := local * _draw_camera.get_camera_transform()
+		var orthographic := _draw_camera.projection == Camera3D.PROJECTION_ORTHOGONAL
+		var eye := pose.basis.z if orthographic else pose.origin/cell_size
+		# Overlapping opaque neighbours cover faces only at the current
+		# positions. Interpolation still uses the entire swept frustum.
+		var mode := 2.0 if orthographic else 1.0
+		if _material.get_shader_parameter("interpolation") != 1.0: mode = -1.0
+		planes.append_array(PackedFloat32Array([eye.x,eye.y,eye.z,mode]))
 		for plane: Plane in _draw_camera.get_frustum():
 			var p := local * plane
 			planes.append(p.normal.x)

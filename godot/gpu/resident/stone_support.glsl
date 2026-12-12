@@ -7,8 +7,8 @@ layout(set=0,binding=2,std430) buffer Material { uint kind[]; };
 layout(set=0,binding=3,std430) readonly buffer Inventory { uint meta[]; };
 layout(set=0,binding=4,std430) readonly buffer Events { uint events[]; };
 layout(set=0,binding=5,std430) buffer Components { uint parent[]; };
-layout(set=0,binding=6,std430) buffer Indirect { uint command[]; };
-layout(push_constant,std430) uniform Params { ivec4 grid; uvec4 limits; } pc;
+layout(set=0,binding=6,std430) buffer Support { uint active_count, last_event, detached, rebuilds; };
+layout(push_constant,std430) uniform Params { ivec4 grid; } pc;
 #define GRID_SIZE pc.grid.xyz
 #include "storage_pages.glslinc"
 
@@ -30,21 +30,10 @@ void join(uint a,uint b) {
         if (atomicCompSwap(parent[high-1u],high,min(a,b))==high) return;
     }
 }
-void main() {
-    uint id=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*gl_WorkGroupSize.x;
-    int phase=pc.grid.w;
-    if (phase==0) {
-        if (id!=0u) return;
-        uint groups=(meta[0]+127u)/128u, rows=max(1u,(groups+pc.limits.x-1u)/pc.limits.x);
-        bool dirty=command[3]!=events[15];
-        command[0]=dirty ? (groups+rows-1u)/rows : 0u;
-        command[1]=rows; command[2]=1u; command[3]=events[15];
-        if (dirty) command[5]++;
-        return;
-    }
-    if (id>=meta[0] || kind[id]!=3u || pos[id]<0) return;
+void process_stone(uint id,int phase) {
+    if (kind[id]!=3u || pos[id]<0) return;
     if (phase==3) {
-        if (root(id+1u)!=0u) { kind[id]=8u; atomicAdd(command[4],1u); }
+        if (root(id+1u)!=0u) { kind[id]=8u; atomicAdd(detached,1u); }
         return;
     }
     int p=pos[id], plane=pc.grid.x*pc.grid.z, limit=plane*pc.grid.y;
@@ -66,4 +55,19 @@ void main() {
         if (stone(south) && !prev_south) join(id+1u,uint(south));
         prev_east=stone(east); prev_south=stone(south);
     }
+}
+
+void main() {
+    if (pc.grid.w==0) {
+        if (gl_GlobalInvocationID.x!=0u) return;
+        bool dirty=last_event!=events[15];
+        active_count=dirty ? meta[0] : 0u;
+        last_event=events[15];
+        if (dirty) rebuilds++;
+        return;
+    }
+    // Consume the count as shader data, in the same barrier domain as
+    // the fracture check. Never dispatch using the previous check's size.
+    for (uint id=gl_GlobalInvocationID.x;id<active_count;id+=gl_NumWorkGroups.x*gl_WorkGroupSize.x)
+        process_stone(id,pc.grid.w);
 }

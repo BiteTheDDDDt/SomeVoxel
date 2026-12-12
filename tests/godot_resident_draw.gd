@@ -16,7 +16,70 @@ func run() -> void:
 	# Full paged world and a dense world wider than the packed X coordinate.
 	for grid in [Vector3i(1296,648,1008), Vector3i(2064,32,32)]:
 		await fixture(grid)
+		await check_covered_shell(grid)
 	quit(1 if failed else 0)
+
+func compare_shell(reference: Image, actual: Image) -> bool:
+	if actual.get_size() != reference.get_size(): return false
+	if actual.get_data() == reference.get_data(): return true
+	# Neighbouring faces overlap by 0.1%. Equal-depth stone fragments
+	# can win the same edge sample in either order after compaction.
+	# A missing face or changed silhouette must never pass as a tint shift.
+	var changed := 0
+	for y in reference.get_height():
+		for x in reference.get_width():
+			var a := reference.get_pixel(x,y)
+			var b := actual.get_pixel(x,y)
+			if a == b: continue
+			changed += 1
+			if changed > 8 or a.b >= .9 or b.b >= .9: return false
+			if maxi(absi(a.r8-b.r8),maxi(absi(a.g8-b.g8),absi(a.b8-b.b8))) > 12: return false
+	return true
+
+func check_covered_shell(grid: Vector3i) -> void:
+	var solver := Solver.new()
+	root.add_child(solver)
+	solver.position = Vector3(2,1,-3)
+	solver.rotation.y = .37
+	# Two touching opaque materials cross page boundaries on all axes.
+	var boxes := PackedInt32Array([4,4,4,12,8,12,3,0, 4,8,4,12,12,12,2,256])
+	if not solver.initialize(grid,PITCH,512,{"boxes":boxes,"id_count":512,"counts":{2:256,3:256}}):
+		expect(false,solver.last_error)
+		solver.free()
+		return
+	var camera := Camera3D.new()
+	root.add_child(camera)
+	camera.environment = Environment.new()
+	camera.environment.background_mode = Environment.BG_COLOR
+	camera.environment.background_color = Color.MAGENTA
+	camera.environment.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	camera.environment.ambient_light_color = Color.WHITE
+	camera.current = true
+	camera.near = PITCH
+	camera.far = PITCH * 60
+	camera.size = PITCH * 18
+	var target := solver.to_global(Vector3.ONE*8*PITCH)
+	for orthographic in [false,true]:
+		camera.projection = Camera3D.PROJECTION_ORTHOGONAL if orthographic else Camera3D.PROJECTION_PERSPECTIVE
+		var offset := Vector3(-16,-14,18) if orthographic else Vector3(16,14,-18)
+		camera.position = target + solver.basis * offset * PITCH
+		camera.look_at(target)
+		solver.set_draw_camera(null)
+		await RenderingServer.frame_post_draw
+		var reference := root.get_texture().get_image()
+		expect(solver.debug_snapshot().drawn == 296, "Expected the full 8-cubed exterior")
+		expect(reference.get_pixelv(reference.get_size()/2).b < .9, "Missing opaque reference shell")
+		solver.set_draw_camera(camera)
+		await RenderingServer.frame_post_draw
+		var image := root.get_texture().get_image()
+		expect(solver.debug_snapshot().drawn == 169, "Only the three visible sides should be submitted")
+		expect(compare_shell(reference,image), "Covered-face removal changed the shell on %s, ortho=%s" % [grid,orthographic])
+	solver._material.set_shader_parameter("interpolation",.5)
+	await RenderingServer.frame_post_draw
+	expect(solver.debug_snapshot().drawn == 296 and solver.tick == 0,
+		"An interpolated view must retain the complete moving shell")
+	camera.free()
+	solver.free()
 
 func fixture(grid: Vector3i) -> void:
 	var solver := Solver.new()

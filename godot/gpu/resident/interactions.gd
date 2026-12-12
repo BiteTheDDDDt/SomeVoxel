@@ -29,9 +29,11 @@ var uniform_sets: Array[RID]=[]
 var control := RID()
 var feedback := RID()
 var scratch := RID()
+var private_pages := RID()
 var error := ""
 
-func prepare(rd: RenderingDevice, shared: Array[RID], size: Vector3i, pitch: float, maximum: int) -> bool:
+func prepare(rd: RenderingDevice, shared: Array[RID], size: Vector3i, pitch: float, maximum: int,
+		motion_pages := RID()) -> bool:
 	device = rd
 	dimensions = size
 	cell_size = pitch
@@ -57,6 +59,15 @@ func prepare(rd: RenderingDevice, shared: Array[RID], size: Vector3i, pitch: flo
 	if not feedback.is_valid() or not control.is_valid() or not scratch.is_valid():
 		error = "Could not allocate GPU interaction state."
 		return false
+	if not motion_pages.is_valid():
+		# Standalone interaction fixtures do not have an element directory.
+		var bytes := ceili(maximum / 1024.0) * 8
+		private_pages = device.storage_buffer_create(bytes)
+		if not private_pages.is_valid():
+			error = "Could not allocate form motion pages."
+			return false
+		device.buffer_clear(private_pages, 0, bytes)
+		motion_pages = private_pages
 	var resources: Array[RID] = shared.duplicate()
 	resources.append_array([control, feedback, scratch])
 	var uniforms: Array[RDUniform] = []
@@ -76,7 +87,15 @@ func prepare(rd: RenderingDevice, shared: Array[RID], size: Vector3i, pitch: flo
 			error="Could not create " + imported.resource_path
 			return false
 		pipelines.append(device.compute_pipeline_create(shader))
-		uniform_sets.append(device.uniform_set_create(uniforms,shader,0))
+		var bindings := uniforms
+		if imported == PROGRAMS[2]:
+			bindings = uniforms.duplicate()
+			var pages := RDUniform.new()
+			pages.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
+			pages.binding = 10
+			pages.add_id(motion_pages)
+			bindings.append(pages)
+		uniform_sets.append(device.uniform_set_create(bindings,shader,0))
 		if not pipelines.back().is_valid() or not uniform_sets.back().is_valid():
 			error="Could not bind " + imported.resource_path
 			return false
@@ -252,10 +271,11 @@ func snapshot() -> Dictionary:
 func release() -> void:
 	if device == null:
 		return
-	for group: Array in [uniform_sets,pipelines,shaders,[scratch,feedback,control]]:
+	for group: Array in [uniform_sets,pipelines,shaders,[scratch,feedback,control,private_pages]]:
 		for rid: RID in group:
 			if rid.is_valid(): device.free_rid(rid)
 	uniform_sets.clear()
+	private_pages = RID()
 	pipelines.clear()
 	shaders.clear()
 	device = null

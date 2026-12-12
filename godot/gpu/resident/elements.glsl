@@ -20,7 +20,7 @@ layout(set=0,binding=11,std430) buffer Structure { uint support_parent[]; };
 // conversions add bits immediately, so duplicate or stale bits only add work.
 layout(set=0,binding=12,std430) buffer Pages { uvec2 page[]; }; // kinds/heat, compact support offset
 layout(set=0,binding=13,std430) buffer Schedule { uint work[]; }; // count, two reserved words, then page indices
-// MOTION is consumed by the next motion pass. Hydraulic spill writes the same bit.
+// MOTION is consumed by the next motion pass. Spill and form release also set it.
 const uint HOT=1u<<24, NEAR_HEAT=1u<<25, MOTION=1u<<26;
 layout(push_constant,std430) uniform Params {
     ivec4 dims_phase;
@@ -385,6 +385,16 @@ void join_neighbors(int id,ivec3 p,uint k){
         }
     }
 }
+// One command selects a single spell across every page of this dispatch.
+// Sand pull also acts on mud/lava, which only contribute to the total.
+int lane_moves=0;
+shared int group_moves;
+void count_field_moves(int count){
+    atomicAdd(s[FIELD_MOVES],count);
+    if(pc.clock_flags.y==4)atomicAdd(s[WIND_MOVES],count);
+    else if(pc.clock_flags.y==5)atomicAdd(s[VINE_MOVES],count);
+    else if(pc.clock_flags.y==1)atomicAdd(s[WATER_MOVES],count);
+}
 void move_element(int id,ivec3 p,uint k){
     bool held=flag(1);int spell=pc.clock_flags.y;
     vec3 delta=pc.focus_radius.xyz-centre(p);
@@ -445,10 +455,8 @@ void move_element(int id,ivec3 p,uint k){
     }
     if(start!=pos[id]){
         if(draw||wind){
-            atomicAdd(s[FIELD_MOVES],1);
-            if(wind)atomicAdd(s[WIND_MOVES],1);
-            else if(k==VINE)atomicAdd(s[VINE_MOVES],1);
-            else if(k==WATER)atomicAdd(s[WATER_MOVES],1);
+            if(pc.dims_phase.w<0)lane_moves++;
+            else count_field_moves(1);
         }
         else if(fall)atomicAdd(s[FALLS],1);
     }
@@ -468,7 +476,7 @@ uint phase_mask(int phase){
     if(phase==18||phase==19)return 1u<<ASH;
     if(phase==10){
         uint mobile=MOTION;
-        if(flag(32)||(flag(1)&&(pc.clock_flags.y==1||pc.clock_flags.y==4)))mobile|=1u<<WATER;
+        if(flag(32)||(flag(1)&&((pc.clock_flags.y==1&&!flag(8))||pc.clock_flags.y==4)))mobile|=1u<<WATER;
         if(flag(64))mobile|=(1u<<STEAM)|(1u<<ASH)|(1u<<LAVA)|(1u<<MUD)|structures;
         if(flag(1)&&pc.clock_flags.y==4)mobile|=(1u<<SAND)|(1u<<7u)|(1u<<8u)|(1u<<9u);
         return mobile;
@@ -517,11 +525,21 @@ void main(){
         return;
     }
     if(phase<0){
+        if(gl_WorkGroupID.x>=work[0])return;
         // A persistent compute grid consumes the GPU-built page list. Its
         // producer and consumer use the same COMPUTE_SHADER memory barrier.
         uint local_id=gl_WorkGroupID.y*128u+gl_LocalInvocationIndex;
         for(uint slot=gl_WorkGroupID.x;slot<work[0];slot+=gl_NumWorkGroups.x){
             run_material(int(work[3+slot]*1024u+local_id),-phase);
+        }
+        // All lanes have finished their (possibly empty) list. Merge once
+        // per workgroup, keeping the barriers outside divergent motion.
+        if(phase==-10 && flag(1)){
+            if(gl_LocalInvocationIndex==0u)group_moves=0;
+            barrier();
+            if(lane_moves>0)atomicAdd(group_moves,lane_moves);
+            barrier();
+            if(gl_LocalInvocationIndex==0u && group_moves>0)count_field_moves(group_moves);
         }
         return;
     }

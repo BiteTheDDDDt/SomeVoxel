@@ -9,13 +9,14 @@ layout(set=0,binding=4,std430) readonly buffer Meta { uint meta[]; };
 layout(set=0,binding=5,std430) buffer Visible { uint visible_count; };
 layout(set=0,binding=6,std430) buffer Draw { uint command[]; };
 layout(rgba16ui,set=0,binding=7) uniform writeonly uimage2D packed_cells;
-layout(push_constant,std430) uniform Params { ivec4 shape; ivec4 draw; vec4 planes[6]; } pc;
+layout(push_constant,std430) uniform Params { ivec4 shape; vec4 view; vec4 planes[6]; } pc;
 #define GRID_SIZE pc.shape.xyz
 #include "storage_pages.glslinc"
 #include "grain_extent.glslinc"
 shared uint n, base;
 void write_slot(uint i,uvec4 value) {
-    imageStore(packed_cells,ivec2(i%pc.draw.x,i/pc.draw.x),value);
+    uint width=uint(imageSize(packed_cells).x);
+    imageStore(packed_cells,ivec2(i&(width-1u),i>>findLSB(width)),value);
 }
 uint shade_key(uint id) {
     id^=id>>16u; id*=0x7feb352du; id^=id>>15u; id*=0x846ca68bu;
@@ -64,6 +65,24 @@ bool exposed(int p,ivec3 q) {
     for (int k=0;k<6;k++) if (empty_face(read_cell(p+steps[k]))) return true;
     return false;
 }
+// Only water and intact stone have matching, slightly overlapping opaque
+// unit cubes here. Fine sand leaves gaps. Never use it as an occluder.
+bool filled(int p) {
+    int raw=read_cell(p);
+    if(raw<=0)return false;
+    uint k=kind[raw-1];
+    return k==2u || k==3u;
+}
+bool covered(int p,ivec3 q) {
+    if(any(equal(q,ivec3(0))) || any(equal(q,pc.shape.xyz-1)))return false;
+    vec3 center=vec3(q)+.5;
+    // Keep the faces behind any neighbour the near plane could clip.
+    if(dot(pc.planes[0].xyz,center)>pc.planes[0].w-3.)return false;
+    vec3 eye=pc.view.w==2. ? pc.view.xyz : pc.view.xyz-center;
+    int x=pc.shape.x,layer=x*pc.shape.z;
+    return filled(p+(eye.y>=0.?layer:-layer)) &&
+           filled(p+(eye.x>=0.?1:-1)) && filled(p+(eye.z>=0.?x:-x));
+}
 void main() {
     uint id=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*gl_WorkGroupSize.x, lane=gl_LocalInvocationIndex;
     if (pc.shape.w==0) {
@@ -71,7 +90,7 @@ void main() {
         return;
     }
     if (pc.shape.w==2) {
-        uint group_size=uint(pc.draw.y);
+        uint group_size=uint(pc.view.x);
         if (id==0u) command[1]=(visible_count+group_size-1u)/group_size;
         uint tail=visible_count+id;
         if (id<group_size && tail<((visible_count+group_size-1u)/group_size)*group_size) write_slot(tail,uvec4(0));
@@ -81,7 +100,7 @@ void main() {
     barrier();
     bool live=false; int p=-1; uint material=0u, slot=0u;
     ivec3 xyz=ivec3(0);
-    if(id<meta[0] && id<uint(pc.draw.z)) {
+    if(id<min(meta[0],meta[28])) {
         p=pos[id]; material=kind[id];
         int row=p/pc.shape.x;
         xyz=ivec3(p%pc.shape.x,row/pc.shape.z,row%pc.shape.z);
@@ -95,7 +114,9 @@ void main() {
         int prior=max(old,0), oldrow=prior/pc.shape.x;
         delta=ivec3(prior%pc.shape.x,oldrow/pc.shape.z,oldrow%pc.shape.z)-xyz;
         if(old<0 || any(greaterThan(abs(delta),ivec3(63))))delta=ivec3(0);
-        if(pc.draw.w!=0) live=in_view(xyz, material, delta);
+        if(pc.view.w!=0.) live=in_view(xyz,material,delta);
+        if(live && pc.view.w>0. && (material==2u || material==3u))
+            live=!covered(p,xyz);
     }
     if(live) slot=atomicAdd(n,1u);
     barrier();
