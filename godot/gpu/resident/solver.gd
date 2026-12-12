@@ -356,7 +356,7 @@ class DeviceWork extends RefCounted:
 	func contact_push(phase: int, field: Vector3, pull: bool, radius := 2.4, strength := 1.0) -> PackedByteArray:
 		var bytes := PackedInt32Array([shape.x,shape.y,shape.z,phase]).to_byte_array()
 		bytes.append_array(PackedFloat32Array([field.x,field.y,field.z,strength if pull else 0.0,pitch,DT,radius]).to_byte_array())
-		bytes.append_array(PackedInt32Array([sand_prefix,groups,int(schedule_contacts),CONTACT_WORKERS,0]).to_byte_array())
+		bytes.append_array(PackedInt32Array([sand_prefix,groups,int(schedule_contacts),0,0]).to_byte_array())
 		return bytes
 
 	func pack(list: int) -> void:
@@ -415,7 +415,6 @@ class DeviceWork extends RefCounted:
 			var list := rd.compute_list_begin()
 			if schedule_contacts or contact_groups > 0:
 				bind_program(list,0)
-				var solve_groups := mini(groups,CONTACT_WORKERS) if schedule_contacts else contact_groups
 				if schedule_contacts:
 					constants.encode_s32(12,9)
 					dispatch(list,constants,1)
@@ -423,6 +422,9 @@ class DeviceWork extends RefCounted:
 				constants.encode_s32(12,0)
 				dispatch(list,constants,integration_workers if schedule_contacts else contact_groups)
 				for pass_index in 4:
+					# Later rounds revisit only groups with unspent crossings.
+					# Reduce idle workers while retaining the entire worklist.
+					var solve_groups := mini(groups,CONTACT_WORKERS >> pass_index) if schedule_contacts else contact_groups
 					constants.encode_s32(60,pass_index)
 					for phase in range(1,7):
 						constants.encode_s32(12,phase)

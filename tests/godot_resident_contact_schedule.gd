@@ -275,7 +275,52 @@ func check_slopes(capacity: int) -> void:
 	sim.shutdown()
 	sim.queue_free()
 
+func check_strided_rounds() -> void:
+	# One active ID per group. The last group holds just one ID, and the
+	# fourth round needs three trips through a 2,048-worker dispatch.
+	const GRID := Vector3i(24, 136, 68)
+	const GROUPS := 4097
+	const COUNT := (GROUPS - 1) * 128 + 1
+	const H := 0.025
+	var positions := PackedInt32Array()
+	var kinds := PackedInt32Array()
+	var speeds := PackedFloat32Array()
+	positions.resize(COUNT)
+	positions.fill(-1)
+	kinds.resize(COUNT)
+	speeds.resize(3 * COUNT)
+	for group in GROUPS:
+		var id := group * 128
+		var x := 4 if group % 2 == 0 else 17
+		positions[id] = x + GRID.x * (2 + group % 64 + GRID.z * (2 + 2 * (group / 64)))
+		kinds[id] = 1
+		speeds[3 * id] = 30.0 if x == 4 else -30.0
+	var sim := Solver.new()
+	root.add_child(sim)
+	var seed := {"positions": positions, "kinds": kinds, "velocities": speeds}
+	if sim.initialize(GRID, H, COUNT, seed):
+		sim.step(1, {}, Vector3.ZERO, false)
+		var stats := sim.debug_snapshot()
+		check(stats.contact_groups_used == GROUPS and stats.sand_mass == GROUPS,
+			"Strided contacts lost a group or changed mass")
+		var state := sim.export_state()
+		for group in GROUPS:
+			var id := group * 128
+			var direction := 1 if group % 2 == 0 else -1
+			# Ten cells of travel, two crossings per round. Both signs
+			# must leave exactly two cells of displacement for the next tick.
+			if state.positions[id] != positions[id] + direction * 8 \
+					or not is_equal_approx(state.velocities[3 * id], speeds[3 * id]) \
+					or absf(state.travel[3 * id] - direction * 2 * H) > 0.000001:
+				check(false, "Contact group %d skipped or repeated work" % group)
+				break
+	else:
+		check(false, sim.last_error)
+	sim.shutdown()
+	sim.queue_free()
+
 func run() -> void:
+	check_strided_rounds()
 	check_slopes(16)
 	check_slopes(4096*128)
 	check_motion_handoff()

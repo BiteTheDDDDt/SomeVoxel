@@ -17,7 +17,7 @@ layout(push_constant,std430) uniform Params {
     vec4 field;  // local metres, pull enabled
     vec3 units;  // pitch, dt, pull radius
     uint sand_prefix;
-    ivec4 scheduling; // group capacity, use worklist, workers
+    ivec4 scheduling; // group capacity, use worklist, reserved, round
 } pc;
 
 #define GRID_SIZE pc.shape.xyz

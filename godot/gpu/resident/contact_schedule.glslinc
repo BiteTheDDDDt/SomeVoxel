@@ -73,7 +73,10 @@ void solve_scheduled(uint worker) {
     bool collect=parity==0u || round_index<3u;
     uint lane=gl_LocalInvocationIndex;
     uint count=solid_groups[count_index(round_index,axis)];
-    for(uint slot=worker;slot<count;slot+=uint(pc.scheduling.z)){
+    // Use the real dispatch width, including any padding in a 2D launch.
+    // The worker budget can change between rounds without stranding slots.
+    uint stride=gl_NumWorkGroups.x*gl_NumWorkGroups.y;
+    for(uint slot=worker;slot<count;slot+=stride){
         uint group=solid_groups[list_index(slot,round_index,axis)];
         int grain=int(group*128u+lane);
         if(collect){

@@ -95,7 +95,11 @@ crossing can leave its velocity and residual buffers untouched. A new gap
 can start a slide immediately, in the same order as the scalar slope test.
 When two particles meet head-on, an immutable direction mask gives the positive
 mover sole responsibility for the impulse. The four rounds preserve the dense
-solver's parity order. The GPU stores velocity and remaining displacement in
+solver's parity order. The first round launches up to 16,384 workgroups per
+face pass. Each successive round halves that limit as fewer particles have
+enough travel left to cross a cell. Workers stride through the entire list
+using the dispatched grid size, including when every group is still moving.
+The GPU stores velocity and remaining displacement in
 separate X, Y and Z planes. Each plane spans the full ID capacity so newly
 created particles keep the same addresses as the pool fills. Seeds, particle
 probes and exported states keep their original XYZ order per particle.
