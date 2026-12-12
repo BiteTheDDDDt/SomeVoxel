@@ -46,17 +46,42 @@ func motion_pages() -> RID:
 static func has_source(seed: Dictionary, sources: Array, unknown: bool) -> bool:
 	var counts: Dictionary = seed.get("counts", {})
 	var ranges: Dictionary = seed.get("kind_ranges", {})
-	if not counts.is_empty() or not ranges.is_empty():
-		for k in sources:
-			if int(counts.get(k, 0)) > 0 or ranges.has(k): return true
-		return false
+	# A hint can confirm a source but missing entries cannot rule one out.
+	for k in sources:
+		if int(counts.get(k, 0)) > 0 or ranges.has(k): return true
 	var kinds: PackedInt32Array = seed.get("kinds", PackedInt32Array())
 	for k in sources:
 		if kinds.has(k): return true
 	var boxes: PackedInt32Array = seed.get("boxes", PackedInt32Array())
 	for i in range(6, boxes.size(), 8):
 		if boxes[i] in sources: return true
-	return unknown and kinds.is_empty() and boxes.is_empty()
+	return unknown and kinds.is_empty() and boxes.is_empty() and counts.is_empty() and ranges.is_empty()
+
+# When a seed opts into page filtering, derive its actual material bounds.
+# Partial hints could otherwise skip wetting or omit support storage even
+# after the CPU has correctly detected water, sand or ice.
+static func material_ranges(seed: Dictionary) -> Dictionary:
+	var supplied: Dictionary = seed.get("kind_ranges", {})
+	if supplied.is_empty(): return supplied
+	var boxes: PackedInt32Array = seed.get("boxes", PackedInt32Array())
+	var kinds: PackedInt32Array = seed.get("kinds", PackedInt32Array())
+	var ranges := {}
+	if not boxes.is_empty():
+		# Validated boxes cover all initialized IDs in increasing order.
+		for i in range(0, boxes.size(), 8):
+			var k := boxes[i+6]
+			var first := boxes[i+7]
+			var volume := (boxes[i+3]-boxes[i])*(boxes[i+4]-boxes[i+1])*(boxes[i+5]-boxes[i+2])
+			var span: Vector2i = ranges.get(k,Vector2i(first,first))
+			ranges[k] = Vector2i(span.x,first+volume)
+	elif not kinds.is_empty():
+		for k in range(1,21):
+			var first := kinds.find(k)
+			if first >= 0: ranges[k] = Vector2i(first,kinds.rfind(k)+1)
+	else:
+		# Standalone callers may provide only opaque GPU buffers.
+		return supplied
+	return ranges
 
 static func has_sand_source(seed: Dictionary) -> bool:
 	# Mud can dry and authored grains can split into fine sand. A caller
@@ -99,7 +124,7 @@ func prepare(rd: RenderingDevice, shared: Array[RID], dims: Vector3i, pitch: flo
 	use_schedule = page_count >= 384 and page_count <= limits
 	var pages := PackedInt32Array()
 	pages.resize(page_count * 2)
-	var ranges: Dictionary = seed.get("kind_ranges", {})
+	var ranges := material_ranges(seed)
 	if ranges.is_empty():
 		for i in page_count: pages[2*i]=(1<<21)-1
 	else:

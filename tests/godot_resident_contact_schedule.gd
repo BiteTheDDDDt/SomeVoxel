@@ -229,7 +229,55 @@ func check_motion_handoff() -> void:
 		sim.shutdown()
 		sim.queue_free()
 
+func check_slopes(capacity: int) -> void:
+	# Exercise every combination of open sides on a supported sand grain.
+	# Block some paths at head height, others only at the lower neighbour.
+	var plane := SHAPE.x * SHAPE.z
+	var side := PackedInt32Array([1,SHAPE.x,-1,-SHAPE.x])
+	var dirs := [Vector3.RIGHT,Vector3.BACK,Vector3.LEFT,Vector3.FORWARD]
+	var cells := PackedInt32Array()
+	cells.resize(plane*SHAPE.y)
+	var positions := PackedInt32Array()
+	var kinds := PackedInt32Array()
+	var speeds := PackedFloat32Array()
+	var expected := PackedVector3Array()
+	for mask in 16:
+		var p := 3+6*(mask%4)+SHAPE.x*(3+6*(mask/4))+2*plane
+		positions.append(p)
+		kinds.append(1)
+		speeds.append_array(PackedFloat32Array([0.0,-0.12 if mask==0 else 0.0,0.0]))
+		cells[p-plane]=-3
+		for i in 4:
+			if (mask & (1<<i))==0:
+				cells[p+side[i]-(plane if i%2==0 else 0)]=-3
+		# Independent scalar reference for the original four-way tie break.
+		var key := ((p^(p>>16))*0x7feb352d)&0xffffffff
+		key = ((key^(key>>15))*0x846ca68b)&0xffffffff
+		var start := (key^(key>>16))&3
+		var velocity := Vector3.ZERO
+		for turn in 4:
+			var axis := (start+turn)%4
+			if (mask & (1<<axis))!=0:
+				velocity=dirs[axis]*(1.55*13.0/120.0)
+				break
+		expected.append(velocity)
+	var sim := Solver.new()
+	root.add_child(sim)
+	if sim.initialize(SHAPE,PITCH,capacity,{"positions":positions,"kinds":kinds,"velocities":speeds,"static_cells":cells}):
+		sim.step(1,{},Vector3.ZERO,false)
+		var state := sim.export_state()
+		check(state.positions==positions,"A supported grain crossed a cell on its first tick")
+		for i in 16:
+			var v := Vector3(state.velocities[3*i],state.velocities[3*i+1],state.velocities[3*i+2])
+			check(v.is_equal_approx(expected[i]),"Slope mask %d produced %s, expected %s" % [i,v,expected[i]])
+	else:
+		check(false,sim.last_error)
+	sim.shutdown()
+	sim.queue_free()
+
 func run() -> void:
+	check_slopes(16)
+	check_slopes(4096*128)
 	check_motion_handoff()
 	var dense := fixture(3)
 	var scheduled := fixture(4096 * 128 + 1)

@@ -214,15 +214,25 @@ class DeviceWork extends RefCounted:
 		# additional groups. An initially empty interval must still dispatch.
 		integration_workers = mini(groups,maxi(CONTACT_WORKERS,span.y-span.x))
 		var inventory_words := PackedInt32Array()
-		# Append motion stride and the persistent group span after the public inventory.
+		# The private tail holds motion stride, the group span, and the
+		# authored and currently usable sand cutoffs for the draw pass.
 		# Legacy interleaved buffers can also have a capacity at word 28.
-		inventory_words.resize(Readback.INVENTORY_WORDS+3)
+		inventory_words.resize(Readback.INVENTORY_WORDS+5)
 		inventory_words[0] = initialized
 		inventory_words[28] = maximum
 		inventory_words[29] = shell.z
 		inventory_words[32] = maximum
 		inventory_words[33] = span.x
 		inventory_words[34] = span.y
+		# A sorted sand/water/stone seed can derive material from the ID
+		# until its live inventory changes or damage invalidates the shell.
+		inventory_words[35] = sand_prefix
+		var last_material := 1
+		for i in range(6,boxes.size(),8):
+			if boxes[i]<last_material or boxes[i]>3:
+				inventory_words[35] = -1
+				break
+			last_material=boxes[i]
 		shared.append(allocate(inventory_words.size()*4,inventory_words.to_byte_array()))
 		shared.append(allocate(maximum*4))
 		shared.append(allocate(maximum*4,kinds.to_byte_array()))

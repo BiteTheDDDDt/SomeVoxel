@@ -7,6 +7,7 @@ const PITCH := 0.04
 const STONES := 24*24*24
 const CORE := 22*22*22
 var failed := false
+var prefix := -1
 
 func _initialize() -> void:
 	run.call_deferred()
@@ -53,6 +54,7 @@ func fixture(side: int) -> void:
 		check(false,sim.last_error+reference.last_error)
 	else:
 		check(sim.debug_snapshot().stone_interior_skipped == CORE+extra_core, "The original cube interior is missing")
+		check(draw_prefix(sim)==-1,"A sand suffix was mistaken for a sorted draw range")
 		var first := advance(sim,reference,1)
 		if side > 0:
 			# Losing 16^3 interior IDs fills the 4096-slot reserve. Losing
@@ -84,7 +86,45 @@ func fixture(side: int) -> void:
 		world.shutdown()
 		world.queue_free()
 
+func draw_prefix(sim: Solver) -> int:
+	RenderingServer.call_on_render_thread(func() -> void:
+		var work := sim._work
+		prefix = work.rd.buffer_get_data(work.shared[4],36*4,4).decode_s32(0))
+	RenderingServer.force_sync()
+	return prefix
+
+func sorted_boxes(floating: bool) -> void:
+	var y := 7 if floating else 2
+	var boxes := PackedInt32Array([2,2,2,3,3,3,1,0, 4,2,4,5,3,5,2,1, 6,y,6,30,y+24,30,3,2])
+	var seed := {"boxes":boxes,"id_count":STONES+2,"floor_layers":2,"editable_floor":true}
+	var sim := Solver.new()
+	root.add_child(sim)
+	if not sim.initialize(SHAPE,PITCH,CAPACITY,seed):
+		check(false,sim.last_error)
+	else:
+		check(draw_prefix(sim)==1,"Sorted draw range was ignored")
+		sim.step(1,{},Vector3.ZERO,false)
+		if floating:
+			check(draw_prefix(sim)==-1,"Detached stone kept a stale draw range")
+		else:
+			check(draw_prefix(sim)==1,"Supported stone lost the sorted draw range")
+			var cold := {"spell":2,"cast_active":true,"field_point":Vector3(4.5,2.5,4.5)*PITCH,
+					"field_radius":.07,"heat_delta":-90.0}
+			sim.step(1,cold,Vector3.ZERO,false)
+			check(sim.debug_snapshot().ice==1 and draw_prefix(sim)==-1,"Frozen water kept a stale draw range")
+			cold.heat_delta=84.0
+			sim.step(1,cold,Vector3.ZERO,false)
+			check(sim.debug_snapshot().water==1 and draw_prefix(sim)==1,"Thawed water lost the sorted draw range")
+			var hit := {"action":"impact","action_id":1,"point":Vector3(13.5,25.5,13.5)*PITCH,
+					"direction":Vector3.UP,"radius":PITCH*1.35,"strength":1.0}
+			sim.step(1,hit,Vector3.ZERO,false)
+			check(sim.debug_snapshot().fractured>0 and draw_prefix(sim)==-1,"Fracture kept a stale draw range")
+	sim.shutdown()
+	sim.queue_free()
+
 func run() -> void:
+	sorted_boxes(false)
+	sorted_boxes(true)
 	for side in [0,18,19]:
 		fixture(side)
 	quit(int(failed))

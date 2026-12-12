@@ -47,8 +47,10 @@ void integrate_group(int id,uint group) {
     if(lane<12u)lanes[lane]=0u;
     if(lane==0u)moving_axes=0u;
     barrier();
-    if(id<int(meta[0]) && granular(kind[id]) && pos[id]>=0){
-        uint mask=integrate(id,pos[id]);
+    if(id<int(meta[0])){
+        uint material=uint(id)<pc.sand_prefix && meta[1]==pc.sand_prefix ? 1u : kind[id];
+        uint mask=0u;
+        if(granular(material) && pos[id]>=0)mask=integrate(id,pos[id],material==1u);
         if(mask!=0u)atomicOr(moving_axes,mask&7u);
         for(uint axis=0u;axis<3u;axis++)
             if((mask&(8u<<axis))!=0u)atomicOr(lanes[axis*4u+lane/32u],1u<<(lane%32u));

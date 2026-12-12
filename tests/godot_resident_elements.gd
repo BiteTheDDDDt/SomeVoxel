@@ -388,15 +388,19 @@ func ordinary_motion() -> void:
 func wetting_sources() -> void:
 	check(not ElementRules.has_sand_source({"kinds":PackedInt32Array([2,2])}), "Pure water should skip wetting")
 	check(ElementRules.has_sand_source({"counts":{18:1,2:1}}), "Split gravel must remain eligible for wetting")
-	fresh()
-	box(Vector3i(12,1,12),Vector3i.ONE,1)
-	box(Vector3i(12,1,13),Vector3i.ONE,2)
-	if not upload(false,PackedFloat32Array(),{"kinds":kinds.duplicate()}): return
-	advance(60)
-	check(meta[16]==0, "Wetting needs six chemistry samples")
-	advance(12)
-	check(meta[16]==1 and meta[1]==0 and meta[2]==0, "Raw sand and water must form mud without counts")
-	audit()
+	# Test both ordinary and scheduled wetting. A partial hint can hide a
+	# source from the CPU, the page scheduler or the wet-tile prepass.
+	for hints in [{}, {"counts":{2:1}}, {"kind_ranges":{1:Vector2i(0,1)}}, {"kind_ranges":{2:Vector2i(1,2)}}]:
+		fresh()
+		box(Vector3i(12,1,12),Vector3i.ONE,1)
+		box(Vector3i(12,1,13),Vector3i.ONE,2)
+		var seed := {"kinds":kinds.duplicate()}.merged(hints)
+		if not upload(false,PackedFloat32Array(),seed): return
+		advance(60)
+		check(meta[16]==0, "Wetting needs six chemistry samples")
+		advance(12)
+		check(meta[16]==1 and meta[1]==0 and meta[2]==0, "Raw sand and water must form mud with incomplete metadata %s" % [hints])
+		audit()
 
 	fresh()
 	box(Vector3i(12,1,12),Vector3i.ONE,1)

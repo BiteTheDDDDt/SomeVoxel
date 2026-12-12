@@ -45,7 +45,11 @@ func melted_water() -> void:
 	# Melting happens after flow, so gravity must pick it up next tick.
 	var cell := 4+12*(4+12*4)
 	var box := {"boxes":PackedInt32Array([4,4,4,5,5,5,5,0]), "id_count":1}
-	for seed in [box, box.merged({"counts":{5:1}}), box.merged({"kind_ranges":{5:Vector2i(0,1)}}),
+	# A second, unrelated stone is the only material listed by the hints.
+	# Water from the unlisted ice must expand the empty water interval.
+	var partial := {"boxes":PackedInt32Array([4,4,4,5,5,5,5,0, 9,1,9,10,2,10,3,1]),"id_count":2}
+	for seed in [partial.merged({"counts":{3:1}}), partial.merged({"kind_ranges":{3:Vector2i(1,2)}}),
+			box, box.merged({"counts":{5:1}}), box.merged({"kind_ranges":{5:Vector2i(0,1)}}),
 			{"positions":PackedInt32Array([cell]),"kinds":PackedInt32Array([5])}]:
 		var sim := Solver.new()
 		root.add_child(sim)

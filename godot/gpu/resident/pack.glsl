@@ -45,8 +45,8 @@ bool original_stone(int p) {
     return raw>int(stone_first) && raw<=int(stone_end) && kind[raw-1]==3u;
 }
 bool stone_core(int p,ivec3 q) {
-    if(any(equal(q,ivec3(0))) || any(equal(q,pc.shape.xyz-1)))return false;
-    int x=pc.shape.x, layer=x*pc.shape.z;
+    if(any(equal(q,ivec3(0))) || any(equal(q,GRID_SIZE-1)))return false;
+    int x=GRID_SIZE.x, layer=x*GRID_SIZE.z;
     return original_stone(p+1) && original_stone(p-1) &&
            original_stone(p+x) && original_stone(p-x) &&
            original_stone(p+layer) && original_stone(p-layer);
@@ -69,8 +69,8 @@ int page_value(int key,int offset){
     return number==0?0:cell[cell[4]+(number-1)*512+offset];
 }
 bool exposed(int p,ivec3 q) {
-    int nx=pc.shape.x,nz=pc.shape.z,layer=nx*nz;
-    if (any(equal(q,ivec3(0))) || any(equal(q,pc.shape.xyz-1))) return true;
+    int nx=GRID_SIZE.x,nz=GRID_SIZE.z,layer=nx*nz;
+    if (any(equal(q,ivec3(0))) || any(equal(q,GRID_SIZE-1))) return true;
     if (paged_storage() && p-layer>=abs(cell[2])) {
         // Decode the directory once. For interior cells all six neighbours
         // share the same page. Only boundary lanes need adjacent pages.
@@ -93,17 +93,24 @@ bool exposed(int p,ivec3 q) {
 }
 // Only water and intact stone use matching, opaque grid-aligned
 // unit cubes here. Fine sand leaves gaps. Never use it as an occluder.
+const uint UNSORTED=0xffffffffu;
+uint sand_end;
 bool filled(ivec3 q,int p) {
     int raw=read_cell(q,p);
+    if(sand_end!=UNSORTED)return raw>int(sand_end);
     if(raw<=0)return false;
     uint k=kind[raw-1];
     return k==2u || k==3u;
 }
 uint covered_faces(int p,ivec3 q,ivec3 dir) {
-    int x=pc.shape.x,layer=x*pc.shape.z;
+    int x=GRID_SIZE.x,layer=x*GRID_SIZE.z;
     return (filled(q+ivec3(dir.x,0,0),p+dir.x)?1u:0u) |
            (filled(q+ivec3(0,dir.y,0),p+dir.y*layer)?2u:0u) |
            (filled(q+ivec3(0,0,dir.z),p+dir.z*x)?4u:0u);
+}
+ivec3 unpack_index(int index) {
+    uint p=uint(index), row=p/uint(GRID_SIZE.x);
+    return ivec3(p%uint(GRID_SIZE.x),row/uint(GRID_SIZE.z),row%uint(GRID_SIZE.z));
 }
 void main() {
     uint id=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*gl_WorkGroupSize.x, lane=gl_LocalInvocationIndex;
@@ -119,6 +126,14 @@ void main() {
             bool changed=events[15]!=last_fracture || support[2]!=last_detach;
             last_fracture=events[15]; last_detach=support[2];
             if(changed)meta[29]=0u;
+            // Material IDs remain grouped only while the original sand
+            // and water counts are intact. Any extra ID or detached
+            // stone disables this path before the draw.
+            if(meta.length()>36) {
+                bool sorted=stone_end!=0u && meta[35]==meta[1] && meta[1]+meta[2]==stone_first &&
+                            stone_end==meta[0] && events[15]==0u && support[2]==0u;
+                meta[36]=sorted?meta[1]:UNSORTED;
+            }
             rebuild=uint(!changed && stone_end!=0u && meta[29]==0u);
             if(rebuild!=0u)stone_limit=stone_first;
         }
@@ -159,10 +174,11 @@ void main() {
     bool live=false; int p=-1; uint material=0u, slot=0u;
     uint entry=0xffffffffu;
     ivec3 xyz=ivec3(0);
+    sand_end=meta.length()>36?meta[36]:UNSORTED;
     if(id<count) {
-        p=pos[id]; material=kind[id];
-        int row=p/pc.shape.x;
-        xyz=ivec3(p%pc.shape.x,row/pc.shape.z,row%pc.shape.z);
+        p=pos[id];
+        material=sand_end==UNSORTED?kind[id]:(id<sand_end?1u:(id<stone_first?2u:3u));
+        xyz=unpack_index(p);
         // This dispatch still draws the entire world. Build the next list
         // before any exposure, camera or interpolation test.
         if(rebuild!=0u && id>=stone_first && id<stone_end) {
@@ -178,12 +194,13 @@ void main() {
     if(live) {
         int old=previous[id];
         // Teleports span a single frame without interpolation.
-        int prior=max(old,0), oldrow=prior/pc.shape.x;
-        delta=ivec3(prior%pc.shape.x,oldrow/pc.shape.z,oldrow%pc.shape.z)-xyz;
-        if(old<0 || any(greaterThan(abs(delta),ivec3(63))))delta=ivec3(0);
+        if(old!=p && old>=0) {
+            delta=unpack_index(old)-xyz;
+            if(any(greaterThan(abs(delta),ivec3(63))))delta=ivec3(0);
+        }
         if(pc.view.w!=0.) live=in_view(xyz,material,delta);
         if(live && pc.view.w>=0. && (material==2u || material==3u) &&
-           all(greaterThan(xyz,ivec3(0))) && all(lessThan(xyz,pc.shape.xyz-1))) {
+           all(greaterThan(xyz,ivec3(0))) && all(lessThan(xyz,GRID_SIZE-1))) {
             uint mask=7u;
             vec3 center=vec3(xyz)+.5;
             if(pc.view.w==0.) {
@@ -228,7 +245,7 @@ void main() {
         // X:11, Z:11, Y:10 avoids integer division in every vertex.
         // Unusually shaped grids use their full linear world index.
         uint a=uint(p);
-        if (pc.shape.x<=2048 && pc.shape.z<=2048 && pc.shape.y<=1024)
+        if (GRID_SIZE.x<=2048 && GRID_SIZE.z<=2048 && GRID_SIZE.y<=1024)
             a=uint(xyz.x) | (uint(xyz.z)<<11u) | (uint(xyz.y)<<22u);
         uint b=material | (shade_key(id)<<6u);
         uint index;

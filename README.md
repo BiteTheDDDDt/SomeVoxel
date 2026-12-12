@@ -89,6 +89,10 @@ count covers the entire prefix. Complete groups of 128 inside that prefix
 also skip the per-grain material read. Remaining groups test displacement
 before looking up the material. Wetting or packing reduces the count and
 restores ordinary material lookups. Debris always uses its current material.
+Integration checks support and all four slide directions every tick. On a
+level surface, a still grain with no vertical residual and no pending cell
+crossing can leave its velocity and residual buffers untouched. A new gap
+can start a slide immediately, in the same order as the scalar slope test.
 When two particles meet head-on, an immutable direction mask gives the positive
 mover sole responsibility for the impulse. The four rounds preserve the dense
 solver's parity order. The GPU stores velocity and remaining displacement in
@@ -129,8 +133,10 @@ one frozen grain disqualifies the page from this shortcut.
 Sand can absorb water even when the seed omits material counts or water first
 appears through condensation. Mud formed in an ordinary sand bed continues
 moving without a prior water cast.
-When counts are omitted, the solver checks material ranges, particle kinds
-or box materials at startup. Water from melted ice then participates in
+Counts and ID ranges may describe only part of a seed. The solver checks
+the supplied particle kinds or boxes for additional materials at startup.
+When filtering by page, it derives the bounds from these records if available.
+Water from melted ice then participates in
 gravity and pressure even in a world that started with no liquid.
 
 On each pressure check, the GPU builds vertical water runs in segments of
@@ -158,6 +164,12 @@ from the original range can be omitted. The list reserves up to 1 MiB for
 debris and newly exposed surfaces. Overflow keeps the full scan. The counter
 `stone_interior_skipped` reports the number of IDs eligible to skip on the
 next pack. Physics always retains every cell.
+
+When box IDs are ordered by fine sand, water and stone, the GPU can use
+the sand and stone boundaries to classify particles and opaque neighbours.
+Each draw checks the live counts and the original stone range. Freezing,
+wetting, compaction, new particles, fractures or lost support invalidate
+that shortcut before drawing the affected frame.
 
 The editable floor uses the box mesh's hardware depth while it is intact.
 The first excavation switches the whole slab to per-pixel voxel traversal

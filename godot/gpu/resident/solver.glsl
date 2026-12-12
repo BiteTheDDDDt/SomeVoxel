@@ -52,16 +52,12 @@ ivec3 xyz(int p) {
     int row = p/pc.shape.x;
     return ivec3(p%pc.shape.x,row/pc.shape.z,row%pc.shape.z);
 }
-int occupant(ivec3 q) {
-    if (any(lessThan(q,ivec3(0))) || any(greaterThanEqual(q,pc.shape.xyz))) return -3;
-    return read_cell(q,q.x+pc.shape.x*(q.z+pc.shape.z*q.y));
-}
 uint hash_cell(uint k) {
     k ^= k>>16; k *= 0x7feb352du; k ^= k>>15; k *= 0x846ca68bu;
     return k^(k>>16);
 }
 // Bits 0..2 identify axes with a crossing, bits 3..5 its positive directions.
-uint integrate(int id, int p) {
+uint integrate(int id, int p, bool fine) {
     float h=pc.units.x, dt=pc.units.y;
     previous[id]=p;
     ivec3 loc=xyz(p);
@@ -69,7 +65,7 @@ uint integrate(int id, int p) {
     vec3 d=get_travel(id);
     vec3 offset=pc.field.xyz-(vec3(loc)+0.5)*h-d;
     float distance2=dot(offset,offset), radius2=pc.units.z*pc.units.z;
-    bool pulled=pc.field.w>0.0 && kind[id]==1u && distance2<radius2;
+    bool pulled=pc.field.w>0.0 && fine && distance2<radius2;
     vec3 a=vec3(0,-13,0);
     if (pulled) {
         float response=clamp((1.0-distance2/radius2)*2.8,0.0,1.0);
@@ -77,8 +73,12 @@ uint integrate(int id, int p) {
     }
     if (v.y<=0 && a.y<=0) {
         ivec3 below=loc-ivec3(0,1,0);
-        int support=occupant(below);
-        bool peer=support>0 && peer_grain(support);
+        int plane=pc.shape.x*pc.shape.z;
+        int support=loc.y>0 ? read_cell(below,p-plane) : -3;
+        // Test the incoming state before zeroing the supported Y axis.
+        // Keep checking the floor and slope every tick, even at rest.
+        bool resting=all(equal(v,vec3(0.))) && d.y==0. && all(lessThan(abs(d.xz),vec2(h)));
+        bool peer=(pulled || v.y< -0.3) && support>0 && peer_grain(support);
         if (support!=0 && !(pulled && peer)) {
             bool impact=peer && v.y< -0.3;
             d.y=impact ? -h : 0;
@@ -86,15 +86,29 @@ uint integrate(int id, int p) {
             a.y=0;
             if (!pulled) {
                 const ivec3 dirs[4]=ivec3[4](ivec3(1,0,0),ivec3(0,0,1),ivec3(-1,0,0),ivec3(0,0,-1));
-                uint start=hash_cell(uint(p))&3u;
+                // Only gaps open to a lower neighbour can start
+                // a slide. Preserve the original hash order for ties.
+                uint holes=0u;
+                if(loc.x+1<pc.shape.x && read_cell(loc+dirs[0],p+1)==0)holes|=1u;
+                if(loc.z+1<pc.shape.z && read_cell(loc+dirs[1],p+pc.shape.x)==0)holes|=2u;
+                if(loc.x>0 && read_cell(loc+dirs[2],p-1)==0)holes|=4u;
+                if(loc.z>0 && read_cell(loc+dirs[3],p-pc.shape.x)==0)holes|=8u;
                 bool slope=false;
-                for (uint i=0u;i<4u;i++) {
-                    ivec3 dir=dirs[(start+i)&3u];
-                    if (occupant(loc+dir)==0 && occupant(below+dir)==0) {
-                        a+=vec3(dir)*(1.55*13.0); slope=true; break;
+                if(holes!=0u && loc.y>0){
+                    uint start=hash_cell(uint(p))&3u;
+                    uint choices=((holes|(holes<<4u))>>start)&15u;
+                    while(choices!=0u){
+                        ivec3 dir=dirs[(start+uint(findLSB(choices)))&3u];
+                        if (read_cell(below+dir,p-plane+dir.x+pc.shape.x*dir.z)==0) {
+                            a+=vec3(dir)*(1.55*13.0); slope=true; break;
+                        }
+                        choices&=choices-1u;
                     }
                 }
-                if (!slope) v.xz*=0.432341;
+                if (!slope) {
+                    if(resting)return 0u;
+                    v.xz*=0.432341;
+                }
             }
         }
     }
@@ -234,6 +248,6 @@ void main() {
     if (!granular(kind[id])) return;
     int p=pos[id];
     if(p<0) return;
-    if(pc.shape.w==0) integrate(id,p);
+    if(pc.shape.w==0) integrate(id,p,kind[id]==1u);
     else solve_face(id,p,pc.shape.w,0u);
 }
