@@ -107,16 +107,19 @@ func panel(shape:Vector2i,origin:Vector2,spacing:Vector2,min_x:float,taper:float
 ## grip = Coulomb coefficient, maximum brake deceleration, weight fraction,
 ## rolling resistance deceleration. Fractions sum to one. contact_brake
 ## optionally latches full braking on the first external contact.
+## Set 0 < lock_start < 1 to blend from rolling to locked sliding as
+## brake pressure rises from lock_start to 1. Both endpoints disable it.
 func roller(center:Vector3,radius:float,half_width:float,spring:Vector4,
-		limits:Vector4,grip:Vector4,contact_brake:=false) -> bool:
+		limits:Vector4,grip:Vector4,contact_brake:=false,lock_start:=1.) -> bool:
 	if _supports>=MAX_SUPPORTS or not center.is_finite(): return false
 	if not is_finite(radius) or not is_finite(half_width) or minf(radius,half_width)<=0.: return false
+	if not is_finite(lock_start) or lock_start<0. or lock_start>1.: return false
 	for v in [spring,limits,grip]:
 		if not v.is_finite() or v[v.min_axis_index()]<0.: return false
 	if grip.z<=0. or _support_weight+grip.z>1.00001: return false
 	var k:=80+5*_supports
 	_store(k,Vector4(center.x,center.y,center.z,radius))
-	_store(k+1,Vector4(half_width,float(contact_brake),0.,0.))
+	_store(k+1,Vector4(half_width,float(contact_brake),lock_start,0.))
 	_store(k+2,spring)
 	_store(k+3,limits)
 	_store(k+4,grip)

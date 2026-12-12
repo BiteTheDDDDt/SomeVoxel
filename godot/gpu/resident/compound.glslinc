@@ -315,8 +315,20 @@ void compound_step() {
         vec3 demand=-across*(limits.z*dot(across,u))+along*(drive-resistance);
         float capacity=grip.x*normal*road.w*(1.-.22*road.y)*(1.-.48*wet);
         vec3 friction=demand*min(1.,capacity/max(.001,length(demand)));
-        float slip=length(vec2(dot(across,u),(dot(along,demand-friction))*.1));
         vec3 flow=u-up*dot(up,u);
+        float lock_start=cfg[k+1].z;
+        if(lock_start>0. && lock_start<1. && pressure>lock_start) {
+            // A locked roller slides against the ground in any direction.
+            // Bound its impulse by the effective mass at this contact so
+            // even the last low-speed step cannot drive the slip backwards.
+            float speed=length(flow);
+            vec3 direction=flow/max(.000001,speed);
+            vec3 arm=rotate3(conj(q),cross(contact,direction));
+            float stop=speed/(DT*(1.+dot(arm,arm/cfg[4].xyz)));
+            vec3 sliding=-direction*min(.70*capacity,stop);
+            friction=mix(friction,sliding,smoothstep(lock_start,1.,pressure));
+        }
+        float slip=length(vec2(dot(across,u),(dot(along,demand-friction))*.1));
         vec3 drag=sampled?vec3(0.):-flow*wet*min(.95,.022*length(flow));
         rig[100+i]=vec4(grip.z*m*normal,slip,road.z,sink);
         vec3 f=grip.z*m*DT*(friction+up*normal+drag);

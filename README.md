@@ -245,10 +245,15 @@ go into a generated addon directory. The sources and tests require no
 application checkout. On Windows, `tests/verify-resident.ps1 -Module Structure`
 builds a blank Godot project and exercises the standalone module on Vulkan.
 
-Games own controller state, input bindings and action selection. A roller
-takes an optional final `contact_brake` flag, off by default. If enabled
-it applies the configured brake on first contact. For controlled motion
-pass `structure.step(steps, publish, controls, force, torque, strikes)`.
+Games own controller state, input bindings and action selection.
+`Compound.roller(..., contact_brake=false, lock_start=1.0)` can latch
+full braking on first contact via `contact_brake`. Set `lock_start`
+strictly between 0 and 1 to blend from rolling traction at that brake
+pressure to sliding at full pressure. A locked roller opposes its ground
+velocity with up to 70% of the local traction limit. Both 0 and 1 disable
+locking.
+
+For controlled motion pass `structure.step(steps, publish, controls, force, torque, strikes)`.
 `controls` is a PackedVector3Array in roller order. Each entry is steering
 angle around +Y in radians, signed drive acceleration in m/s² and brake
 fraction in [0,1]. World-space force (N) and torque about the centre of

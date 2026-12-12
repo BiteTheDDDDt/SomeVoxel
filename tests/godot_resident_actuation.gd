@@ -15,7 +15,7 @@ func check(ok:bool,reason:String) -> void:
 		failed=true
 		push_error(reason)
 
-func start(speed:=0.,height:=.4,obstacle:=false,contact_brake:=false) -> void:
+func start(speed:=0.,height:=.4,obstacle:=false,contact_brake:=false,lock_start:=1.) -> void:
 	var solid:=Assembly.new()
 	var rig:=Compound.new()
 	check(rig.initialize(Vector3(0.,height,0.),Vector3.RIGHT*speed,Quaternion.IDENTITY,1000.,
@@ -25,7 +25,7 @@ func start(speed:=0.,height:=.4,obstacle:=false,contact_brake:=false) -> void:
 	for x:float in [-1.,1.]:
 		for z:float in [-.70,.70]:
 			check(rig.roller(Vector3(x,.32,z),.32,.11,Vector4(210.,24.,1200.,.1),
-				Vector4(.12,.14,34.,68.),Vector4(1.25,9.,.25,0.),contact_brake),"Support geometry")
+				Vector4(.12,.14,34.,68.),Vector4(1.25,9.,.25,0.),contact_brake,lock_start),"Support geometry")
 	check(solid.set_compound(rig),"Invalid assembly")
 	if obstacle: solid.add_voxel(Vector3(2.,.5,0.),.2,1.)
 	check(sim.initialize(solid),sim.last_error)
@@ -93,6 +93,30 @@ func contact() -> void:
 		"Contact brake ignored per-support configuration")
 	print("Post-contact vx=",free[8]," with brake=",braked[8])
 
+func brake_response(lock_start:float,pressure:float,speed:=8.) -> Vector2:
+	# Sample one step before weight transfer. All four rollers point
+	# across the velocity, so rolling traction must have a side force.
+	start(speed,.4,false,false,lock_start)
+	var controls:=PackedVector3Array()
+	for i in 4: controls.append(Vector3(.5,0.,pressure))
+	var state:=advance(1,controls)
+	return Vector2(state[8]-speed,state[10])*Structure.HZ
+
+func lock_rollers() -> void:
+	var rig:=Compound.new()
+	for threshold:float in [-.01,1.01,NAN]:
+		check(not rig.roller(Vector3.ZERO,.32,.11,Vector4.ONE,Vector4.ONE,Vector4.ONE,false,threshold),
+			"Invalid lock pressure")
+	var rolling:=brake_response(1.,.75)
+	check(rolling.y< -8. and rolling==brake_response(0.,.75),"Default or legacy roller locked")
+	var sliding:=brake_response(.5,1.)
+	check(sliding.distance_to(Vector2(-.70*1.25*9.81,0.))<.003,"Locked sliding force or direction")
+	var blended:=brake_response(.5,.75)
+	check(blended.distance_to(rolling.lerp(sliding,.5))<.003,"Brake pressure blend")
+	var slow:=brake_response(.5,1.,.003)
+	check(slow.x<0. and .003+slow.x/Structure.HZ>=0.,"Lock reversed a slow roller")
+	print("Roller acceleration rolling=",rolling," blended=",blended," sliding=",sliding)
+
 func planar_contacts() -> void:
 	const Contact=Structure.PlanarContact
 	const HALF:=Vector3(.8,.4,.55)
@@ -137,6 +161,7 @@ func run() -> void:
 	drive()
 	turn()
 	contact()
+	lock_rollers()
 	sim.shutdown()
 	print("resident actuation passed=",not failed)
 	quit(int(failed))
