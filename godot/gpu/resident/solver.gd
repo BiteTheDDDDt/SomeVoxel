@@ -14,7 +14,8 @@ const ELEMENTS = preload("elements.gd")
 const HYDRAULICS = preload("hydraulic_heads.gd")
 const STONE_SUPPORT = preload("stone_support.gd")
 const FloorSurface = preload("floor_surface.gd")
-const WIDTH := 2048
+const TEXTURE_SHIFT := 11
+const WIDTH := 1<<TEXTURE_SHIFT
 const BATCH := 32
 const DT := 1.0/120.0
 var latest_state: Dictionary = {}
@@ -617,15 +618,15 @@ func initialize(grid: Vector3i, pitch: float, count: int, seed: Dictionary) -> b
 		last_error="This demo needs a Vulkan, D3D12 or Metal RenderingDevice."
 		return false
 	grid_size=grid; cell_size=pitch; capacity=count; tick=0
-	_mesh=make_cube_batch()
 	_texture=Texture2DRD.new()
 	_material=ShaderMaterial.new()
 	_material.shader=PARTICLES
 	_material.set_shader_parameter("interpolation",1.0)
 	_material.set_shader_parameter("grid_size",grid)
 	_material.set_shader_parameter("cell_size",pitch)
-	_material.set_shader_parameter("texture_width",WIDTH)
+	_material.set_shader_parameter("texture_shift",TEXTURE_SHIFT)
 	_material.set_shader_parameter("batch_size",BATCH)
+	_mesh=make_cube_batch(_material)
 	_mesh.surface_set_material(0,_material)
 	_multimesh=RenderingServer.multimesh_create()
 	var batches := ceili(count/float(BATCH))+1
@@ -789,7 +790,7 @@ func _notification(what: int) -> void:
 func _exit_tree() -> void:
 	shutdown()
 
-func make_cube_batch() -> ArrayMesh:
+func make_cube_batch(surface: ShaderMaterial = null) -> ArrayMesh:
 	# Each quad can either belong to one of 32 cubes or draw an independent
 	# surface particle. Preserve BoxMesh's exact winding and diagonal on all
 	# three axes so switching between these paths changes no triangle.
@@ -804,7 +805,6 @@ func make_cube_batch() -> ArrayMesh:
 		if base_normals[i].dot(Vector3.ONE)>0.0:
 			positive[base_normals[i].max_axis_index()].append(i)
 	var corners := PackedVector3Array()
-	var faces := PackedVector3Array()
 	var codes := PackedInt32Array([0,0,0,0])
 	for side in 3:
 		var face: Array = positive[side]
@@ -817,24 +817,23 @@ func make_cube_batch() -> ArrayMesh:
 		for j in 4:
 			var p := base_vertices[order[j]]
 			corners.append(p)
-			faces.append(base_normals[order[j]])
 			var xyz := int(p.x>0.0) | (int(p.y>0.0)<<1) | (int(p.z>0.0)<<2)
 			codes[j] |= xyz<<(side*3)
 	var vertices := PackedVector3Array()
-	var normals := PackedVector3Array()
-	var coordinates := PackedVector2Array()
 	var indices := PackedInt32Array()
 	for slot in BATCH:
 		var first := vertices.size()
 		vertices.append_array(corners)
-		normals.append_array(faces)
 		for side in 3:
-			for j in 4: coordinates.append(Vector2(3*slot+side,codes[j]))
 			for i in [0,1,2,0,2,3]: indices.append(first+4*side+i)
 	var arrays := []
 	arrays.resize(Mesh.ARRAY_MAX)
-	arrays[Mesh.ARRAY_VERTEX]=vertices; arrays[Mesh.ARRAY_NORMAL]=normals
-	arrays[Mesh.ARRAY_TEX_UV2]=coordinates; arrays[Mesh.ARRAY_INDEX]=indices
+	arrays[Mesh.ARRAY_VERTEX]=vertices
+	arrays[Mesh.ARRAY_INDEX]=indices
+	# The shader decodes four consecutive vertices per face. Only their
+	# corner signs for independent quads need to be shared with it.
+	if surface:
+		surface.set_shader_parameter("corner_codes",Vector4i(codes[0],codes[1],codes[2],codes[3]))
 	var result := ArrayMesh.new()
 	result.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,arrays)
 	return result

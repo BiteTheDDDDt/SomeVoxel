@@ -22,6 +22,7 @@ layout(set=0,binding=12,std430) buffer Pages { uvec2 page[]; }; // kinds/heat, c
 layout(set=0,binding=13,std430) buffer Schedule { uint work[]; }; // count, two reserved words, then page indices
 // MOTION is consumed by the next motion pass. Spill and form release also set it.
 const uint HOT=1u<<24, NEAR_HEAT=1u<<25, MOTION=1u<<26;
+const uint UNLISTED=1u<<23, MATERIAL_MASK=HOT-1u, WATER_PAGE=1u<<31;
 layout(push_constant,std430) uniform Params {
     ivec4 dims_phase;
     ivec4 clock_flags; // tick, spell, command flags, capacity
@@ -525,11 +526,15 @@ uint phase_mask(int phase){
     if(phase==16)return 1u<<VINE;
     return structures;
 }
-void run_material(int id,int phase){
+void run_material(int id,int phase,bool water_only){
     if(uint(id)>=meta[0]||id>=pc.clock_flags.w)return;
     if(phase==9 || phase==20 || phase==18 || phase==19){density_swap(id,phase);return;}
     int index=pos[id];if(index<0)return;
-    uint k=kind[id];if(k==0u || k==6u || k>=18u)return;
+    uint k=water_only?WATER:kind[id];
+    // Seed ranges may omit a material. The one-time climate scan also
+    // vetoes the shortcut for pages that acquire water later.
+    if(phase==1 && k!=WATER && (page[id>>10].x&(1u<<k))==0u)include_bit(id,UNLISTED);
+    if(k==0u || k==6u || k>=18u)return;
     ivec3 p=xyz(index);
     if(phase==23){
         if(k==WATER)atomicExchange(work[wet_slot(p>>5)],uint(tick()));
@@ -563,7 +568,14 @@ void main(){
             // One invocation owns this page. The dispatch barrier separates
             // consumption from new motion marked during the integration.
             if(phase==110)page[id].x&=~MOTION;
-            uint i=atomicAdd(work[0],1u);work[3+i]=uint(id);
+            // Motion consumes the list before any material can change.
+            // A pure water page needs no per-ID material loads. A missing
+            // donor has a negative position, and any conversion adds its
+            // new material to the conservative mask. The upper flag fits
+            // because a page spans 1024 IDs.
+            uint entry=uint(id);
+            if(phase==110 && (page[id].x&MATERIAL_MASK)==(1u<<WATER))entry|=WATER_PAGE;
+            uint i=atomicAdd(work[0],1u);work[3+i]=entry;
         }
         return;
     }
@@ -573,7 +585,8 @@ void main(){
         // producer and consumer use the same COMPUTE_SHADER memory barrier.
         uint local_id=gl_WorkGroupID.y*128u+gl_LocalInvocationIndex;
         for(uint slot=gl_WorkGroupID.x;slot<work[0];slot+=gl_NumWorkGroups.x){
-            run_material(int(work[3+slot]*1024u+local_id),-phase);
+            uint entry=work[3+slot];
+            run_material(int((entry&~WATER_PAGE)*1024u+local_id),-phase,(entry&WATER_PAGE)!=0u);
         }
         // All lanes have finished their (possibly empty) list. Merge once
         // per workgroup, keeping the barriers outside divergent motion.
@@ -600,5 +613,5 @@ void main(){
         int raw=token(p);if(raw>0)field_heat(raw-1,p,kind[raw-1]);
         return;
     }
-    run_material(id,phase);
+    run_material(id,phase,false);
 }

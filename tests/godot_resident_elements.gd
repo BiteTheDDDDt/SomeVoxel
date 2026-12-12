@@ -439,6 +439,47 @@ func released_water() -> void:
 	forms.release()
 	audit()
 
+func water_page_conversion() -> void:
+	fresh()
+	var anchor := Vector3i(2,1,2)
+	box(anchor,Vector3i.ONE,2)
+	box(Vector3i(4,1,1),Vector3i(40,1,26),2)
+	if not upload(false): return
+	# The first complete page contains only water. The partial second
+	# page also admits future debris. Their order in the list is arbitrary.
+	advance(1,field(1,Vector3i(46,1,26),.1))
+	var list := rd.buffer_get_data(rules.buffers[6],0,20).to_int32_array()
+	check(list[0]==2 and mini(list[3],list[4])<0 and maxi(list[3],list[4])==1,
+			"Only a complete water page can omit material reads")
+	var cold := field(2,anchor,.1)
+	cold.heat_delta=-140.0
+	advance(1,cold)
+	var draw := field(1,Vector3i(2,10,2),1.2)
+	draw.field_strength=2.0
+	advance(15,draw)
+	list=rd.buffer_get_data(rules.buffers[6],0,20).to_int32_array()
+	check(list[0]==2 and mini(list[3],list[4])==0 and maxi(list[3],list[4])==1,
+			"Frozen water retained a stale motion shortcut")
+	check(meta[5]==1 and rd.buffer_get_data(shared[0],0,4).decode_s32(0)==ids[0],
+			"Water pull moved an anchored ice grain")
+	audit()
+
+func partial_material_ranges() -> void:
+	fresh()
+	box(Vector3i(8,1,8),Vector3i(31,3,11),2)
+	box(Vector3i(2,1,2),Vector3i.ONE,3)
+	# Only the water span was supplied. The last ID is stone.
+	var seed := {"counts":{2:1023,3:1},"id_count":1024,"kind_ranges":{2:Vector2i(0,1023)}}
+	if not upload(false,PackedFloat32Array(),seed): return
+	var draw := field(1,Vector3i(2,10,2),1.2)
+	draw.field_strength=2.0
+	advance(15,draw)
+	var list := rd.buffer_get_data(rules.buffers[6],0,16).to_int32_array()
+	check(list[0]==1 and list[3]==0,"Incomplete material ranges flagged a mixed page as pure water")
+	check(rd.buffer_get_data(shared[0],1023*4,4).decode_s32(0)==ids[1023],
+			"Water pull moved stone with an omitted material range")
+	audit()
+
 func field_move_totals() -> void:
 	fresh()
 	# Every ID moves into its own open cell, including the last partial page.
@@ -475,6 +516,8 @@ func _initialize() -> void:
 		wetting_sources()
 		wet_tile_edges()
 		released_water()
+		water_page_conversion()
+		partial_material_ranges()
 		field_move_totals()
 	for resource in shared: rd.free_rid(resource)
 	rd.free()

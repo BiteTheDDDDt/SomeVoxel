@@ -4,12 +4,18 @@ void move_id(int id,int to) {
     pos[id]=to;
     write_cell(to,id+1);
 }
-bool swap_with_target(int id,int to) {
-    if(!writable_cell(to))return false;
-    int old=pos[id], other=read_cell(to);
-    write_cell(old,other);
-    if(other>0) {previous[other-1]=to;pos[other-1]=old;}
-    move_id(id,to);
+// The caller has exclusive access to this pair and already looked up the
+// destination. Reserve a missing page before touching either particle.
+bool swap_with_target(int id,ivec3 p,int at,int to,int slot,int other) {
+    if(slot<0)slot=reserve_cell(to);
+    if(slot<0)return false;
+    int old=existing_slot(p,at);
+    if(old<0)return false;
+    cell[old]=other;
+    if(other>0){previous[other-1]=to;pos[other-1]=at;}
+    previous[id]=at;
+    pos[id]=to;
+    cell[slot]=id+1;
     return true;
 }
 

@@ -113,11 +113,19 @@ per row tracks changes. A row with two complete layers above and below it
 cannot move vertically during the two sweeps. Lateral flow still examines
 the outgoing edge and any neighbouring row that could have opened up.
 Active water fields and expanded water ID spans use full sweeps.
+When the water inventory matches the length of the entire water ID span,
+every ID in that span is water. A gap or a frozen droplet restores the
+per-ID material checks. Each exchange reuses the destination slot from
+the occupancy check and reserves a missing page before moving either ID.
 
 Releasing or breaking a shape marks the ID pages of its water droplets, including
 on ticks with no new input. The next integration consumes the pending page flags
 and marks pages again only if needed. Field movement totals are reduced per
-workgroup before updating the global counters.
+workgroup before updating the global counters. The motion list flags a
+1,024-ID page as water-only when its conservative material mask has only
+the water bit. The initial climate scan disqualifies pages with unlisted
+non-water grains. Conversions add the new material to the mask, so even
+one frozen grain disqualifies the page from this shortcut.
 Sand can absorb water even when the seed omits material counts or water first
 appears through condensation. Mud formed in an ordinary sand bed continues
 moving without a prior water cast.
@@ -169,7 +177,10 @@ one extra slot freed by an unallocated particle ID or a skipped stone
 interior. Once these slots run out the GPU keeps the cell in a batch of
 32 cubes, each with three faces oriented towards the viewer. Both formats
 share one indirect draw. The reported count still measures distinct cells.
-Water and stone vertices meet at exact grid corners.
+Water and stone vertices meet at exact grid corners. Four consecutive
+vertices form each quad. The vertex shader derives its slot and normal
+from the vertex index and packed face data. Four shared corner codes
+preserve the BoxMesh diagonals without per-vertex normal or UV2 arrays.
 Leave the camera unset for worlds shared between viewports. They use the
 three-face path, as do interpolated views. For a shared view the GPU can
 mark covered faces on both sides of each axis. The vertex shader hides

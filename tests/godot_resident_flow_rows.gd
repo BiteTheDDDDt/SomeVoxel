@@ -88,7 +88,38 @@ func sample(sim, tick: int, full: bool) -> Dictionary:
 	state["previous"] = previous
 	return state
 
+func check_phase_change() -> void:
+	# A nonzero water interval starts out full, then loses and regains
+	# the airborne droplet. No other water can fill the hole in its ID span.
+	var sim := Solver.new()
+	root.add_child(sim)
+	var boxes := PackedInt32Array([16,1,16,17,2,17,3,0, 3,29,3,4,30,4,2,1, 20,1,20,21,2,21,2,2])
+	if not sim.initialize(Vector3i(48,48,48),.04,256,{"boxes":boxes,"id_count":3,"floor_layers":1}):
+		check(false,sim.last_error)
+		sim.queue_free()
+		return
+	var cold := {"spell":2,"cast_active":true,"field_point":Vector3(3.5,28.5,3.5)*.04,
+		"field_radius":.07,"heat_delta":-90.0}
+	sim.step(1,cold,Vector3.ZERO,false)
+	var frozen := sim.export_state()
+	check(frozen.ice==1 and frozen.water==1 and frozen.kinds[1]==5,"Airborne droplet did not freeze")
+	sim.step(1,{},Vector3.ZERO,false)
+	var still := sim.export_state()
+	check(still.water_moves==frozen.water_moves and still.positions[1]==frozen.positions[1],
+		"Water sweeps moved ice after the interval stopped being pure")
+	cold.heat_delta=84.0
+	sim.step(1,cold,Vector3.ZERO,false)
+	var thawed := sim.export_state()
+	check(thawed.water==2 and thawed.ice==0 and thawed.kinds[1]==2,"Airborne droplet did not melt")
+	sim.step(1,{},Vector3.ZERO,false)
+	var dropped := sim.export_state()
+	check(dropped.water_moves>thawed.water_moves and dropped.positions[1]<thawed.positions[1],
+		"Thawed droplet failed to resume gravity")
+	sim.shutdown()
+	sim.queue_free()
+
 func run() -> void:
+	check_phase_change()
 	var local := Solver.new()
 	var full := Solver.new()
 	for sim in [local,full]:

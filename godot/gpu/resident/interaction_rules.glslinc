@@ -39,15 +39,18 @@ void advance_projectile() {
         for(int axis=0;axis<3;++axis) {
             if(abs(offset[axis])<.5*h())continue;
             int direction=offset[axis]>0.?1:-1;
-            ivec3 next=xyz(pos[root]);next[axis]+=direction;
-            int raw=inside(next)?read_cell(flat_cell(next)):-3;
+            int at=pos[root];
+            ivec3 p=xyz(at),next=p;next[axis]+=direction;
+            int dest=flat_cell(next);
+            int slot=inside(next)?existing_slot(next,dest):-3;
+            int raw=read_slot(slot);
             uint k=material(raw);
             if(raw<0 || (k>=3u && k!=11u && k!=13u)) {
                 s[CONTACTS]++;s[FLYING]=0;
-                if(inside(next) && (raw>0 || raw==-3))fracture(center(flat_cell(next)),.26,normalize(v)*2.4);
+                if(inside(next) && (raw>0 || raw==-3))fracture(center(dest),.26,normalize(v)*2.4);
                 unpack(v*.12);return;
             }
-            if(!swap_with_target(root,flat_cell(next))){
+            if(!swap_with_target(root,p,at,dest,slot,raw)){
                 previous[root]=start;
                 for(int a=0;a<3;++a)travel[motion_index(root,a)]=offset[a];
                 return;
@@ -63,7 +66,12 @@ bool flow_mobile(int id) {
 }
 void flow(int id,int phase) {
     if(id>=min(pc.clock_span.y,int(meta[0])))return;
-    if(kind[id]!=2u || pos[id]<0)return;
+    // The active ID interval contains all water, including melted or
+    // newly condensed droplets. A matching inventory proves purity.
+    int first=floatBitsToInt(pc.scale_dt.z);
+    uint count=uint(pc.clock_span.y-first);
+    bool pure=count==meta[2];
+    if((!pure && kind[id]!=2u) || pos[id]<0)return;
     int at=pos[id], plane=dims().x*dims().z;
     // A stationary ID already has the right interpolation origin. Only
     // check velocity and form membership for movers or a possible transfer.
@@ -72,29 +80,38 @@ void flow(int id,int phase) {
         if(!flow_mobile(id))return;
         previous[id]=at;
     }
-    int y=at/plane;
+    ivec3 p=xyz(at);
+    int y=p.y;
     if(phase==8 || phase==9) {
         int parity=(phase-8+(tick()&1))&1;
         int dy=(y&1)==parity?1:-1;
         if(y+dy<0 || y+dy>=dims().y)return;
-        int dest=at+dy*plane,raw=read_cell(dest);
-        if(dy<0 ? raw!=0 : (raw<=0 || kind[raw-1]!=1u || member(raw-1)))return;
+        int dest=at+dy*plane;
+        int slot=existing_slot(p+ivec3(0,dy,0),dest);
+        int raw=read_slot(slot);
+        if(dy<0){
+            if(raw!=0)return;
+        }else{
+            if(raw<=0 || (pure && uint(raw-1-first)<count))return;
+            if(kind[raw-1]!=1u || member(raw-1))return;
+        }
         if(!reset_origin && !flow_mobile(id))return;
-        if(swap_with_target(id,dest))atomicAdd(s[dy<0 ? WATER_MOVES : SWAPS],1);
+        if(swap_with_target(id,p,at,dest,slot,raw))atomicAdd(s[dy<0 ? WATER_MOVES : SWAPS],1);
         return;
     }
     if((y&1)!=(tick()&1))return;
-    ivec3 p=xyz(at);
     int group=(tick()/2)%8, axis=(group&1)==0?0:2;
     int parity=(group>>1)&1, dir=(group&4)==0?1:-1;
     if((p[axis]&1)!=parity)return;
     ivec3 next=p;next[axis]+=dir;if(!inside(next))return;
-    int dst=flat_cell(next);if(read_cell(next,dst)!=0 || !flow_mobile(id))return;
+    int dst=flat_cell(next),slot=existing_slot(next,dst);
+    if(read_slot(slot)!=0 || !flow_mobile(id))return;
     ivec3 below=p-ivec3(0,1,0), drop=next-ivec3(0,1,0),above=p+ivec3(0,1,0);
-    bool supported=!inside(below) || read_cell(flat_cell(below))!=0;
-    bool drain=inside(drop) && read_cell(flat_cell(drop))==0;
-    bool head=inside(above) && water(read_cell(flat_cell(above)));
-    if(supported && (drain || head) && swap_with_target(id,dst))atomicAdd(s[WATER_MOVES],1);
+    if(inside(below) && read_cell(below,at-plane)==0)return;
+    if((inside(drop) && read_cell(drop,dst-plane)==0) ||
+       (inside(above) && water(read_cell(above,at+plane)))) {
+        if(swap_with_target(id,p,at,dst,slot,0))atomicAdd(s[WATER_MOVES],1);
+    }
 }
 int trace(vec3 o,vec3 d,float extent,bool liquids,bool launch_ray,out vec3 point,out vec3 normal) {
     point=o;normal=vec3(0);

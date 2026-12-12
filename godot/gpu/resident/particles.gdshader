@@ -4,7 +4,8 @@ render_mode diffuse_burley, specular_schlick_ggx;
 uniform highp usampler2D cells : filter_nearest, repeat_disable;
 uniform ivec3 grid_size;
 uniform float cell_size;
-uniform int texture_width;
+uniform int texture_shift;
+uniform ivec4 corner_codes;
 uniform int batch_size;
 uniform float interpolation : hint_range(0,1) = 1.0;
 varying flat vec3 tint;
@@ -20,10 +21,10 @@ void vertex() {
     uvec4 header=texelFetch(cells,ivec2(0),0);
     int cube_batches=int(header.x|(header.y<<16u));
     bool single=INSTANCE_ID>=cube_batches;
-    int quad=int(round(UV2.x));
+    int quad=VERTEX_ID>>2;
     int slot=single ? int(header.z|(header.w<<16u))-((INSTANCE_ID-cube_batches)*batch_size*3+quad)
                     : 1+INSTANCE_ID*batch_size+quad/3;
-    uvec4 v=texelFetch(cells,ivec2(slot%texture_width,slot/texture_width),0);
+    uvec4 v=texelFetch(cells,ivec2(slot&((1<<texture_shift)-1),slot>>texture_shift),0);
     uint a=v.x|(v.y<<16u), b=v.z|(v.w<<16u), material=b&63u;
     uint id_shade=(b>>6u)&15u;
     float shade=0.92+float(id_shade)*0.011;
@@ -42,18 +43,12 @@ void vertex() {
     float size=material==6u ? 2.15 : (material==1u || extent>1.0 ? 0.987 : 1.001)*extent;
     // At most one face of each opposing pair is front-facing. Rotate the
     // positive face by 180 degrees when needed, preserving triangle winding.
-    // Snap the compressed mesh normal to an exact axis to keep edges closed.
-    vec3 axis = round(NORMAL);
+    uint side=single ? (b>>10u)&3u : uint(quad%3);
     if(single) {
-        // UV2.y records the signs of the corresponding BoxMesh corner for
-        // each possible positive face, preserving its original diagonal.
-        uint side=(b>>10u)&3u;
-        uint corner=uint(round(UV2.y))>>(3u*side);
+        uint corner=uint(corner_codes[VERTEX_ID&3])>>(3u*side);
         VERTEX=vec3(float(corner&1u),float((corner>>1u)&1u),float((corner>>2u)&1u))-vec3(0.5);
-        axis=side==0u ? vec3(1.,0.,0.) : (side==1u ? vec3(0.,1.,0.) : vec3(0.,0.,1.));
     }
-    // Godot octahedrally compresses the imported positive normals. Snap
-    // both paths identically before lighting and selecting the water top.
+    vec3 axis=side==0u ? vec3(1.,0.,0.) : (side==1u ? vec3(0.,1.,0.) : vec3(0.,0.,1.));
     NORMAL=axis;
     vec4 center_view=MODELVIEW_MATRIX*vec4(point,1.0);
     vec3 eye = PROJECTION_MATRIX[3][3] == 0.0 ? -center_view.xyz : vec3(0.0,0.0,1.0);

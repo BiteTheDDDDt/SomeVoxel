@@ -36,9 +36,11 @@ int existing_slot(ivec3 p, int index) {
     int page = cell[8 + tile.x];
     return page == 0 ? -1 : cell[4] + (page-1)*512 + tile.y;
 }
-int read_cell(ivec3 p, int index) {
-    int slot = existing_slot(p, index);
+int read_slot(int slot) {
     return slot < 0 ? (slot == -3 ? -3 : 0) : cell[slot];
+}
+int read_cell(ivec3 p, int index) {
+    return read_slot(existing_slot(p, index));
 }
 int read_cell(int index) {
     if (!paged_storage()) return cell[index];
