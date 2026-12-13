@@ -10,7 +10,6 @@ layout(set=0,binding=5,std430) buffer Previous { int previous[]; };
 layout(set=0,binding=6,std430) buffer Materials { uint kind[]; };
 // Temperature relative to the material's resting value in sixteenths of
 // a degree. The second word stores a water donor for mud, or reaction age.
-// Isolated water loops use the two words for drain height and dwell time.
 layout(set=0,binding=7,std430) buffer Histories { ivec2 history[]; };
 layout(set=0,binding=8,std430) buffer Weather { ivec4 climate[]; }; // reserve, source, capacity, recharge tick
 layout(set=0,binding=9,std430) buffer Feedback { int s[]; };
@@ -95,17 +94,7 @@ int spawn_at(ivec3 p,uint k,int reuse){
     include_bit(id,(1u<<k)|(k==STEAM?HOT:0u));
     atomicAdd(meta[k],1u);atomicExchange(cell[dest],id+1);return id;
 }
-bool move_empty(int id,ivec3 from,ivec3 to){
-    if(!inside(to))return false;
-    int index=flatten(to), dst=existing_slot(to,index);
-    if(dst==-3 || (dst>=0 && cell[dst]!=0))return false;
-    int src=existing_slot(from,pos[id]);
-    if(src<0)return false;
-    if(dst<0)dst=reserve_cell(index);
-    if(dst<0||atomicCompSwap(cell[dst],0,id+1)!=0)return false;
-    cell[src]=0;
-    pos[id]=index;return true;
-}
+#include "material_motion.glslinc"
 void put_point(int at,vec3 p){s[at]=floatBitsToInt(p.x);s[at+1]=floatBitsToInt(p.y);s[at+2]=floatBitsToInt(p.z);}
 int trace_segment(vec3 from,vec3 to,bool pass_water){
     // Grid traversal in parametric segment coordinates. A thin wall cannot
@@ -472,24 +461,8 @@ void move_element(int id,ivec3 p,uint k){
     }
     if(draw)a+=delta*(95.*response*pc.wind_force.w)-v*(8.*sqrt(response));
     if(wind)a+=pc.wind_force.xyz*(k==ASH||k==STEAM?115.:48.)*response*pc.wind_force.w;
-    v=clamp((v+a*dt)*(k==STEAM?.991:.996),-15.,15.);d+=v*dt;
-    int start=pos[id];previous[id]=start;
-    for(int it=0;it<8;it++){
-        vec3 ab=abs(d);int axis=ab.y>=ab.x&&ab.y>=ab.z?1:(ab.x>=ab.z?0:2);
-        if(ab[axis]<pitch())break;
-        int sign_d=d[axis]>0.?1:-1;ivec3 dst=p;dst[axis]+=sign_d;
-        if(move_empty(id,p,dst)){d[axis]-=sign_d*pitch();p=dst;}
-        else{
-            // A neighbouring water parcel can still occupy the next cell
-            // of an airborne stream during this tick. Lose the attempted
-            // step, but keep its momentum with a small viscous loss. Never
-            // move through the neighbour or carry velocity into a wall.
-            d[axis]=0.;
-            int other=pc.dims_phase.w==25 && history[id].x>0 && p.y>=history[id].x ? token(dst) : 0;
-            if(other>0 && kind[other-1]==WATER)v[axis]*=.98;
-            else v[axis]=0.;
-        }
-    }
+    int start=pos[id];
+    integrate_material(id,p,v,d,a,k==STEAM?.991:.996,dt,0);
     // Hot fluid spreads only across an obstructed down face and takes an
     // open spillway. This keeps an isolated level basin still.
     if(k==LAVA && tick()%9==0 && token(p+faces[5])!=0){
@@ -578,43 +551,9 @@ void run_material(int id,int phase,bool water_only){
     else if(phase==17 && structural(k))history[id].y=(history[id].y&~256)|(support_root(uint(id+1))!=0u?256:0);
 }
 
-// A sealed water slab never runs chemistry. Mark its pumping range once
-// and count time below the drain in active ticks. Source and drain cannot
-// overlap, so each old cell has a single writer. Competing outlets use
-// move_empty's atomic claim before releasing the particle's old cell.
-void recirculate(int id){
-    if(id>=pc.clock_flags.w || pos[id]<0 || kind[id]!=WATER)return;
-    if(history[id].x==0)history[id].x=pc.weather_grid.w+1;
-    ivec3 p=xyz(pos[id]);
-    if(p.y>pc.weather_grid.w){
-        if(history[id].y!=0)history[id].y=0;
-        return;
-    }
-    if(history[id].y<pc.clock_flags.z){history[id].y++;return;}
-    uint key=hash32(uint(id)^(uint(tick())*0x9e3779b9u));
-    ivec3 size=ivec3(pc.nozzle_pitch.xyz);
-    int n=int(key%uint(size.x*size.y*size.z));
-    ivec3 dest=pc.weather_grid.xyz+ivec3(n%size.x,(n/size.x)%size.y,n/(size.x*size.y));
-    if(!move_empty(id,p,dest))return;
-    // Both interpolation endpoints are now at the outlet. Keep the
-    // stable ID and material and start a fresh flight without old travel.
-    previous[id]=pos[id];
-    history[id].y=0;
-    uint r=hash32(key);
-    vec3 noise=vec3(uvec3(r,r>>10u,r>>20u)&1023u)*(2./1023.)-1.;
-    vec3 v=pc.focus_radius.xyz+noise*pc.wind_force.xyz;
-    for(int a=0;a<3;++a){
-        int index=motion_index(id,a);
-        vel[index]=v[a];
-        travel[index]=0.;
-    }
-}
-
 void main(){
     int id=int(gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*gl_WorkGroupSize.x);
     int phase=pc.dims_phase.w;
-    if(phase==25){run_material(pc.clock_flags.y+id,10,true);return;}
-    if(phase==26){recirculate(pc.clock_flags.y+id);return;}
     if(phase==40){if(id==0)work[0]=0;return;}
     if(phase>=100){
         if(uint(id)*1024u<meta[0] && (page[id].x&phase_mask(phase-100))!=0u){

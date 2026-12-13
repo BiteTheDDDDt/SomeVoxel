@@ -30,7 +30,7 @@ static func valid(seed:Dictionary) -> bool:
 	return origin.is_finite() and media.is_finite() and media[media.min_axis_index()]>0.
 
 func prepare(rd:RenderingDevice,grid:Vector3i,pitch:float,capacity:int,shared:Array[RID],
-		interaction,motion:RID,seed:Dictionary,region_table:RID) -> bool:
+		events:RID,motion:RID,seed:Dictionary,region_table:RID,owners:RID,lookup:Vector2i) -> bool:
 	device=rd
 	# Preserve sub-millinewton-second impulses at centimetre resolution.
 	work.impulse_scale=65536 if pitch<.025 else 4096
@@ -51,8 +51,8 @@ func prepare(rd:RenderingDevice,grid:Vector3i,pitch:float,capacity:int,shared:Ar
 	# Each grid step contains exactly six solid steps, so buffer 0
 	# always holds the live input on entry, even across frame batches.
 	var resources:=shared.duplicate()
-	resources.append_array([interaction.feedback,motion,work.buffers[0],work.buffers[5],
-		work.buffers[8],work.buffers[9],workspace,interaction.scratch,region_table])
+	resources.append_array([events,motion,work.buffers[0],work.buffers[5],
+		work.buffers[8],work.buffers[9],workspace,owners,region_table])
 	for item:RID in resources:
 		var u:=RDUniform.new()
 		u.binding=values.size()
@@ -77,12 +77,11 @@ func prepare(rd:RenderingDevice,grid:Vector3i,pitch:float,capacity:int,shared:Ar
 		extra=clampi(ceili(size.x*size.y*size.z/256.),0,4096)
 	load_groups=(slots+63)>>6
 	gather_groups=colliders+extra
-	var base:int=2*interaction.PACK_LIMIT+interaction.column_side*interaction.column_side*interaction.column_height
 	push=PackedInt32Array([grid.x,grid.y,grid.z,0]).to_byte_array()
 	push.append_array(PackedFloat32Array([origin.x,origin.y,origin.z,pitch]).to_byte_array())
 	push.append_array(PackedInt32Array([work.bodies,colliders,slots,0]).to_byte_array())
 	push.append_array(PackedFloat32Array([medium.x,medium.y,medium.z,medium.w]).to_byte_array())
-	push.append_array(PackedInt32Array([base+4*interaction.Techniques.FORM_LIMIT,interaction.Techniques.HASH_SIZE-1,work.impulse_scale,extra]).to_byte_array())
+	push.append_array(PackedInt32Array([lookup.x,lookup.y,work.impulse_scale,extra]).to_byte_array())
 	push.resize(96)
 	return true
 

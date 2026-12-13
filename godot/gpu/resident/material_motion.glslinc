@@ -1,0 +1,35 @@
+bool move_empty(int id,ivec3 from,ivec3 to){
+    if(!inside(to))return false;
+    int index=flatten(to), dst=existing_slot(to,index);
+    if(dst==-3 || (dst>=0 && cell[dst]!=0))return false;
+    int src=existing_slot(from,pos[id]);
+    if(src<0)return false;
+    if(dst<0)dst=reserve_cell(index);
+    if(dst<0||atomicCompSwap(cell[dst],0,id+1)!=0)return false;
+    cell[src]=0;
+    pos[id]=index;return true;
+}
+
+// Both material worlds and isolated water beds advance the same swept
+// grid trajectory. A zero stream height selects ordinary contact.
+void integrate_material(int id,inout ivec3 p,inout vec3 v,inout vec3 d,vec3 a,
+                        float damping,float dt,int stream_y){
+    v=clamp((v+a*dt)*damping,-15.,15.);d+=v*dt;
+    previous[id]=pos[id];
+    for(int it=0;it<8;it++){
+        vec3 ab=abs(d);int axis=ab.y>=ab.x&&ab.y>=ab.z?1:(ab.x>=ab.z?0:2);
+        if(ab[axis]<pitch())break;
+        int sign_d=d[axis]>0.?1:-1;ivec3 dst=p;dst[axis]+=sign_d;
+        if(move_empty(id,p,dst)){d[axis]-=sign_d*pitch();p=dst;}
+        else{
+            // A neighbouring water parcel can still occupy the next cell
+            // of an airborne stream during this tick. Lose the attempted
+            // step, but keep its momentum with a small viscous loss. Never
+            // move through the neighbour or carry velocity into a wall.
+            d[axis]=0.;
+            int other=stream_y>0 && p.y>=stream_y ? token(dst) : 0;
+            if(other>0 && kind[other-1]==WATER)v[axis]*=.98;
+            else v[axis]=0.;
+        }
+    }
+}

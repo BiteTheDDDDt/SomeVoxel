@@ -1,4 +1,4 @@
-param([string]$Godot = 'godot', [ValidateSet('World','Structure')][string]$Module = 'World')
+param([string]$Godot = 'godot', [ValidateSet('World','Structure','Regions')][string]$Module = 'World')
 
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT') { throw 'This runner requires a Windows desktop session.' }
@@ -12,6 +12,9 @@ $binary = if (Test-Path -LiteralPath $Godot -PathType Leaf) {
 $cases = @(Get-ChildItem -LiteralPath $PSScriptRoot -File -Filter 'godot_resident_*.gd' | Sort-Object Name)
 if ($Module -eq 'Structure') {
     $cases = @($cases | Where-Object BaseName -in 'godot_resident_structure','godot_resident_lattice','godot_resident_actuation','godot_resident_terrain')
+}
+if ($Module -eq 'Regions') {
+    $cases = @($cases | Where-Object BaseName -in 'godot_resident_regions','godot_resident_actuation')
 }
 if (-not $cases.Count) { throw 'No resident tests found.' }
 
@@ -30,6 +33,10 @@ Set-Content -LiteralPath (Join-Path $project 'project.godot') -Encoding Ascii -V
 $files = Get-ChildItem -LiteralPath $assets.FullName -File
 if ($Module -eq 'Structure' -and ($files.Name -contains 'solver.gd' -or @($files | Where-Object Extension -eq '.glsl').Count -ne 1)) {
     throw 'The standalone structure component depends on unrelated grid passes.'
+}
+if ($Module -eq 'Regions') {
+    $unexpected = $files.Name -match '^(solver\.gd$|interaction|techniques|head_contact|free_throw|elements|mixed_grains|linear_impact|stone_support|grain_pressure|floor_surface|seed_layout)'
+    if ($unexpected) { throw "Unrelated general world components in Regions: $unexpected" }
 }
 # No game scene, project path, input binding or spell selector is part of the runtime.
 $coupled = $files | Select-String -CaseSensitive -Pattern '\bInput\.|OS\.get_cmdline|res://|user://|\.tscn\b|["'']spell["'']|\bSome(?:Avatar|Car)\b'

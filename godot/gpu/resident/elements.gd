@@ -7,7 +7,7 @@ const PULLABLE := Pull.WATER | Pull.LAVA | Pull.VINE | Pull.MUD
 
 # All persistent material, water and thermal decisions are made by the compute
 # shader. The CPU only schedules phases and decodes bounded display feedback.
-const FEEDBACK_WORDS := 32 + 64 * 3 + 128 * 3
+const FEEDBACK_WORDS := preload("readback.gd").ELEMENT_WORDS
 const STAT_NAMES := [
 	"burning", "jet_count", "air_water", "air_collected", "steam_collected",
 	"air_recharged", "mud_formed", "mud_dried", "frozen", "melted", "boiled",
@@ -21,7 +21,6 @@ var dimensions := Vector3i.ZERO
 var climate_dimensions := Vector3i.ZERO
 var cell_size := 0.0
 var capacity := 0
-var water_loops: Array[PackedByteArray] = []
 var climate_width := 1
 var shader := RID()
 var pipeline := RID()
@@ -230,73 +229,6 @@ static func vector(commands: Dictionary, key: String, fallback: Vector3) -> Vect
 static func moves_water(commands: Dictionary) -> bool:
 	return commands.get("field_active", false) and ((int(commands.get("pull_mask", 0)) & Pull.WATER) != 0 or
 			not vector(commands, "wind_direction", Vector3.ZERO).is_zero_approx())
-
-# Resolve world metres to storage cells once. The solver has already
-# verified each region's material, slab, origin and exclusive ID bound.
-static func pack_water_loops(seed: Dictionary, grid: Vector3i, pitch: float, dt: float,
-		out: Array[PackedByteArray]) -> bool:
-	if not seed.water_loops is Array or not seed.has("region_ends"): return false
-	var ends: PackedInt32Array = seed.region_ends
-	var depth := grid.z / ends.size()
-	for entry in seed.water_loops:
-		if not entry is Dictionary or not entry.has_all(["first","end","source","size","drain_y","velocity"]):
-			return false
-		if not entry.first is int or not entry.end is int or not entry.size is Vector3i: return false
-		var first: int = entry.first
-		var end: int = entry.end
-		if first < 0 or first >= end or end > ends[-1] or seed.kinds[first] != 2: return false
-		var region := ends.bsearch(first+1)
-		if end > ends[region]: return false
-		for other in out:
-			if first < other.decode_s32(28) and end > other.decode_s32(20): return false
-		var source := vector(entry,"source",Vector3.INF)
-		var velocity := vector(entry,"velocity",Vector3.INF)
-		var spread := vector(entry,"spread",Vector3.INF) if entry.has("spread") else Vector3.ZERO
-		var delay: Variant = entry.get("delay",.1)
-		if not source.is_finite() or not velocity.is_finite() or not spread.is_finite() or spread != spread.abs():
-			return false
-		if typeof(entry.drain_y) not in [TYPE_FLOAT,TYPE_INT] or typeof(delay) not in [TYPE_FLOAT,TYPE_INT]:
-			return false
-		if not is_finite(entry.drain_y) or not is_finite(delay) or delay < 0. or delay/dt > 2147483647.:
-			return false
-		var origin: Vector3 = seed.regions[region]
-		var size: Vector3i = entry.size
-		var extent := Vector3i(grid.x,grid.y,depth)
-		if size.min(Vector3i.ONE) != Vector3i.ONE or size.max(extent) != extent: return false
-		var corner := ((source-origin)/pitch - Vector3(size)*.5).round()
-		var drain := floorf((entry.drain_y-origin.y)/pitch - .5)
-		if not corner.is_finite() or corner.min(Vector3.ZERO) != Vector3.ZERO or (corner+Vector3(size)).max(Vector3(extent)) != Vector3(extent):
-			return false
-		if drain < 0. or drain >= corner.y: return false
-		var base := Vector3i(corner) + Vector3i(0,0,region*depth)
-		# Phase 26 uses the normal material descriptors and the same push layout.
-		var push := PackedInt32Array([grid.x,grid.y,grid.z,26, 0,first,ceili(delay/dt),end]).to_byte_array()
-		push.append_array(PackedFloat32Array([velocity.x,velocity.y,velocity.z,0.,
-			spread.x,spread.y,spread.z,0., size.x,size.y,size.z,0.]).to_byte_array())
-		push.resize(96)
-		push.append_array(PackedInt32Array([base.x,base.y,base.z,int(drain)]).to_byte_array())
-		push.resize(128)
-		out.append(push)
-	return true
-
-# A sealed, pure-water region can address the original ID interval
-# directly. No conversion or global page scan is needed for its motion.
-func move_water(first:int,end:int,tick:int,dt:float) -> void:
-	if end<=first: return
-	var push:=PackedInt32Array([dimensions.x,dimensions.y,dimensions.z,25,tick,first,0,end]).to_byte_array()
-	push.resize(128)
-	push.encode_float(76,cell_size)
-	push.encode_float(92,dt)
-	var list:=device.compute_list_begin()
-	device.compute_list_bind_compute_pipeline(list,pipeline)
-	device.compute_list_bind_uniform_set(list,uniform_set,0)
-	dispatch_items(list,push,25,end-first)
-	for loop in water_loops:
-		var begin := loop.decode_s32(20)
-		if begin < first or begin >= end: continue
-		loop.encode_s32(16,tick)
-		dispatch_items(list,loop,26,loop.decode_s32(28)-begin)
-	device.compute_list_end()
 
 func dispatch(commands: Dictionary, tick: int, dt: float) -> void:
 	var focus := vector(commands, "field_point", Vector3.INF)

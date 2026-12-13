@@ -5,12 +5,16 @@
 #include "storage_pages.glslinc"
 #include "interaction_access.glslinc"
 #include "floor_material.glslinc"
+#include "cell_swap.glslinc"
 #include "interaction_columns.glslinc"
 #include "head_contact.glslinc"
 #include "interaction_body.glslinc"
 #include "techniques.glslinc"
 #include "free_throw.glslinc"
 #include "interaction_rules.glslinc"
+#include "water_flow.glslinc"
+void flow(int id,int phase){flow_span(id,phase,floatBitsToInt(pc.scale_dt.z),pc.clock_span.y);}
+
 // One word per authored X row at the end of scratch. Rebuild every tick
 // from current stable IDs after player displacement and before either sweep.
 shared uint changed;

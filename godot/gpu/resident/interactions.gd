@@ -60,6 +60,11 @@ func configure_water(boxes: PackedInt32Array) -> void:
 			water_rows = Vector4i.ZERO
 		water_end = maxi(water_end,first+volume)
 
+# Exclude occupied IDs already controlled by another constraint.
+func owner_lookup() -> Vector2i:
+	var start:=2*PACK_LIMIT+column_side*column_side*column_height
+	return Vector2i(start+4*Techniques.FORM_LIMIT,Techniques.HASH_SIZE-1)
+
 func prepare(rd: RenderingDevice, shared: Array[RID], size: Vector3i, pitch: float, maximum: int,
 		motion_pages := RID(), boxes := PackedInt32Array()) -> bool:
 	device = rd

@@ -5,6 +5,7 @@
 #include "storage_pages.glslinc"
 #include "interaction_access.glslinc"
 #include "floor_material.glslinc"
+#include "cell_swap.glslinc"
 #include "interaction_columns.glslinc"
 #include "head_contact.glslinc"
 #include "interaction_body.glslinc"

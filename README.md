@@ -238,12 +238,19 @@ other grains that share its hash slot.
 
 ### Installing an independent physics component
 
-Run `./godot/install-resident.ps1 -Module Structure -Destination <project>/addons/somevoxel/gpu/resident`
-for rigid structures, or choose `-Module World` for the material world.
-The installer follows local preloads and shader includes. Build output should
-go into a generated addon directory. The sources and tests require no
-application checkout. On Windows, `tests/verify-resident.ps1 -Module Structure`
-builds a blank Godot project and exercises the standalone module on Vulkan.
+Run `./godot/install-resident.ps1 -Module Regions -Destination <project>/addons/somevoxel/gpu/resident`.
+Use a fresh generated addon directory when switching modules. The installer
+follows local inheritance, preloads and shader includes.
+
+| Module | Entry point | Scope |
+| --- | --- | --- |
+| `Structure` | `structure.gd` | Rigid structures, terrain and rolling supports |
+| `Regions` | `regions.gd` | Isolated sand and water slabs, optional structures, two-way contacts and particle rendering |
+| `World` (default) | `solver.gd` | General materials, reactions, global interactions and all region functionality |
+
+On Windows, run `tests/verify-resident.ps1 -Module Regions` or specify
+either other module. Each run builds a blank Godot project and exercises
+the installed component on Vulkan without an application checkout.
 
 Games own controller state, input bindings and action selection.
 `Compound.roller(..., contact_brake=false, lock_start=1.0)` can latch
@@ -342,13 +349,16 @@ receives recoil from the final velocity change of the same particle ID.
 `set_fine_surface(true)` uses motion and exposed faces to shade loose
 grains and spray. It does not change the physics or spawn particles.
 
-For isolated single-material deposits, also pass `seed.region_ends` as
+For isolated single-material deposits, pass `seed.region_ends` as
 exclusive upper ID bounds. Each interval must contain only fine sand
 or only water in the corresponding slab, with at least 131,072 total
 IDs filling the allocated capacity. This opts into a stable inventory
 with region-limited settling, flow, support response and structure
 exchange. Global material edits and conversions require the ordinary
-solver. Set bit i in the step command `active_regions` to advance slab
+solver. The Regions entry point requires these bounds. Both entry points
+use the same isolated solver whenever the bounds are supplied. It ignores
+global body, action and form commands, including when all regions sleep.
+Set bit i in the step command `active_regions` to advance slab
 i. Omitting the mask advances every slab. Zero advances structures
 alone. Inactive material retains its velocity, fractional travel and
 occupancy, and remains available to the camera. `place_compound`

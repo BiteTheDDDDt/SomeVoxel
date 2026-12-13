@@ -56,7 +56,7 @@ bool inside(ivec3 c) { return all(greaterThanEqual(c,ivec3(0))) && all(lessThan(
 // Match the techniques hash. A held or launched form already has a
 // motion owner and must not be torn apart by displacing individual IDs.
 bool held(int id) {
-    if(events[64]==0u) return false;
+    if(pc.forms.y==0 || events[64]==0u) return false;
     uint k=uint(id);
     k^=k>>16; k*=0x7feb352du; k^=k>>15; k*=0x846ca68bu; k^=k>>16;
     for(uint t=0u;t<64u;t++) {

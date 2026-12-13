@@ -303,9 +303,18 @@ func region_activation() -> void:
 	var before:=world.export_state()
 	var height:float=a.bodies[1]
 	for mask:int in [9,0,2,4,9,-1]:
-		world.step(6,{} if mask<0 else {"active_regions":mask},Vector3.ZERO,false)
+		var commands:={"active_regions":mask}
+		if mask<0: commands.clear()
+		# A stale controller packet must never reach a sealed inventory,
+		# even with zero or several active reservoirs in one tick.
+		if mask in [0,-1]:
+			commands.merge({"body":Vector3(3.25,9.8,1.65),"action":"impact","action_id":world.tick+1,
+				"point":Vector3(3.25,10.45,1.65),"form_style":1,"form_point":Vector3(3.25,10.45,1.65)})
+		world.step(6,commands,Vector3.ZERO,false)
 		var after:=world.export_state()
 		var label:="Region mask %d at tick %d: "%[mask,world.tick]
+		check(not after.body_active and after.action_id==0 and after.form_count==0,
+			label+"global commands leaked into isolated material")
 		check(after.kinds==kinds and not after.occupancy_exhausted,label+"inventory or page failure")
 		var probes:=PackedInt32Array()
 		var expected:=PackedInt32Array()

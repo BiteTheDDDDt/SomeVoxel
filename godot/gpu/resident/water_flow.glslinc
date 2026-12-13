@@ -1,0 +1,51 @@
+bool flow_mobile(int id) {
+    return velocity[motion_index(id,1)]<=.12 && abs(velocity[motion_index(id,0)])+abs(velocity[motion_index(id,2)])<=.25 && !member(id);
+}
+void flow_span(int id,int phase,int first,int end) {
+    if(id>=min(end,int(meta[0])))return;
+    // The active ID interval contains all water, including melted or
+    // newly condensed droplets. A matching inventory proves purity.
+    uint count=uint(end-first);
+    bool pure=count==meta[2];
+    if((!pure && kind[id]!=2u) || pos[id]<0)return;
+    int at=pos[id], plane=dims().x*dims().z;
+    // A stationary ID already has the right interpolation origin. Only
+    // check velocity and form membership for movers or a possible transfer.
+    bool reset_origin=phase==8 && previous[id]!=at;
+    if(reset_origin){
+        if(!flow_mobile(id))return;
+        previous[id]=at;
+    }
+    ivec3 p=xyz(at);
+    int y=p.y;
+    if(phase==8 || phase==9) {
+        int parity=(phase-8+(tick()&1))&1;
+        int dy=(y&1)==parity?1:-1;
+        if(y+dy<0 || y+dy>=dims().y)return;
+        int dest=at+dy*plane;
+        int slot=existing_slot(p+ivec3(0,dy,0),dest);
+        int raw=read_slot(slot);
+        if(dy<0){
+            if(raw!=0)return;
+        }else{
+            if(raw<=0 || (pure && uint(raw-1-first)<count))return;
+            if(kind[raw-1]!=1u || member(raw-1))return;
+        }
+        if(!reset_origin && !flow_mobile(id))return;
+        if(swap_with_target(id,p,at,dest,slot,raw))atomicAdd(s[dy<0 ? WATER_MOVES : SWAPS],1);
+        return;
+    }
+    if((y&1)!=(tick()&1))return;
+    int group=(tick()/2)%8, axis=(group&1)==0?0:2;
+    int parity=(group>>1)&1, dir=(group&4)==0?1:-1;
+    if((p[axis]&1)!=parity)return;
+    ivec3 next=p;next[axis]+=dir;if(!inside(next))return;
+    int dst=flat_cell(next),slot=existing_slot(next,dst);
+    if(read_slot(slot)!=0 || !flow_mobile(id))return;
+    ivec3 below=p-ivec3(0,1,0), drop=next-ivec3(0,1,0),above=p+ivec3(0,1,0);
+    if(inside(below) && read_cell(below,at-plane)==0)return;
+    if((inside(drop) && read_cell(drop,dst-plane)==0) ||
+       (inside(above) && water(read_cell(above,at+plane)))) {
+        if(swap_with_target(id,p,at,dst,slot,0))atomicAdd(s[WATER_MOVES],1);
+    }
+}

@@ -1,12 +1,13 @@
 extends RefCounted
 ## Bounded display packets and ordered, synchronous diagnostic queries.
 
-const Interaction = preload("interactions.gd")
-const Elements = preload("elements.gd")
+# Fixed on-device packet layout shared by the two world entry points.
+const STATE_WORDS := 206
+const ELEMENT_WORDS := 32 + 64 * 3 + 128 * 3
 const INVENTORY_WORDS := 32
-const INVENTORY_AT := Interaction.STATE_WORDS * 4
+const INVENTORY_AT := STATE_WORDS * 4
 const ELEMENTS_AT := INVENTORY_AT + INVENTORY_WORDS * 4
-const DRAW_AT := ELEMENTS_AT + Elements.FEEDBACK_WORDS * 4
+const DRAW_AT := ELEMENTS_AT + ELEMENT_WORDS * 4
 const HEADER_BYTES := DRAW_AT + 8
 const BATCH := 1024
 const PARTICLE_BYTES := 6 * 4
@@ -50,7 +51,7 @@ func prepare(rd: RenderingDevice, grid: Vector3i, shared: Array[RID], actor: RID
 
 func constants(count: int, particles: bool) -> PackedByteArray:
 	return PackedInt32Array([shape.x, shape.y, shape.z, int(particles),
-		Interaction.STATE_WORDS, INVENTORY_WORDS, Elements.FEEDBACK_WORDS, count]).to_byte_array()
+		STATE_WORDS, INVENTORY_WORDS, ELEMENT_WORDS, count]).to_byte_array()
 
 func gather(batch := PackedInt32Array(), particles := false) -> void:
 	var push := state_constants
