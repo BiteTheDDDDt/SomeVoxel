@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   core:
     strategy:
@@ -12,7 +15,7 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: cmake -S . -B build/core -DCMAKE_BUILD_TYPE=Release
-      - run: cmake --build build/core --config Release
+      - run: cmake --build build/core --config Release --parallel 2
       - run: ctest --test-dir build/core -C Release --output-on-failure
