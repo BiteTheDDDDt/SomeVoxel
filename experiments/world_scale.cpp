@@ -79,10 +79,11 @@ int integer(std::string_view arg) {
     return result.ec == std::errc{} && result.ptr == arg.data() + arg.size() ? value : -1;
 }
 
-bool replay(std::string_view scene, int workers, int requested_ticks, int run, bool profile, uint64_t &digest) {
+bool replay(std::string_view scene, int workers, int requested_ticks, int run, bool profile,
+            World::SandSchedule schedule, uint64_t &digest) {
     const auto start = Clock::now();
     auto world = std::make_unique<World>();
-    world->set_sand_workers(workers);
+    world->set_sand_workers(workers, schedule);
     const auto boxes = layout_for(scene);
     if (!world->load_boxes(boxes.data(), boxes.size())) return false;
     const auto load_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
@@ -138,12 +139,14 @@ bool replay(std::string_view scene, int workers, int requested_ticks, int run, b
         std::cerr << "Suspended sand never moved\n";
         return false;
     }
-    if ((scene == "mixed" || scene == "flight" || scene == "distant") && profile && ticks >= 32 && world->sand_worker_count() > 1 &&
+    // Only a pinned schedule guarantees workers will still be active at impact.
+    const bool check_workers = schedule == World::SandSchedule::ParallelWhenEligible && world->sand_worker_count() > 1;
+    if ((scene == "mixed" || scene == "flight" || scene == "distant") && check_workers && ticks >= 32 &&
         (!parallel_sum || !contacts)) {
         std::cerr << "Expected parallel sand integration and material contact during the replay\n";
         return false;
     }
-    if (sheet_impact && profile && ticks >= impact_ticks && world->sand_worker_count() > 1 &&
+    if (sheet_impact && check_workers && ticks >= impact_ticks &&
             (!parallel_contacts || !parallel_impulses)) {
         std::cerr << "Expected independent columns to transfer sand-to-sand momentum on impact\n";
         return false;
@@ -158,7 +161,8 @@ bool replay(std::string_view scene, int workers, int requested_ticks, int run, b
               << " water_workers=" << world->water_worker_count() << " initial_sand=" << initial.sand
               << " sand_mass=" << last.sand_mass << " water_volume=" << last.water_volume
               << " moved_sum=" << moved_sum << " moved_peak=" << moved_peak << " chunks=" << last.chunks
-              << " profiled=" << profile << " parallel_integrated=" << parallel_sum << " contacts=" << contacts
+              << " profiled=" << profile << " adaptive=" << (schedule == World::SandSchedule::Adaptive)
+              << " parallel_integrated=" << parallel_sum << " contacts=" << contacts
               << " parallel_contacts=" << parallel_contacts << " parallel_sand_impulses=" << parallel_impulses
               << " stone_peak_impulse=" << world->sand_impact_peak(World::Stone)->impulse
               << " grid_bytes=" << last.dense_grid_bytes << " particle_record_bytes=" << last.particle_record_bytes
@@ -178,7 +182,8 @@ bool replay(std::string_view scene, int workers, int requested_ticks, int run, b
 } // namespace
 
 int main(int argc, char **argv) {
-    const bool profile = argc > 1 && std::string_view(argv[argc - 1]) == "--profile";
+    const bool verify_parallel = argc > 1 && std::string_view(argv[argc - 1]) == "--verify-parallel";
+    const bool profile = verify_parallel || (argc > 1 && std::string_view(argv[argc - 1]) == "--profile");
     if (profile) --argc;
     const std::string_view scene = argc > 1 ? argv[1] : "";
     const int workers = argc > 2 ? integer(argv[2]) : 4;
@@ -186,14 +191,16 @@ int main(int argc, char **argv) {
     const int repeats = argc > 4 ? integer(argv[4]) : 1;
     if ((scene != "contact" && scene != "sparse" && scene != "dense" && scene != "mixed" && scene != "flight" && scene != "distant" && scene != "terrain") || argc > 5 ||
         workers < 1 || workers > 16 || ticks < 0 || ticks > 100000 || repeats < 1 || repeats > 100) {
-        std::cerr << "Usage: somevoxel_scale_bench contact|sparse|dense|mixed|flight|distant|terrain [workers [ticks [repeats]]] [--profile]\n";
+        std::cerr << "Usage: somevoxel_scale_bench contact|sparse|dense|mixed|flight|distant|terrain [workers [ticks [repeats]]] [--profile|--verify-parallel]\n";
         return 2;
     }
     uint64_t reference;
-    if (!replay(scene, 1, ticks, 0, profile, reference)) return 1;
+    if (!replay(scene, 1, ticks, 0, profile, World::SandSchedule::Adaptive, reference)) return 1;
+    const auto schedule = verify_parallel ? World::SandSchedule::ParallelWhenEligible : World::SandSchedule::Adaptive;
     for (int run = 1; run <= repeats; ++run) {
         uint64_t digest;
-        if (!replay(scene, workers, ticks, run, profile, digest) || reference != digest) {
+        if (!replay(scene, workers, ticks, run, profile, schedule, digest)) return 1;
+        if (reference != digest) {
             std::cerr << "Replay failed to match the serial reference\n";
             return 1;
         }

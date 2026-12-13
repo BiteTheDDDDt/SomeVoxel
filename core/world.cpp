@@ -886,8 +886,9 @@ void World::step() {
     if (requested_sand_workers != 1 && grains.size() >= (pulling ? 4096u : 32768u) && sand_worker_count() > 1) {
         const bool scheduled_water = water_tick && !water_positions.empty();
         auto &timing = sand_sweep_timings[2 * int(pulling) + int(scheduled_water)];
-        parallel_sand = timing.use_alternative(int64_t(grains.size()), active_count, 0);
-        if (timing.sampling()) {
+        const bool adaptive = sand_schedule == SandSchedule::Adaptive;
+        parallel_sand = !adaptive || timing.use_alternative(int64_t(grains.size()), active_count, 0);
+        if (adaptive && timing.sampling()) {
             sand_sample = &timing;
             sand_sample_start = std::chrono::steady_clock::now();
         }

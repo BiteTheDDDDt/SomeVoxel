@@ -48,6 +48,14 @@ set(SOMEVOXEL_PARALLEL_RENDER_WORKERS "${default_render_workers}" CACHE STRING "
 set(SOMEVOXEL_PARALLEL_SAND_WORKERS "${default_render_workers}" CACHE STRING "Workers for loose-sand integration and field sampling, including the caller")
 
 add_library(somevoxel_core STATIC core/world.cpp)
+# The ordered sweep and worker predictions must round multiply/add in the
+# same way, even when only one loop gets vectorized on an FMA-capable CPU.
+# Keep the setting local to the solver, including the isolated replay build.
+if(MSVC)
+    set_property(SOURCE core/world.cpp APPEND PROPERTY COMPILE_OPTIONS /fp:precise)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang|IntelLLVM)$")
+    set_property(SOURCE core/world.cpp APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+endif()
 add_library(SomeVoxel::Core ALIAS somevoxel_core)
 target_compile_features(somevoxel_core PUBLIC cxx_std_17)
 target_include_directories(somevoxel_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -116,9 +124,10 @@ if(BUILD_TESTING OR SOMEVOXEL_BUILD_EXPERIMENTS)
     target_link_libraries(somevoxel_scale_bench PRIVATE SomeVoxel::Core)
     if(BUILD_TESTING)
         add_test(NAME somevoxel_cross_chunk_replay COMMAND somevoxel_scale_bench contact 4)
-        add_test(NAME somevoxel_parallel_mixed COMMAND somevoxel_scale_bench mixed 4 48 2 --profile)
-        add_test(NAME somevoxel_parallel_flight COMMAND somevoxel_scale_bench flight 4 0 2 --profile)
-        add_test(NAME somevoxel_distant_materials COMMAND somevoxel_scale_bench distant 4 0 2 --profile)
+        add_test(NAME somevoxel_adaptive_mixed COMMAND somevoxel_scale_bench mixed 4 48 2)
+        add_test(NAME somevoxel_parallel_mixed COMMAND somevoxel_scale_bench mixed 4 48 2 --verify-parallel)
+        add_test(NAME somevoxel_parallel_flight COMMAND somevoxel_scale_bench flight 4 0 2 --verify-parallel)
+        add_test(NAME somevoxel_distant_materials COMMAND somevoxel_scale_bench distant 4 0 2 --verify-parallel)
     endif()
 endif()
 

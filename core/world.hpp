@@ -174,6 +174,7 @@ class World {
     static constexpr int stone_patch_x = (nx + stone_patch_width - 1) / stone_patch_width;
     static constexpr int stone_patch_z = (nz + stone_patch_width - 1) / stone_patch_width;
 public:
+    enum class SandSchedule { Adaptive, ParallelWhenEligible };
 #ifdef SOMEVOXEL_WIDE_GRID
     enum Kind : uint8_t {
 #else
@@ -1547,6 +1548,7 @@ private:
     };
     std::unique_ptr<HeadWorkers> sand_workers;
     int requested_sand_workers = -1;
+    SandSchedule sand_schedule = SandSchedule::Adaptive;
     HeadWorkers &sand_worker_pool();
     std::vector<SandPrediction> sand_pull_cache;
     std::vector<I3> sand_pull_chunks;
@@ -1983,16 +1985,20 @@ public:
 
     // A single worker selects the ordered reference sweep. Zero uses the
     // available processors, and -1 restores the configured default.
-    void set_sand_workers(int limit) {
+    // ParallelWhenEligible bypasses timing decisions for repeatable comparisons.
+    // Work size, contact safety and the worker limit still apply.
+    void set_sand_workers(int limit, SandSchedule schedule = SandSchedule::Adaptive) {
 #if SOMEVOXEL_PARALLEL_SAND_WORKERS > 1
         limit = std::max(-1, limit);
-        if (requested_sand_workers != limit) {
+        if (requested_sand_workers != limit || sand_schedule != schedule) {
             requested_sand_workers = limit;
+            sand_schedule = schedule;
             sand_workers.reset();
             sand_sweep_timings = {};
         }
 #else
         (void)limit;
+        (void)schedule;
 #endif
     }
 

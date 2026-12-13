@@ -8,7 +8,7 @@ The scale, rate and SomeAvatar replays exercise the production solver. The CPU t
 
 ### Single-world scale and contact replay
 
-Build `somevoxel_scale_bench` in Release with `SOMEVOXEL_BUILD_EXPERIMENTS=ON`. Each invocation runs a one-sand-worker reference followed by the requested number of fresh-world replays at the selected worker limit. Water uses the same build setting throughout.
+Build `somevoxel_scale_bench` in Release with the default `BUILD_TESTING=ON` or with `SOMEVOXEL_BUILD_EXPERIMENTS=ON`. Each invocation runs a one-sand-worker reference followed by the requested number of fresh-world replays at the selected worker limit. Water uses the same build setting throughout.
 
 ```sh
 somevoxel_scale_bench sparse 4 64 2
@@ -16,8 +16,9 @@ somevoxel_scale_bench dense 4 64 2
 somevoxel_scale_bench mixed 4 96 2
 somevoxel_scale_bench mixed 4 48 2 --profile
 somevoxel_scale_bench contact 4
-somevoxel_scale_bench flight 4 45 2 --profile
-somevoxel_scale_bench distant 4 45 2 --profile
+somevoxel_scale_bench mixed 4 48 2 --verify-parallel
+somevoxel_scale_bench flight 4 0 2 --verify-parallel
+somevoxel_scale_bench distant 4 0 2 --verify-parallel
 somevoxel_scale_bench terrain 4 2 1
 ```
 
@@ -29,7 +30,9 @@ The `terrain` scene fills the bottom half of the map with stone and places a sep
 
 Rows report construction and load time, tracked storage after the last step, and P50/P95 wall time per production `World::step()` after warmup. The storage columns distinguish grid structures, particle records and sand worker buffers. Whole-process memory also includes other solver state, allocator overhead and rendering when attached. `moved_peak` is the maximum loose-sand move count reported for one tick. Each tick checks sand and water inventories. Midpoint and final checksums cover ordered granular motion records, backing material and occupant IDs, water positions, heads and active liquid motion. A mismatch against the serial reference exits with a failure.
 
-`--profile` enables the sweep counters in every comparison run and reports the number of parallel integrations and contacts. The mixed regression uses 27,648 sand grains and 17,500 water cells and checks that a multi-worker run actually uses the parallel path.
+`--profile` reports sweep counters with the usual adaptive scheduler. Depending on worker overhead, a replay can switch back to ordered sweeps before impact.
+
+`--verify-parallel` collects the same counters and selects the worker path on every eligible sweep in the comparison runs. Contact safety and minimum work thresholds still apply. The default CTest suite exercises both scheduling policies against a one-worker reference. The mixed regression uses 27,648 sand grains and 17,500 water cells. On multi-worker builds the parallel tests check that workers integrate sand and, in the sheet scenes, transfer momentum on impact. Both modes compare the same bitwise motion digest.
 
 The `flight` regression drops twelve 64 × 64 sand sheets past a narrow stone pier onto a solid floor. Workers must reproduce the serial reference as unsupported grains pass neighboring columns that have already made contact.
 
