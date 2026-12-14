@@ -103,7 +103,7 @@ Standalone calls use `step(steps, publish, controls, force, torque, strikes)`. T
 
 ### Terrain
 
-`assembly.set_terrain(origin, pitch, size, cells, particle_bed)` describes a row-major XZ height field. Each vertex stores four floats for height in metres, loose fraction, water depth in metres and friction scale. The field stays fixed for the lifetime of the solver. Rolling contacts, the profile, detached parts, voxels and chips use the bilinear surface.
+`assembly.set_terrain(origin, pitch, size, cells, particle_bed)` describes a row-major XZ height field. Each vertex stores four floats for height in metres, loose fraction, water depth in metres and friction scale. The field stays fixed unless a Regions seed enables sand surface sampling. Rolling contacts, the profile, detached parts, voxels and chips use the bilinear surface.
 
 Set `particle_bed` to true when coupled water IDs provide immersion and fluid drag. Leave it false for analytical resistance from the field. Match the grid's solid columns to the continuous terrain. See the [terrain tests](../tests/godot_resident_terrain.gd).
 
@@ -134,6 +134,12 @@ Use Regions when the material inventory is fixed and the host can decide which d
 4. Set `region_ends` to a `PackedInt32Array` of increasing exclusive upper bounds ending at capacity. The [standalone fixture](../tests/godot_resident_regions.gd) demonstrates two deposits in a 512 × 1024 × 512 grid with a split at ID 65,539.
 
 World selects the same isolated solver if `region_ends` is present. In this mode global body, action and form commands are ignored. Supplying only `regions` to World sets up physical placement without activating the isolated solver.
+
+### Sand surface sampling
+
+With a coupled structure, set `sand_surface_mask` to a bit mask of pure sand regions to let their settled grains support rolling contacts, hulls and loose bodies. Provide the initial upper surface through `set_terrain`. The default mask of zero keeps the supplied height field.
+
+An initially filled column owns each covered terrain vertex. Overlaps use the lowest enabled region index. After each active step the GPU samples the contiguous stacks above `floor_columns` around that vertex. Clearing a stack exposes its floor. Airborne grains do not raise the surface. Sleeping regions keep the latest height, and initially bare vertices retain the original terrain. The other three terrain channels remain host-supplied. For these worlds `debug_structure(true).terrain` returns the field with its eight-float header.
 
 ### Activation and circulation
 

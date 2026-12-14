@@ -19,7 +19,8 @@ var _edges := {}
 var _neighbours := []
 
 ## Row-major (height, loose fraction, water depth, friction scale) per vertex.
-## The optional height field is immutable for the lifetime of the device work.
+## Heights stay fixed unless Regions opts into sand_surface_mask. In that
+## case supply initial sand heights here, including for dormant regions.
 func set_terrain(origin:Vector2,pitch:float,size:Vector2i,cells:PackedFloat32Array,particle_bed:=false) -> bool:
 	if not origin.is_finite() or not is_finite(pitch) or pitch<=0. or mini(size.x,size.y)<2: return false
 	if cells.size()!=size.x*size.y*4: return false

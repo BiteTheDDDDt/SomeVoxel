@@ -174,7 +174,9 @@ void fragment() {
     ALBEDO=tint; ROUGHNESS=finish;
     if(fine_surface && fine_kind!=0u) {
         if(fine_kind==1u) {
-            float corner=dot(surface_data,surface_data);
+            // With MSAA the pixel centre can lie outside a subpixel
+            // triangle. Bound the interpolated distance to the face corner.
+            float corner=min(.5,dot(surface_data,surface_data));
             ALBEDO*=1.035-.62*corner*corner;
         } else if(fine_kind==2u) {
             ALBEDO=surface_data;

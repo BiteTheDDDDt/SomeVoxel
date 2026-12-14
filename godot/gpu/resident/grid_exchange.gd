@@ -5,6 +5,7 @@ extends RefCounted
 
 const Structure=preload("structure.gd")
 const Source=preload("grid_exchange.glsl")
+const SurfaceSource=preload("sand_surface.glsl")
 const GRID_RATIO:=6
 var work:=Structure.DeviceWork.new()
 var device:RenderingDevice
@@ -17,6 +18,13 @@ var load_groups:=0
 var gather_groups:=0
 var id_capacity:=0
 var region_count:=1
+var surface_mask:=0
+var surface_groups:=0
+var surface_shader:=RID()
+var surface_pipeline:=RID()
+var surface_bindings:=RID()
+var surface_columns:=RID()
+var surface_push:=PackedByteArray()
 var error:=""
 var packet_bytes:=0
 
@@ -28,6 +36,16 @@ static func valid(seed:Dictionary) -> bool:
 	var origin:Vector3=seed.get("grid_origin",Vector3.ZERO)
 	var media:Vector4=seed.get("coupling",Vector4(1550.,1000.,2450.,5.))
 	return origin.is_finite() and media.is_finite() and media[media.min_axis_index()]>0.
+
+func _bind_buffers(program:RID,resources:Array[RID]) -> RID:
+	var values:Array[RDUniform]=[]
+	for item:RID in resources:
+		var u:=RDUniform.new()
+		u.binding=values.size()
+		u.uniform_type=RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
+		u.add_id(item)
+		values.append(u)
+	return device.uniform_set_create(values,program,0)
 
 func prepare(rd:RenderingDevice,grid:Vector3i,pitch:float,capacity:int,shared:Array[RID],
 		events:RID,motion:RID,seed:Dictionary,region_table:RID,owners:RID,lookup:Vector2i) -> bool:
@@ -47,19 +65,12 @@ func prepare(rd:RenderingDevice,grid:Vector3i,pitch:float,capacity:int,shared:Ar
 	workspace=rd.storage_buffer_create((capacity+Structure.DIAGNOSTICS)*4)
 	if not pipeline.is_valid() or not workspace.is_valid(): return false
 	rd.buffer_clear(workspace,0,(capacity+Structure.DIAGNOSTICS)*4)
-	var values:Array[RDUniform]=[]
 	# Each grid step contains exactly six solid steps, so buffer 0
 	# always holds the live input on entry, even across frame batches.
 	var resources:=shared.duplicate()
 	resources.append_array([events,motion,work.buffers[0],work.buffers[5],
 		work.buffers[8],work.buffers[9],workspace,owners,region_table])
-	for item:RID in resources:
-		var u:=RDUniform.new()
-		u.binding=values.size()
-		u.uniform_type=RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
-		u.add_id(item)
-		values.append(u)
-	bindings=rd.uniform_set_create(values,shader,0)
+	bindings=_bind_buffers(shader,resources)
 	if not bindings.is_valid(): return false
 	var origin:Vector3=seed.get("grid_origin",Vector3.ZERO)
 	var medium:Vector4=seed.get("coupling",Vector4(1550.,1000.,2450.,5.))
@@ -83,7 +94,35 @@ func prepare(rd:RenderingDevice,grid:Vector3i,pitch:float,capacity:int,shared:Ar
 	push.append_array(PackedFloat32Array([medium.x,medium.y,medium.z,medium.w]).to_byte_array())
 	push.append_array(PackedInt32Array([lookup.x,lookup.y,work.impulse_scale,extra]).to_byte_array())
 	push.resize(96)
-	return true
+	surface_mask=seed.get("sand_surface_mask",0)
+	if surface_mask==0: return true
+	var terrain:PackedFloat32Array=seed.structure.terrain
+	var vertices:=int(terrain[0])*int(terrain[1])
+	var surface_spv:=SurfaceSource.get_spirv()
+	error=surface_spv.get_stage_compile_error(RenderingDevice.SHADER_STAGE_COMPUTE)
+	if not error.is_empty(): return false
+	surface_shader=rd.shader_create_from_spirv(surface_spv)
+	if not surface_shader.is_valid(): return false
+	surface_pipeline=rd.compute_pipeline_create(surface_shader)
+	surface_columns=rd.storage_buffer_create(vertices*4)
+	if not surface_pipeline.is_valid() or not surface_columns.is_valid(): return false
+	surface_bindings=_bind_buffers(surface_shader,[shared[3],region_table,work.buffers[12],surface_columns])
+	surface_push=push.slice(0,32)
+	surface_push.encode_s32(12,surface_mask)
+	surface_push.append_array(PackedInt32Array([grid.z/region_count,vertices,0,0]).to_byte_array())
+	surface_groups=(vertices+63)>>6
+	return surface_bindings.is_valid()
+
+func sample_surface(list:int,build:bool,active_mask:int) -> void:
+	if (surface_mask&active_mask)==0: return
+	device.compute_list_bind_compute_pipeline(list,surface_pipeline)
+	device.compute_list_bind_uniform_set(list,surface_bindings,0)
+	surface_push.encode_s32(40,int(build))
+	surface_push.encode_s32(44,surface_mask&active_mask)
+	device.compute_list_set_push_constant(list,surface_push,surface_push.size())
+	var rows:=ceili(surface_groups/65535.)
+	device.compute_list_dispatch(list,ceili(float(surface_groups)/rows),rows,1)
+	device.compute_list_add_barrier(list)
 
 func _dispatch(list:int,phase:int,n:int,span:=Vector4i.ZERO) -> void:
 	# Balance the two dispatch dimensions when the ID span exceeds 65535
@@ -125,6 +164,12 @@ func exchange(list:int,emit:bool,region_ends:=PackedInt32Array(),active_mask:=-1
 	if emit:
 		_dispatch(list,4,1)
 		device.compute_list_add_barrier(list)
+	sample_surface(list,false,active_mask)
+
+func inspect(full:bool) -> void:
+	work.inspect(full)
+	if full and surface_mask!=0:
+		work.snapshot.terrain=device.buffer_get_data(work.buffers[12]).to_float32_array()
 
 func advance(emit:bool,commands:Dictionary) -> void:
 	work.advance(GRID_RATIO,false,emit,commands.get("controls",PackedVector3Array()),
@@ -133,7 +178,7 @@ func advance(emit:bool,commands:Dictionary) -> void:
 
 func release() -> void:
 	if not device: return
-	for rid:RID in [bindings,workspace,pipeline,shader]:
+	for rid:RID in [surface_bindings,surface_columns,surface_pipeline,surface_shader,bindings,workspace,pipeline,shader]:
 		if rid.is_valid(): device.free_rid(rid)
 	work.release()
 	device=null

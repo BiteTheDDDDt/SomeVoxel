@@ -362,6 +362,7 @@ class DeviceWork extends RefCounted:
 			rd.compute_list_add_barrier(list)
 		dispatch(list,contact_push(8,Vector3.ZERO,false),groups)
 		rd.compute_list_add_barrier(list)
+		if coupling: coupling.sample_surface(list,true,-1)
 		pack(list)
 		rd.compute_list_end()
 		var meta := rd.buffer_get_data(shared[4]).to_int32_array()
@@ -617,6 +618,9 @@ func _make_work(seed:Dictionary) -> DeviceWork:
 		return null
 	return DeviceWork.new()
 
+## Optional sand_surface_mask bits select sand regions that own the height
+## at initially sand-covered terrain vertices. Awake beds update the shared
+## rigid contact surface from contiguous grains above floor_columns.
 func initialize(grid: Vector3i, pitch: float, count: int, seed: Dictionary) -> bool:
 	shutdown()
 	last_error=""
@@ -663,6 +667,19 @@ func initialize(grid: Vector3i, pitch: float, count: int, seed: Dictionary) -> b
 		if not seed.region_ends is PackedInt32Array or not valid_beds(grid,count,pos,kinds,regions.size(),seed.region_ends):
 			last_error="Expected one ordered, nonempty ID interval of sand or water per isolated slab."
 			return false
+	if seed.has("sand_surface_mask"):
+		var mask=seed.sand_surface_mask
+		if not mask is int or mask<0 or mask>=(1<<regions.size()):
+			last_error="sand_surface_mask must contain only existing region bits."
+			return false
+		if mask!=0:
+			if not seed.has("region_ends") or not seed.has("structure") or seed.structure.terrain[0]<2. or seed.structure.terrain[1]<2.:
+				last_error="Sand surfaces require isolated beds and a structure terrain."
+				return false
+			for i in regions.size():
+				if (mask&(1<<i))!=0 and kinds[seed.region_ends[i]-1]!=1:
+					last_error="Only sand regions can supply terrain height."
+					return false
 	var water_loops: Array[PackedByteArray] = []
 	if seed.has("water_loops") and not RegionWater.pack_water_loops(seed,grid,pitch,DT,water_loops):
 		last_error="Expected disjoint water ID ranges and an in-region outlet above each drain."
@@ -850,12 +867,13 @@ func debug_snapshot(probes: PackedInt32Array=PackedInt32Array()) -> Dictionary:
 	result.merge(_work.snapshot,true)
 	return result
 
-## Full joint, chip and plasticity state. Ordinary frames carry both
+## Full joint, chip and plasticity state, plus the live terrain array when
+## sand_surface_mask is enabled. Ordinary frames carry both
 ## domains together through state_updated and require no extra readback.
 func debug_structure(full:=true) -> Dictionary:
 	if not operational or not _work.coupling: return {}
 	var solids:=_work.coupling.work
-	RenderingServer.call_on_render_thread(solids.inspect.bind(full))
+	RenderingServer.call_on_render_thread(_work.coupling.inspect.bind(full))
 	RenderingServer.force_sync()
 	return solids.snapshot
 
