@@ -30,6 +30,8 @@ class DeviceWork extends RefCounted:
 	var links := 0
 	var tiles := 0
 	var impulse_scale:=4096
+	var kinematic_count:=0
+	var packet_bytes:=0
 	var time := 0
 	var feedback: Callable
 	var pending := 0
@@ -71,11 +73,14 @@ class DeviceWork extends RefCounted:
 		storage(ranges.size(),ranges)
 		parts=seed.compound.part_count
 		storage(maxi(1,bodies*(1+parts))*32)
-		storage((HEADER+48*bodies+DIAGNOSTICS)*4)
+		packet_bytes=(HEADER+48*bodies+DIAGNOSTICS+4*kinematic_count)*4
+		storage(packet_bytes)
 		storage(maxi(1,(bodies+1+parts)*tiles)*4)
 		storage(slots*3*64)
 		storage(HEADER*4,seed.compound.config.to_byte_array())
-		storage((bodies+LOAD_COUNT)*32)
+		# GridExchange appends one load and two input records per external
+		# box, keeping every native load at its original position.
+		storage((bodies+LOAD_COUNT+3*kinematic_count)*32)
 		storage(maxi(1,links)*48,seed.constitutive.to_byte_array())
 		storage(slots*16,seed.surfaces.to_byte_array())
 		storage(seed.terrain.size()*4,seed.terrain.to_byte_array())
@@ -163,8 +168,17 @@ class DeviceWork extends RefCounted:
 		var f:=bytes.to_float32_array()
 		var end:=HEADER+bodies*Assembly.STRIDE
 		var tail:=HEADER+48*bodies
-		return {"tick":stamp,"rig":f.slice(0,HEADER),"bodies":f.slice(HEADER,end),
-			"spalls":f.slice(end,tail),"exchange":bytes.slice(tail*4).to_int32_array()}
+		var extra:=tail+DIAGNOSTICS
+		var packet:={"tick":stamp,"rig":f.slice(0,HEADER),"bodies":f.slice(HEADER,end),
+			"spalls":f.slice(end,tail),"exchange":bytes.slice(tail*4,extra*4).to_int32_array()}
+		if kinematic_count>0:
+			var impulses:=PackedVector3Array()
+			impulses.resize(kinematic_count)
+			for i in kinematic_count:
+				var k:=extra+4*i
+				impulses[i]=Vector3(f[k],f[k+1],f[k+2])
+			packet.kinematic_impulses=impulses
+		return packet
 
 	func _receive(bytes:PackedByteArray,stamp:int) -> void:
 		pending-=1

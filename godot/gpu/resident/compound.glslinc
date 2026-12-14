@@ -286,10 +286,15 @@ void compound_step() {
             Load interaction=loads[count()+41u+uint(i)];
             road.z=max(float(interaction.linear.x)*.001,previous.z*max(0.,1.-DT*23.));
         }
-        // Granular yield builds with footprint pressure and shear. On
-        // unloading, the next patch loses memory of the previous sink.
-        float bearing=clamp(previous.x/(grip.z*m*9.81),0.,2.);
-        float sink=road.y*min(.102,.015+.028*bearing+.009*min(previous.y,5.));
+        // The normal load for a unit bearing ratio is either 80 kPa
+        // across the supplied area or the support's share of dead weight.
+        float area=cfg[k+1].w;
+        float reference=area>0.?80000.*area:grip.z*m*9.81;
+        float bearing=clamp(previous.x/reference,0.,2.);
+        // Low pressure also limits shear stress from a sliding patch.
+        float shear=min(previous.y,5.);
+        if(area>0.) shear*=min(1.,bearing);
+        float sink=road.y*min(.102,.015+.028*bearing+.009*shear);
         sink=mix(previous.w,sink,min(1.,DT*18.));
         float compression=road.x-sink+cfg[k].w-centre.y-r.y;
         rig[100+i]=vec4(0.,0.,0.,sink);

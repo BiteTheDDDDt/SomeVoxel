@@ -40,6 +40,10 @@ func validate_inputs() -> void:
 		check(not solid.set_terrain(origin,4.,SIZE,invalid),"Invalid field channel")
 	cells[0] = 9.
 	check(solid.terrain==initial,"Rejected field or later caller edit mutated the assembly")
+	var rig := carrier(HEIGHT,Vector3.ZERO)
+	for area:float in [-.02,NAN,INF]:
+		check(not rig.roller(PATCHES[0],.32,.11,Vector4(210.,24.,1200.,.1),
+			Vector4(.12,.14,34.,68.),Vector4(1.25,9.,.25,0.),false,1.,area),"Invalid support area")
 
 func carrier(height:float, velocity:Vector3, rotation:=Quaternion.IDENTITY) -> Compound:
 	var rig := Compound.new()
@@ -49,11 +53,11 @@ func carrier(height:float, velocity:Vector3, rotation:=Quaternion.IDENTITY) -> C
 		Vector2(1.5,.8),Vector2(-1.5,.8)]),.72),"Carrier profile")
 	return rig
 
-func roll(cells:PackedFloat32Array, velocity:Vector3, ticks:int) -> PackedFloat32Array:
+func roll(cells:PackedFloat32Array, velocity:Vector3, ticks:int, footprint_area:=0.) -> PackedFloat32Array:
 	var rig := carrier(HEIGHT,velocity)
 	for p:Vector3 in PATCHES:
 		check(rig.roller(p,.32,.11,Vector4(210.,24.,1200.,.1),
-			Vector4(.12,.14,34.,68.),Vector4(1.25,9.,.25,0.)),"Rolling support")
+			Vector4(.12,.14,34.,68.),Vector4(1.25,9.,.25,0.),false,1.,footprint_area),"Rolling support")
 	var solid := Assembly.new()
 	check(solid.set_compound(rig),"Rolling assembly")
 	check(solid.set_terrain(Vector2(-2.,-2.),4.,SIZE,cells),"Rolling ground")
@@ -87,6 +91,14 @@ func coast() -> void:
 	var dry := roll(flat(),v,720)
 	var sand := roll(flat(1.),v,720)
 	var wet := roll(flat(0.,.20),v,720)
+	# At 40 kPa the load-dependent part of the mean sink is halved.
+	# Sum the four patches to cancel fore/aft load transfer under drag.
+	var wide := roll(flat(1.),v,720,2452.5/40000.)
+	var mean_sink := 0.
+	for i in 4: mean_sink += wide[Compound.PATCH+4*i+3]*.25
+	check(absf(mean_sink-.029)<.001,"Rolling footprint pressure calibration")
+	check(wide[8]>sand[8]+.2 and wide[8]<dry[8] and wide[1]>sand[1]+.01,
+		"Wider footprint failed to reduce loose ground resistance and sink")
 	check(absf(dry[1]-HEIGHT-.4)<.001 and absf(dry[8]-15.)<.001,"Elevated dry rolling surface")
 	check(sand[8]>0. and sand[8]<dry[8]-.5 and sand[1]<dry[1]-.025,"Loose soil failed to slow and lower the carrier")
 	check(wet[8]>0. and wet[8]<dry[8]-1. and absf(wet[1]-dry[1])<.008,"Water drag or bed elevation")
@@ -95,14 +107,15 @@ func coast() -> void:
 		check(dry[k+3]==0. and wet[k+3]==0. and sand[k+3]>.026 and sand[k+3]<.070,
 			"Unexpected sink at patch %d"%i)
 		check(sand[k+2]==0. and absf(wet[k+2]-.2)<.0001,"Wrong water depth")
-	for state:PackedFloat32Array in [dry,sand,wet]:
+	for state:PackedFloat32Array in [dry,sand,wet,wide]:
 		var load_sum := 0.
 		for i in 4:
 			var k := Compound.PATCH+4*i
 			load_sum += state[k]
 			check(state[k]>1200. and state[k]<3700.,"Support lost contact during coast")
 		check(absf(load_sum-9810.)<60.,"Four support forces do not balance weight")
-	print("Coast vx dry=",dry[8]," sand=",sand[8]," water=",wet[8]," sink=",sand[Compound.PATCH+3])
+	print("Coast vx dry=",dry[8]," sand=",sand[8]," water=",wet[8]," wide=",wide[8],
+		" sink=",sand[Compound.PATCH+3]," wide mean sink=",mean_sink)
 
 func strike(index:int) -> void:
 	# Turn the platform 90 degrees. Local +/-Z is now world +/-X.

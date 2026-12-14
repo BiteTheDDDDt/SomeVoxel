@@ -409,6 +409,7 @@ class DeviceWork extends RefCounted:
 		if closed: return
 		var active:=int(cmd.get("active_regions",-1))
 		var constants:=contact_push(0,field,pull)
+		if coupling: coupling.begin_batch(cmd)
 		for step_index in steps:
 			tick_id+=1
 			if tick_id%64==0: paged.recycle()
@@ -624,7 +625,7 @@ func _make_work(seed:Dictionary) -> DeviceWork:
 func initialize(grid: Vector3i, pitch: float, count: int, seed: Dictionary) -> bool:
 	shutdown()
 	last_error=""
-	if seed.has("structure") and not GridExchange.valid(seed):
+	if (seed.has("structure") or seed.has("kinematic_count")) and not GridExchange.valid(seed):
 		last_error="Invalid resident structure, origin or coupling coefficients."
 		return false
 	var pos: PackedInt32Array=seed.get("positions",PackedInt32Array())

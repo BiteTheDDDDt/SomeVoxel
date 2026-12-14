@@ -105,6 +105,8 @@ Standalone calls use `step(steps, publish, controls, force, torque, strikes)`. T
 
 `assembly.set_terrain(origin, pitch, size, cells, particle_bed)` describes a row-major XZ height field. Each vertex stores four floats for height in metres, loose fraction, water depth in metres and friction scale. The field stays fixed unless a Regions seed enables sand surface sampling. Rolling contacts, the profile, detached parts, voxels and chips use the bilinear surface.
 
+The final optional `footprint_area` argument to `Compound.roller` is the effective contact area in m². With a positive area, granular bearing is the previous normal force divided by the area and an 80 kPa reference pressure. Below that pressure, shear contributes proportionally less to sinkage. The default of zero keeps the original static weight reference.
+
 Set `particle_bed` to true when coupled water IDs provide immersion and fluid drag. Leave it false for analytical resistance from the field. Match the grid's solid columns to the continuous terrain. See the [terrain tests](../tests/godot_resident_terrain.gd).
 
 ## Material grids
@@ -121,6 +123,21 @@ Both grid modules use `initialize(grid, pitch, capacity, seed)`. Supply positive
 With a `structure` in the seed, each grid tick advances materials, [exchanges impulses](../godot/gpu/resident/grid_exchange.glsl) on the GPU, then runs six solid substeps. Without an assembly the solver skips the coupling and rigid passes.
 
 The optional `coupling` vector defaults to `Vector4(1550, 1000, 2450, 5)`. Components are sand, water and rock densities in kg/m³, followed by the fracture speed threshold for supported stone in m/s. Fine sand, water and loose rock exchange momentum and can move into free cells. Supported stone can transmit loads to terrain. Fractured stone keeps its ID. The pass resolves one dominant contact per ID per tick, limits depenetration and approximates water drag and buoyancy. Coarse grains, held forms and other elements have separate grid passes.
+
+### Externally driven boxes
+
+For a coupled world, set `kinematic_count` in the seed to reserve 1–64 moving boxes. The default of zero keeps the original packet layout. Each call to `step` accepts a `kinematics` command with four consecutive entries per box in a `PackedVector4Array`.
+
+| Entry | XYZ | W |
+| --- | --- | --- |
+| 0 | Initial centre in structure coordinates (m) | Inverse mass (1/kg) |
+| 1 | Unit quaternion XYZ | Quaternion W |
+| 2 | Linear velocity in the same frame (m/s) | Reserved, set to zero |
+| 3 | Positive local half extents (m) | Reserved, set to zero |
+
+The solver translates each box at constant velocity during the batch and holds its orientation fixed. A zero inverse mass, a missing record or invalid geometry disables that slot for this batch. Active grains can be pushed forward or escape around the sides. Sleeping deposits skip the exchange. Boxes interact with the media only. The host handles their motion and any solid contacts.
+
+Both the normal structure packet and `debug_structure(false)` include `kinematic_impulses`, a `PackedVector3Array` of cumulative reaction impulses (N·s) since initialization. Subtract the previous totals to get the impulse over all intervening material steps, even when a frame skipped publication. Use the corresponding elapsed time for a mean force. The sixteen `exchange` counters and the principal carrier's load slots keep their original indices.
 
 ## Regions
 

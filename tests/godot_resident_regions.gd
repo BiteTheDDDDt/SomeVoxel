@@ -100,6 +100,66 @@ func run() -> void:
 	cmd.active_regions=0
 	world.step(1,cmd,Vector3.ZERO,false)
 	check(world.debug_structure().terrain==eroded,"Sleeping sand lost its live height")
+	check(not settled.has("kinematic_impulses") and settled.exchange.size()==16,"Legacy packet changed")
 	world.shutdown()
-	if not failed: print("Verified standalone Regions isolation, water, live sand support, rendering and structure clocks")
+	await test_boxes(world,seed)
+	world.shutdown()
+	if not failed: print("Verified standalone Regions isolation, water, live sand support, box impulses and structure clocks")
 	quit(int(failed))
+
+func test_boxes(world:Regions,seed:Dictionary) -> void:
+	# Two isolated parcels, initially beyond the first step's sweep. Using
+	# the last of 64 slots also tests packet size and the dispatch boundary.
+	seed.positions[5]=40+16*GRID.x+8*AREA
+	seed.positions[SPLIT]=40+272*GRID.x+8*AREA
+	for count in [-1,65,1.5]:
+		seed.kinematic_count=count
+		check(not world.initialize(GRID,.1,COUNT,seed),"Invalid external collider count accepted")
+	seed.kinematic_count=64
+	if not world.initialize(GRID,.1,COUNT,seed):
+		check(false,world.last_error)
+		return
+	var boxes:=PackedVector4Array()
+	boxes.resize(4*64)
+	boxes[0]=Vector4(.55,1.85,3.65,.01)
+	boxes[252]=Vector4(103.55,.45,1.65,.01)
+	for k in [0,252]:
+		boxes[k+1]=Vector4(0.,0.,0.,1.)
+		boxes[k+2]=Vector4(12.,0.,0.,0.)
+		boxes[k+3]=Vector4(.13,.15,.12,0.)
+	# Water can fall a full cell on each gravity sweep.
+	boxes[255]=Vector4(.13,.44,.12,0.)
+	var cmd:={"active_regions":0,"kinematics":boxes}
+	world.step(5,cmd,Vector3.ZERO,false)
+	var empty:=PackedVector3Array()
+	empty.resize(64)
+	check(world.debug_structure(false).kinematic_impulses==empty,"Sleeping bed loaded a box")
+	cmd.active_regions=1
+	world.step(5,cmd,Vector3.ZERO,false)
+	var first:PackedVector3Array=world.debug_structure(false).kinematic_impulses
+	check(first[0].x< -1. and first[63]==Vector3.ZERO,"Sand sweep or region mask failed")
+	cmd.active_regions=2
+	world.step(5,cmd,Vector3.ZERO,false)
+	var snap:=world.debug_structure(false)
+	var total:PackedVector3Array=snap.kinematic_impulses
+	check(total[0]==first[0] and total[63].x< -1. and total.count(Vector3.ZERO)==62,
+		"Water did not load the last box or another impulse was overwritten")
+	var media:=world.export_state()
+	# Parcels weigh 1.55 kg and 1 kg. Allow a tick of water damping.
+	check(absf(1.55*media.velocities[15]+total[0].x)<.1 and
+		absf(media.velocities[3*SPLIT]+total[63].x)<.1,"Box and parcel impulses did not balance")
+	check(snap.exchange.size()==16 and snap.exchange[6]==0 and snap.exchange[13]==0 and snap.exchange[14]==0,
+		"Box contact corrupted the principal carrier counters")
+	for i in 32:
+		await process_frame
+		if world.latest_state.get("gpu_tick",0)>=15: break
+	check(world.latest_state.get("structure",{}).get("kinematic_impulses",empty)==total,
+		"Asynchronous box feedback diverged from the synchronous packet")
+	# Move onto fresh material and then disable both records.
+	boxes[0]=Vector4(.28,11.05,5.25,0.)
+	boxes[252]=Vector4(103.28,10.05,3.25,0.)
+	cmd.kinematics=boxes
+	cmd.active_regions=3
+	world.step(2,cmd,Vector3.ZERO,false)
+	world.step(2,{"active_regions":3},Vector3.ZERO,false)
+	check(world.debug_structure(false).kinematic_impulses==total,"Disabled box generated a load")

@@ -7,6 +7,8 @@ const Structure=preload("structure.gd")
 const Source=preload("grid_exchange.glsl")
 const SurfaceSource=preload("sand_surface.glsl")
 const GRID_RATIO:=6
+const MAX_KINEMATICS:=64
+const BOX_GROUPS:=32
 var work:=Structure.DeviceWork.new()
 var device:RenderingDevice
 var pipeline:=RID()
@@ -26,9 +28,11 @@ var surface_bindings:=RID()
 var surface_columns:=RID()
 var surface_push:=PackedByteArray()
 var error:=""
-var packet_bytes:=0
+var box_offset:=0
 
 static func valid(seed:Dictionary) -> bool:
+	var count=seed.get("kinematic_count",0)
+	if not count is int or count<0 or count>MAX_KINEMATICS: return false
 	var solid=seed.get("structure")
 	if not solid is Structure.Assembly or not solid.valid_layout(): return false
 	if not seed.get("grid_origin",Vector3.ZERO) is Vector3 or not seed.get("coupling",Vector4.ONE) is Vector4: return false
@@ -52,10 +56,10 @@ func prepare(rd:RenderingDevice,grid:Vector3i,pitch:float,capacity:int,shared:Ar
 	device=rd
 	# Preserve sub-millinewton-second impulses at centimetre resolution.
 	work.impulse_scale=65536 if pitch<.025 else 4096
+	work.kinematic_count=seed.get("kinematic_count",0)
 	work.prepare(seed.structure)
 	error=work.error
 	if not error.is_empty(): return false
-	packet_bytes=(Structure.HEADER+48*work.bodies+Structure.DIAGNOSTICS)*4
 	var spv:=Source.get_spirv()
 	error=spv.get_stage_compile_error(RenderingDevice.SHADER_STAGE_COMPUTE)
 	if not error.is_empty(): return false
@@ -75,7 +79,9 @@ func prepare(rd:RenderingDevice,grid:Vector3i,pitch:float,capacity:int,shared:Ar
 	var origin:Vector3=seed.get("grid_origin",Vector3.ZERO)
 	var medium:Vector4=seed.get("coupling",Vector4(1550.,1000.,2450.,5.))
 	var colliders:=work.bodies+1+work.parts
-	var slots:=work.bodies+Structure.LOAD_COUNT
+	var box_start:=work.bodies+Structure.LOAD_COUNT
+	var slots:=box_start+work.kinematic_count
+	box_offset=slots*32
 	id_capacity=capacity
 	var regions:PackedVector3Array=seed.get("regions",PackedVector3Array())
 	region_count=maxi(1,regions.size())
@@ -87,13 +93,14 @@ func prepare(rd:RenderingDevice,grid:Vector3i,pitch:float,capacity:int,shared:Ar
 		size=size/pitch
 		extra=clampi(ceili(size.x*size.y*size.z/256.),0,4096)
 	load_groups=(slots+63)>>6
-	gather_groups=colliders+extra
+	gather_groups=colliders+extra+BOX_GROUPS*work.kinematic_count
 	push=PackedInt32Array([grid.x,grid.y,grid.z,0]).to_byte_array()
 	push.append_array(PackedFloat32Array([origin.x,origin.y,origin.z,pitch]).to_byte_array())
 	push.append_array(PackedInt32Array([work.bodies,colliders,slots,0]).to_byte_array())
 	push.append_array(PackedFloat32Array([medium.x,medium.y,medium.z,medium.w]).to_byte_array())
 	push.append_array(PackedInt32Array([lookup.x,lookup.y,work.impulse_scale,extra]).to_byte_array())
 	push.resize(96)
+	push.append_array(PackedInt32Array([work.kinematic_count,box_start,0,BOX_GROUPS]).to_byte_array())
 	surface_mask=seed.get("sand_surface_mask",0)
 	if surface_mask==0: return true
 	var terrain:PackedFloat32Array=seed.structure.terrain
@@ -137,6 +144,29 @@ func _dispatch(list:int,phase:int,n:int,span:=Vector4i.ZERO) -> void:
 	device.compute_list_set_push_constant(list,push,push.size())
 	device.compute_list_dispatch(list,ceili(float(n)/rows),rows,1)
 
+## Four vec4s per box. Upload once per submission. Missing or malformed
+## records are inactive for the whole submission, never reused by accident.
+func begin_batch(commands:Dictionary) -> void:
+	if work.kinematic_count==0: return
+	var data:Variant=commands.get("kinematics")
+	var boxes:=PackedVector4Array()
+	boxes.resize(4*work.kinematic_count)
+	if data is PackedVector4Array:
+		for i in range(0,mini(boxes.size(),data.size()-3),4):
+			var p:Vector4=data[i]
+			var q:Vector4=data[i+1]
+			var v:Vector4=data[i+2]
+			var e:Vector4=data[i+3]
+			if not p.is_finite() or p.w<=0. or not q.is_normalized() or not v.is_finite(): continue
+			if not e.is_finite() or minf(e.x,minf(e.y,e.z))<=0.: continue
+			boxes[i]=p
+			boxes[i+1]=q
+			boxes[i+2]=v
+			boxes[i+3]=e
+	var bytes:=boxes.to_byte_array()
+	device.buffer_update(work.buffers[9],box_offset,bytes.size(),bytes)
+	push.encode_s32(104,0)
+
 func exchange(list:int,emit:bool,region_ends:=PackedInt32Array(),active_mask:=-1) -> void:
 	device.compute_list_bind_compute_pipeline(list,pipeline)
 	device.compute_list_bind_uniform_set(list,bindings,0)
@@ -161,9 +191,10 @@ func exchange(list:int,emit:bool,region_ends:=PackedInt32Array(),active_mask:=-1
 				var n:=gather_groups if phase==1 else ((span.y-span.x+63)>>6)
 				_dispatch(list,phase,n,span)
 			device.compute_list_add_barrier(list)
-	if emit:
+	if emit or work.kinematic_count>0:
 		_dispatch(list,4,1)
 		device.compute_list_add_barrier(list)
+	if work.kinematic_count>0: push.encode_s32(104,push.decode_s32(104)+1)
 	sample_surface(list,false,active_mask)
 
 func inspect(full:bool) -> void:

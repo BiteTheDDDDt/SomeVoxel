@@ -29,6 +29,7 @@ layout(push_constant,std430) uniform Params {
     vec4 density;       // sand, water, rock (kg/m3), stone failure speed
     ivec4 forms;
     ivec4 span;         // [first ID, end ID), [first Z slab, end Z slab)
+    uvec4 boxes;        // count, first load, tick in batch, groups per box
 } pc;
 #define GRID_SIZE pc.grid.xyz
 #define RESIDENT_MOTION
@@ -86,7 +87,18 @@ Collider body(uint index) {
     Collider b;
     uint n=pc.shape.x;
     b.profile=index==n;
-    if(index<n) {
+    if(index>=pc.boxes.y) {
+        // Keep the 16 storage bindings shared by both solver entry points.
+        // Input records start just past the range cleared in phase zero.
+        uint k=pc.shape.z+2u*(index-pc.boxes.y);
+        vec4 p=intBitsToFloat(loads[k].linear);
+        b.inv=p.w;
+        b.q=intBitsToFloat(loads[k].angular);
+        b.v=intBitsToFloat(loads[k+1u].linear.xyz);
+        b.extent=intBitsToFloat(loads[k+1u].angular.xyz);
+        b.p=p.xyz+(DT*float(pc.boxes.z))*b.v;
+        b.w=vec3(0.);
+    } else if(index<n) {
         b.p=src[index].p.xyz;
         b.inv=src[index].p.w;
         b.q=src[index].q;
@@ -155,6 +167,8 @@ vec3 read_velocity(int id) {
 }
 void gather(uint group) {
     uint index=group<pc.shape.y?group:pc.shape.x;
+    uint box_start=pc.shape.y+uint(pc.forms.w);
+    if(group>=box_start) index=pc.boxes.y+(group-box_start)/pc.boxes.w;
     Collider b=body(index);
     if(b.inv<=0.) return;
     vec3 h=b.extent;
@@ -176,6 +190,10 @@ void gather(uint group) {
         int plane=size.x*size.z;
         int lane=group<pc.shape.y?0:int(group-pc.shape.y)+1;
         int stride=b.profile?64*(pc.forms.w+1):64;
+        if(group>=box_start) {
+            lane=int((group-box_start)%pc.boxes.w);
+            stride=64*int(pc.boxes.w);
+        }
         for(int i=64*lane+int(gl_LocalInvocationIndex);i<plane*size.y;i+=stride) {
             ivec3 coord=lo+ivec3(i%size.x,i/plane,(i/size.x)%size.z);
             int at=address(coord);
@@ -292,6 +310,18 @@ void exchange_momentum(int id,uint owner) {
         float available=max(0.,2.*dot(flow,stream));
         dv=stream*min(length(redirected),available);
         drainage=dv.y*DT>.15*pc.origin.w;
+    } else if(owner>=pc.boxes.y && (k==1u || k==2u) && approach>1. && n.y<.05) {
+        // Material compressed by a translating box escapes around its
+        // leading corners. Limit the deflection to the incident energy.
+        vec3 side=cross(vec3(0.,1.,0.),b.v);
+        float lateral=length(side);
+        if(lateral>.01) {
+            side*=((dot(side,arm)<0.)?-1.:1.)/lateral;
+            vec3 stream=normalize(vec3(n.x,0.,n.z)+side*.68+vec3(0.,k==2u?.89:.48,0.));
+            float available=max(0.,-2.*dot(slip,stream));
+            dv=stream*min(length(dv),available);
+            drainage=dv.y*DT>.15*pc.origin.w;
+        }
     }
     bool intact=k==3u;
     if(intact && speed>pc.density.w) {
@@ -334,7 +364,7 @@ void exchange_momentum(int id,uint owner) {
             atomicAdd(best[13u+type],1u);
             atomicAdd(best[15],uint(round(length(impulse)*256.)));
         }
-        atomicAdd(best[owner<pc.shape.x?5:6],1u);
+        if(owner<pc.boxes.y) atomicAdd(best[owner<pc.shape.x?5:6],1u);
         atomicAdd(best[7u+type],uint(round(length(impulse)*256.)));
         for(int axis=0;axis<3;axis++) atomicAdd(best[10+axis],uint(int(round(impulse[axis]*4096.))));
     }
@@ -352,6 +382,12 @@ void main() {
         if(i<4u) {
             uint k=4u*i;
             display[12u*pc.shape.x+i]=uintBitsToFloat(uvec4(best[k],best[k+1],best[k+2],best[k+3]));
+        }
+        // The controller may skip a packet. Accumulate every tick on the
+        // device and publish the running totals alongside the rigid poses.
+        if(i<pc.boxes.x) {
+            uint dst=12u*pc.shape.x+4u+i;
+            display[dst].xyz+=vec3(loads[pc.boxes.y+i].linear.xyz)/QUANT;
         }
     } else {
         i+=uint(pc.span.x);

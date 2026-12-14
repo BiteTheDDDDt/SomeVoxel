@@ -100,6 +100,7 @@ class WorldWork extends RegionBase.DeviceWork:
 			if floor_surface: floor_surface.may_change=true
 		var constants := contact_push(0,field,pull,cmd.get("field_radius",2.4),cmd.get("field_strength",1.0))
 		var input: PackedByteArray = interaction.begin_batch(cmd,tick_id+1,DT)
+		if coupling: coupling.begin_batch(cmd)
 		for step_index in steps:
 			tick_id+=1
 			if paged and tick_id%64==0: paged.recycle()

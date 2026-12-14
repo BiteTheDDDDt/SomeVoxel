@@ -36,7 +36,7 @@ func prepare(rd: RenderingDevice, grid: Vector3i, shared: Array[RID], actor: RID
 	requests = rd.storage_buffer_create(BATCH * 4)
 	if coupling:
 		appendix=coupling.work.buffers[5]
-		appendix_size=coupling.packet_bytes
+		appendix_size=coupling.work.packet_bytes
 	results = rd.storage_buffer_create(maxi(HEADER_BYTES + maxi(BATCH * 8,appendix_size), BATCH * PARTICLE_BYTES))
 	if not requests.is_valid() or not results.is_valid(): return false
 	var inputs: Array[RDUniform] = []
